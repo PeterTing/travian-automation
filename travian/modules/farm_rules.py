@@ -35,6 +35,8 @@ SEND_HARD_SECONDS = 10 * 60 + 50
 # The plan uses the shortest gap, so it never counts fewer waves on the road than there are.
 PLAN_GAP_SECONDS = SEND_EARLIEST_SECONDS
 GRACE_SLACK_SECONDS = 90
+# The follow-up wave must land at least this long after the clearing wave.
+FOLLOW_MARGIN_SECONDS = 30
 GRACE_MAX_SECONDS = 3 * 3600
 OPEN_PER_ROUND = 2
 REOPEN_HEADROOM = 0.05
@@ -56,7 +58,7 @@ CLEAR_UNIT = {
     3: "t4",  # Gaul Theutates Thunder
     7: "t4",  # Hun Steppe Rider
     1: "t5",  # Roman Equites Imperatoris
-    2: "t6",  # Teuton Teutonic Knight
+    2: "t1",  # Teuton Clubswinger (infantry, slower than the cavalry)
 }
 # Attack cavalry that can appear in a rainbow row. Scouts are left out.
 CAVALRY = {
@@ -118,7 +120,10 @@ def unit_label(tribe, unit) -> str:
 def normalize_rules(raw: dict | None) -> dict:
     raw = raw if isinstance(raw, dict) else {}
     state = {}
-    for name in ("row_sent", "row_target", "grace", "closed", "ownership", "notified", "alerted", "planned_at", "speed"):
+    for name in (
+        "row_sent", "row_target", "grace", "closed", "ownership", "notified", "alerted", "planned_at", "speed",
+        "follow_after",
+    ):
         value = raw.get(name)
         state[name] = dict(value) if isinstance(value, dict) else {}
     pending = raw.get("pending_alerts")
@@ -355,6 +360,27 @@ def clear_wave(
     if short:
         return {"skip": "follow_short", "short": short}
     return {"units": units, "reserve": reserve, "slowest": slowest}
+
+
+def clear_wave_speed(tribe, units: dict) -> float | None:
+    """Speed of a clearing wave: its slowest unit, the clearing unit included (infantry for Teutons)."""
+    return slowest_speed(tribe, units)
+
+
+def follow_delay_until(clear_depart: float, clear_leg: float | None, follow_leg: float | None) -> float | None:
+    """When the follow-up wave of a cleared row may leave, or None when it may leave now.
+
+    The clearing wave must land first. A follow-up sent now lands at now + follow_leg; when that
+    is not safely after the clearing wave lands, the follow-up waits until the clearing wave has
+    landed. Unknown travel times count as "not safe", so the follow-up waits.
+    """
+    if clear_leg is None:
+        return None if follow_leg is None else float(clear_depart) + GRACE_MAX_SECONDS
+    clear_arrive = float(clear_depart) + float(clear_leg)
+    # Sent right after the clearing wave, the follow-up leaves later; only a faster follow-up can land first.
+    if follow_leg is not None and float(follow_leg) >= float(clear_leg):
+        return None
+    return clear_arrive + FOLLOW_MARGIN_SECONDS
 
 
 # ---------------------------------------------------------------- troop plan

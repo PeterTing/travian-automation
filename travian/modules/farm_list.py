@@ -20,6 +20,8 @@ from travian.modules.farm_rules import (
     Alerts,
     classify_list,
     clear_wave,
+    clear_wave_speed,
+    follow_delay_until,
     farm_row_action,
     measured_speed_factor,
     merge_clocks,
@@ -1146,6 +1148,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
 
     plans: dict[str, dict | None] = {}
     pending_need: dict[str, dict] = {}
+    clear_legs: dict[str, tuple[float, float | None]] = {}
     skipped = []
     closed_now: set[str] = set()
     stats = {"closed": 0, "cleared": 0, "opened": 0, "single": 0}
@@ -1282,6 +1285,26 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             alerts.once(kind, f"{key}:{slot.get('raid_at') or ''}", text + note)
         return True
 
+    # Rows whose follow-up waits for the clearing wave stay out of the send lane.
+    hold(state["follow_after"].keys())
+
+    def send_due_follows() -> None:
+        current = {row_key(slot): slot for slot in slots}
+        for key, item in list(state["follow_after"].items()):
+            slot = current.get(key)
+            if slot is None or not slot.get("active"):
+                state["follow_after"].pop(key, None)
+                continue
+            if time.time() < float(item.get("not_before") or 0):
+                continue
+            farm_list = info.get(str(slot.get("list_id"))) or {"id": slot.get("list_id")}
+            village_key = str(farm_list.get("village_id") or "")
+            state["follow_after"].pop(key, None)
+            follow_single(farm_list, slot, tribe_of(village_key))
+            if (state["grace"].get(key) or {}).get("pending"):
+                # Not sent: the routine send may take it now, the clearing wave has landed.
+                pass
+
     def farm_rows(farm_list, rows) -> None:
         for slot in rows:
             action = farm_row_action(slot, state)
@@ -1384,6 +1407,14 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 stats["cleared"] += 1
                 units = result.get("units") or {}
                 tribe = result.get("tribe") or tribe
+                departed = time.time()
+                leg = result.get("duration")
+                if leg is None:
+                    factor_, level_ = speed_inputs(state, village_key, now)
+                    leg = one_way_seconds(
+                        slot.get("distance"), clear_wave_speed(tribe, units), world_speed, factor_, level_
+                    )
+                clear_legs[key] = (departed, None if leg is None else float(leg))
                 measured = measured_speed_factor(slot.get("distance"), tribe, units, world_speed, result.get("duration"))
                 if measured is not None:
                     remember_speed(state, village_key, now, factor=measured)
@@ -1418,7 +1449,34 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 stats["opened"] += 1
                 if key in plan_open_keys:
                     alerts.always("plan", f"兵力足夠，清兵後打開 {farm_list.get('name')} ({slot['x']}|{slot['y']})")
+            key = row_key(slot)
+            not_before = None
+            if key in clear_legs:
+                departed, clear_leg = clear_legs[key]
+                factor_, level_ = speed_inputs(state, village_key, time.time())
+                follow_leg = one_way_seconds(
+                    slot.get("distance"), slowest_speed(tribe, slot.get("troops") or {}), world_speed, factor_, level_
+                )
+                not_before = follow_delay_until(departed, clear_leg, follow_leg)
+            if not_before is not None and not_before > time.time():
+                # The clearing wave (Teuton Clubswingers) is slower than this row: the follow-up
+                # waits, and stays out of the send lane, until the clearing wave has landed.
+                state["follow_after"][key] = {
+                    "not_before": float(not_before),
+                    "list_id": str(slot["list_id"]),
+                    "slot_id": str(slot["slot_id"]),
+                }
+                hold([key])
+                open_grace(state, slot, time.time())
+                print(
+                    f"farm follow delayed {farm_list.get('name')} {slot['x']}|{slot['y']} "
+                    f"until={int(not_before - time.time())}s",
+                    flush=True,
+                )
+                continue
             follow_single(farm_list, slot, tribe)
+
+    send_due_follows()
 
     for farm_list in lists:
         key = str(farm_list["id"])

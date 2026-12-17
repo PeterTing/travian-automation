@@ -1,5 +1,6 @@
 """Whole check rounds against a fake page. Checks the wiring, not the game."""
 
+import time
 import unittest
 
 import tests  # noqa: F401  # in-memory store
@@ -181,6 +182,46 @@ class FarmRound(RoundCase):
         self.lane.running = False
         self.run_round()
         self.assertGreaterEqual(self.calls["cover"], 1)
+
+
+class TeutonFollowUp(RoundCase):
+    home = {"t1": 3000, "t5": 300, "t6": 300}
+
+    def setUp(self):
+        self.slots = [
+            row(2, 10, 0, troops={"t5": 1, "t6": 1}),
+            row(2, 11, 1, icon="3", raid_at=NOW - 400, troops={"t5": 1, "t6": 1}),
+        ]
+        super().setUp()
+        module.learn_village = lambda page, village_id: {"tribe": 2, "player": {"villages": {}}}
+        module.read_player = lambda page: {"villages": {"500": {"name": "11", "tribe": 2}}, "account": 6}
+
+        def clear(page, *, village_id, x, y, decide, dry_run=False):
+            if dry_run:
+                return {"ok": True, "dry": True, "duration": None, "tribe": 2}
+            decision = decide(2, dict(self.home))
+            self.calls["clear"].append((x, decision))
+            return {"ok": True, "tribe": 2, "units": decision.get("units") or {}, "decision": decision,
+                    "player": {"villages": {}}, "duration": 3000.0}
+
+        module.send_clear_wave = clear
+
+    def test_teuton_follow_up_waits_for_the_clubswinger_wave_then_goes_alone(self):
+        patrol_tribe = {"enabled": True, "count": 200, "villages": {"500": {"name": "11", "tribe": 2}}}
+        module.start_due_farm_lists(FakePage(), last_sent={}, patrol=patrol_tribe, rules={}, now=NOW, startup=False, lane=self.lane)
+        self.assertEqual(self.calls["clear"][0][1]["units"], {"t1": 200, "t6": 1})
+        # The cavalry follow-up would land before the slower Clubswingers: not sent yet, held back.
+        self.assertEqual(self.calls["single"], [])
+        key = rules.row_key(self.slots[1])
+        waiting = self.saved_state["follow_after"]
+        self.assertIn(key, waiting)
+        self.assertGreater(waiting[key]["not_before"], time.time() + 2900)
+        # Later, once the clearing wave has landed, the check lane sends that one row alone.
+        state = dict(self.saved_state)
+        state["follow_after"] = {key: dict(waiting[key], not_before=time.time() - 1)}
+        module.start_due_farm_lists(FakePage(), last_sent={}, patrol=patrol_tribe, rules=state, now=NOW + 3100, startup=False, lane=self.lane)
+        self.assertEqual(self.calls["single"], [(2, ["s211"], False)])
+        self.assertEqual(self.saved_state["follow_after"], {})
 
 
 class StartupCheck(RoundCase):

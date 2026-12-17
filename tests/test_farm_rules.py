@@ -171,8 +171,36 @@ class ClearWave(unittest.TestCase):
         self.assertEqual(wave["units"], {"t4": 200})
         roman = rules.clear_wave(1, {"t5": 1, "t6": 1}, {"t5": 400, "t6": 5}, ["t5", "t6"])
         self.assertEqual(roman["units"], {"t5": 200, "t6": 1})
-        teuton = rules.clear_wave(2, {"t6": 2}, {"t6": 300}, ["t6"])
-        self.assertEqual(teuton["units"], {"t6": 200})
+        teuton = rules.clear_wave(2, {"t6": 2}, {"t1": 900, "t6": 300}, ["t6"])
+        self.assertEqual(teuton["units"], {"t1": 200, "t6": 1})
+
+    def test_teuton_clear_wave_is_200_clubswingers_plus_slowest_cavalry(self):
+        self.assertEqual(rules.CLEAR_UNIT[2], "t1")
+        wave = rules.clear_wave(2, {"t5": 1, "t6": 1}, {"t1": 900, "t5": 50, "t6": 50}, ["t5", "t6"])
+        # Clubswinger 7 fields/h, Teutonic Knight 9, cavalry 10: the Knight is the slowest cavalry.
+        self.assertEqual(wave["units"], {"t1": 200, "t6": 1})
+        # The wave moves at the Clubswinger speed.
+        self.assertEqual(rules.clear_wave_speed(2, wave["units"]), 7)
+        # Other tribes unchanged.
+        self.assertEqual(rules.CLEAR_UNIT[3], "t4")
+        self.assertEqual(rules.CLEAR_UNIT[7], "t4")
+        self.assertEqual(rules.CLEAR_UNIT[1], "t5")
+
+    def test_teuton_reserve_counts_clubswingers_left_at_home(self):
+        row = {"t5": 1, "t6": 1}
+        # 260 - 200 = 60 clubswingers left; other rainbow cavalry at home t5 50, t6 50 - 1 = 49: ok.
+        ok = rules.clear_wave(2, row, {"t1": 260, "t5": 50, "t6": 50}, ["t5", "t6"])
+        self.assertEqual(ok["units"], {"t1": 200, "t6": 1})
+        # 240 - 200 = 40 left, below 49: skipped.
+        short = rules.clear_wave(2, row, {"t1": 240, "t5": 50, "t6": 50}, ["t5", "t6"])
+        self.assertEqual(short["skip"], "reserve")
+
+    def test_follow_up_waits_when_it_would_land_before_the_clearing_wave(self):
+        # Teuton row of cavalry (9-10 fields/h) follows a Clubswinger wave (7): faster, so it waits.
+        self.assertEqual(rules.follow_delay_until(1000.0, 3000.0, 2200.0), 1000.0 + 3000.0 + rules.FOLLOW_MARGIN_SECONDS)
+        # A follow-up no faster than the clearing wave leaves right away.
+        self.assertIsNone(rules.follow_delay_until(1000.0, 3000.0, 3000.0))
+        self.assertIsNone(rules.follow_delay_until(1000.0, 3000.0, 3500.0))
 
     def test_egyptian_and_spartan_do_not_clear(self):
         self.assertEqual(rules.clear_wave(6, {"t6": 1}, {"t6": 999}, ["t6"])["skip"], "tribe_off")

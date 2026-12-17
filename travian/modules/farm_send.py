@@ -268,6 +268,9 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     alerts = Alerts(notes, now)
     seed_row_clock(state, rows_by_list, auto.get("last_sent") or {}, now, rng)
     stamped: set[str] = set()
+    # Rows whose follow-up waits for a slower clearing wave are held until the check lane sends them.
+    waiting_follow = set(state.get("follow_after") or {}) - lane.blocked()
+    lane.block(waiting_follow)
     # Lists the game refused a moment ago wait out their retry time instead of being tried every few seconds.
     lane.backoff = {key: until for key, until in lane.backoff.items() if until > now}
     # Rows the game refused (no troops for them) wait on their own, so they never sink the rest of their list.
@@ -350,6 +353,7 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     wake = next_send_at(sendable_rows(), state, clock(), blocked=lane.blocked())
     waiting = [until for key, until in lane.backoff.items() if live_rows(rows_by_list.get(key, []))]
     waiting += list(lane.row_retry.values())
+    lane.unblock(waiting_follow)
     return min([wake] + waiting)
 
 
