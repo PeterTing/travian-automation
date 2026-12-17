@@ -373,7 +373,7 @@ class SendRound(unittest.TestCase):
 
     def test_a_refused_list_waits_before_the_next_try(self):
         lane = SendLane(clock=lambda: NOW)
-        lane_module.send_rows = lambda *a, **k: {"ok": False, "reason": "村莊裡沒有足夠的軍隊。"}
+        lane_module.send_rows = lambda *a, **k: {"ok": False, "reason": "TimeoutError"}
         wake = lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
         self.assertEqual(set(lane.backoff), {"1", "2"})
         self.assertEqual(wake, NOW + 60)  # nothing else due: the usual one-minute look
@@ -383,6 +383,37 @@ class SendRound(unittest.TestCase):
         self.assertEqual(tried, [])
         lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW + 91, rng=FixedRng(0.0))
         self.assertEqual(sorted(tried), ["1", "2"])
+
+    def test_refused_rows_wait_alone_and_never_sink_their_list(self):
+        lane = SendLane(clock=lambda: NOW)
+        refused = rules.row_key(self.rows[1])
+
+        def partly(page, list_id, slot_ids, **kwargs):
+            self.calls.append((str(list_id), sorted(slot_ids)))
+            arrivals = [{"slot_id": "s1-2", "failed": True}] if "s1-2" in slot_ids else []
+            return {"ok": True, "raids_sent": len(slot_ids) - len(arrivals), "arrivals": arrivals}
+
+        lane_module.send_rows = partly
+        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
+        self.assertIn(refused, lane.row_retry)
+        self.assertEqual(lane.row_retry[refused], NOW + 600)
+        saved = MEMORY["automations"]["farm_list"]["rules"]["row_sent"]
+        self.assertNotIn(refused, saved)
+        # Ten minutes on: s1-1 is due again; the refused row is not yet, so it does not ride along.
+        self.calls = []
+        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW + 599, rng=FixedRng(0.0))
+        self.assertEqual(self.calls, [])
+        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW + 601, rng=FixedRng(0.0))
+        self.assertIn(("1", ["s1-1", "s1-2"]), self.calls)
+
+    def test_a_whole_refusal_holds_only_those_rows(self):
+        lane = SendLane(clock=lambda: NOW)
+        lane_module.send_rows = lambda page, list_id, slot_ids, **k: (
+            {"ok": False, "raids_sent": 0, "arrivals": [], "reason": "村莊裡沒有足夠的軍隊。"} if str(list_id) == "1"
+            else {"ok": True, "raids_sent": 1, "arrivals": []})
+        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
+        self.assertEqual(lane.backoff, {})
+        self.assertEqual(set(lane.row_retry), {rules.row_key(self.rows[0]), rules.row_key(self.rows[1])})
 
     def test_late_rows_are_reported(self):
         lane = SendLane(clock=lambda: NOW)

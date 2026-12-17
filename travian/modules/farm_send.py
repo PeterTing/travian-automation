@@ -20,6 +20,8 @@ import threading
 import time
 
 from travian.modules.farm_rules import (
+    SEND_EARLIEST_SECONDS,
+    SEND_TARGET_LATEST_SECONDS,
     Alerts,
     body_shape,
     check_send_body,
@@ -58,6 +60,7 @@ class SendLane:
         self.whole_list_only = False
         self.active_last_round: set[str] = set()
         self.backoff: dict[str, float] = {}
+        self.row_retry: dict[str, float] = {}
 
     def begin_send(self) -> None:
         with self._cond:
@@ -265,7 +268,17 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     stamped: set[str] = set()
     # Lists the game refused a moment ago wait out their retry time instead of being tried every few seconds.
     lane.backoff = {key: until for key, until in lane.backoff.items() if until > now}
-    sendable = {key: rows for key, rows in rows_by_list.items() if key not in lane.backoff}
+    # Rows the game refused (no troops for them) wait on their own, so they never sink the rest of their list.
+    lane.row_retry = {key: until for key, until in lane.row_retry.items() if until > now}
+
+    def sendable_rows() -> dict:
+        return {
+            key: [slot for slot in rows if row_key(slot) not in lane.row_retry]
+            for key, rows in rows_by_list.items()
+            if key not in lane.backoff
+        }
+
+    sendable = sendable_rows()
     for batch in schedule_sends(sendable, state, clock(), blocked=lane.blocked()):
         list_id = batch["list_id"]
         farm_list = lists.get(list_id) or {"id": list_id}
@@ -287,7 +300,12 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
             lane.end_send()
         sent_at = clock()
         if not result.get("ok"):
-            lane.backoff[list_id] = sent_at + rng.uniform(*RETRY_SECONDS)
+            if "arrivals" in result:
+                # The game answered and refused the whole request: these rows wait, the rest of the list does not.
+                for slot in rows:
+                    lane.row_retry[row_key(slot)] = sent_at + rng.uniform(*RETRY_SECONDS)
+            else:
+                lane.backoff[list_id] = sent_at + rng.uniform(*RETRY_SECONDS)
             if result.get("whole") and not lane.whole_list_only:
                 lane.whole_list_only = True
                 alerts.always(
@@ -299,6 +317,9 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
             continue
         times, refused = arrivals_by_key(rows, result.get("arrivals"))
         done = [row_key(slot) for slot in rows if row_key(slot) not in refused]
+        for key in refused:
+            # No troops for this row now; try it again on its own clock, like the next list click would.
+            lane.row_retry[key] = sent_at + rng.uniform(SEND_EARLIEST_SECONDS, SEND_TARGET_LATEST_SECONDS)
         record_sent(state, done, sent_at, rng)
         stamp_grace_sends(state, done, sent_at, times)
         stamped.update(done)
@@ -323,9 +344,9 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     text = alerts.render()
     if text:
         notify(text)
-    sendable = {key: rows for key, rows in rows_by_list.items() if key not in lane.backoff}
-    wake = next_send_at(sendable, state, clock(), blocked=lane.blocked())
+    wake = next_send_at(sendable_rows(), state, clock(), blocked=lane.blocked())
     waiting = [until for key, until in lane.backoff.items() if live_rows(rows_by_list.get(key, []))]
+    waiting += list(lane.row_retry.values())
     return min([wake] + waiting)
 
 
