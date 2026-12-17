@@ -316,6 +316,7 @@ def _read_drawn_rows(page, list_id: int) -> list:
                     y: coord ? Number(coord[2]) : null,
                     off: tr.classList.contains("disabled"),
                     loss: cls.includes("attack_lost"),
+                    won_loss: cls.includes("withLosses") && !cls.includes("withoutLosses"),
                     icon_class: cls,
                     raid_at: clock ? clock[0] : "",
                     oasis: /oasis|綠洲/i.test(text),
@@ -478,7 +479,7 @@ def merge_visible_rows(slots: list, visible: list) -> list:
                 "slot_id": row.get("slot_id"),
                 "x": row["x"],
                 "y": row["y"],
-                "icon": "3" if row.get("loss") else "1",
+                "icon": "3" if row.get("loss") else ("2" if row.get("won_loss") else "1"),
                 "raid_at": row.get("raid_at") or "",
                 "active": state == "on",
                 "active_state": state,
@@ -492,7 +493,9 @@ def merge_visible_rows(slots: list, visible: list) -> list:
             slot["slot_id"] = row["slot_id"]
         if row.get("loss"):
             slot["icon"] = "3"
-        elif row.get("icon_class"):
+        elif row.get("won_loss"):
+            slot["icon"] = "2"
+        elif "withoutLosses" in str(row.get("icon_class") or ""):
             slot["icon"] = "1"
         incoming = str(row.get("raid_at") or "")
         try:
@@ -681,14 +684,21 @@ def _slot_is_off(page, slot_id) -> bool:
     return "disabled" in ((row.first.get_attribute("class") or "").split())
 
 
-def deactivate_slot(page, list_id: int, slot_id) -> bool:
-    """Turn off one farm-list row after a clearing wave still came back as a red sword."""
+def deactivate_slot(page, list_id: int, slot_id) -> str:
+    """Turn off one farm-list row.
+
+    Returns "closed" when this call switched it off, "already" when the row was
+    already off, and "" when it could not be switched off.
+    """
     if not _ensure_farm_list_expanded(page, int(list_id)):
-        return False
+        return ""
     row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
     if row.count() == 0:
-        return False
-    return _deactivate_row(page, row.first) is not None
+        return ""
+    result = _deactivate_row(page, row.first)
+    if result is None:
+        return ""
+    return "already" if result.get("already") else "closed"
 
 
 def _deactivate_row(page, row) -> dict | None:
@@ -696,7 +706,7 @@ def _deactivate_row(page, row) -> dict | None:
     if not slot_id:
         return None
     if "disabled" in ((row.get_attribute("class") or "").split()):
-        return {"slot_id": slot_id}
+        return {"slot_id": slot_id, "already": True}
 
     _dismiss_context_menu(page)
     menu = row.locator("td.openContextMenu a")

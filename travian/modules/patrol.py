@@ -33,12 +33,14 @@ DEFAULT_COUNT = 200
 TROOP_CHECK_SECONDS = 3600
 # Fields per hour on a 1x world. The slowest troop in a wave sets its arrival.
 UNIT_FIELDS_PER_HOUR = {
+    # t1-t6 match support.travian.com article 187 (Infantry and Cavalry Units comparison table).
+    # t7-t10 (siege, chief, settler) are not in that table and are kept as before.
     1: {"t1": 6, "t2": 5, "t3": 7, "t4": 16, "t5": 14, "t6": 10, "t7": 4, "t8": 3, "t9": 4, "t10": 5},
     2: {"t1": 7, "t2": 7, "t3": 6, "t4": 9, "t5": 10, "t6": 9, "t7": 4, "t8": 3, "t9": 4, "t10": 5},
     3: {"t1": 7, "t2": 6, "t3": 17, "t4": 19, "t5": 16, "t6": 13, "t7": 4, "t8": 3, "t9": 5, "t10": 5},
-    6: {"t1": 6, "t2": 6, "t3": 7, "t4": 16, "t5": 15, "t6": 9, "t7": 4, "t8": 3, "t9": 5, "t10": 5},
-    7: {"t1": 6, "t2": 6, "t3": 19, "t4": 16, "t5": 16, "t6": 19, "t7": 4, "t8": 3, "t9": 5, "t10": 5},
-    8: {"t1": 7, "t2": 6, "t3": 17, "t4": 19, "t5": 16, "t6": 13, "t7": 4, "t8": 3, "t9": 5, "t10": 5},
+    6: {"t1": 7, "t2": 6, "t3": 7, "t4": 16, "t5": 15, "t6": 10, "t7": 4, "t8": 3, "t9": 5, "t10": 5},
+    7: {"t1": 6, "t2": 6, "t3": 19, "t4": 16, "t5": 15, "t6": 14, "t7": 4, "t8": 3, "t9": 5, "t10": 5},
+    8: {"t1": 6, "t2": 9, "t3": 8, "t4": 6, "t5": 16, "t6": 9, "t7": 4, "t8": 3, "t9": 5, "t10": 5},
 }
 
 # First troop icon on the send form. u1 Roman, u21 Gaul, u51 Egyptian, u61 Hun, u71 Spartan.
@@ -54,6 +56,25 @@ SPRITE_TRIBE = (
 
 def target_key(list_id, x, y) -> str:
     return f"{list_id}:{int(x)}:{int(y)}"
+
+
+def sword_color(icon) -> str | None:
+    """Last-raid icon as a sword colour.
+
+    Page data uses numbers: 1 won without losses (green), 2 won with losses (yellow),
+    3 lost (red). The drawn row uses class names such as attack_won_withoutLosses_small,
+    attack_won_withLosses_small and attack_lost_small.
+    """
+    text = str(icon or "").strip().lower()
+    if not text or text == "-":
+        return None
+    if text == "3" or "attack_lost" in text:
+        return "red"
+    if text == "2" or ("withlosses" in text and "withoutlosses" not in text):
+        return "yellow"
+    if text == "1" or "withoutlosses" in text:
+        return "green"
+    return None
 
 
 def tribe_from_sprite(unit_class: int | None) -> int | None:
@@ -535,12 +556,17 @@ def red_sword_slots(page) -> list[dict]:
             const found = [];
             for (const farmList of (data.ownPlayer && data.ownPlayer.farmLists) || []) {
                 const slots = farmList.slots || farmList.targets || [];
+                let order = 0;
                 for (const slot of slots) {
                     const raid = slot.lastRaid || {};
                     const target = slot.target || slot.coordinates || {};
                     const icon = raid.icon || raid.state || raid.type || "";
                     if (target.x === undefined || target.y === undefined) continue;
+                    const targetType = String(
+                        target.type ?? target.targetType ?? target.kind ?? slot.targetType ?? slot.type ?? ""
+                    );
                     found.push({
+                        order: order++,
                         list_id: farmList.id,
                         village_id: farmList.ownerVillage ? farmList.ownerVillage.id : null,
                         slot_id: slot.id,
@@ -558,8 +584,14 @@ def red_sword_slots(page) -> list[dict]:
                             target.name, target.villageName, target.playerName,
                             slot.name, slot.villageName, slot.playerName,
                         ].filter(Boolean).join(" "),
-                        target_type: String(target.type || slot.targetType || slot.type || ""),
-                        is_oasis: /oasis|綠洲|绿洲/i.test([
+                        target_type: targetType,
+                        village_name: String(target.villageName || slot.villageName || ""),
+                        player_name: String(target.playerName || slot.playerName || ""),
+                        disabled_note: String(
+                            slot.deactivationReason ?? slot.disabledReason ?? slot.inactiveReason ?? slot.deactivatedBy ?? ""
+                        ),
+                        is_oasis: (target.isOasis === true || slot.isOasis === true || /oasis/i.test(targetType)) ? true
+                            : /oasis|綠洲|绿洲/i.test([
                             target.name, target.villageName, target.playerName,
                             slot.name, slot.villageName,
                         ].filter(Boolean).join(" ")) ? true : (
@@ -571,7 +603,8 @@ def red_sword_slots(page) -> list[dict]:
                         troops: troopMap(slot),
                         running: Array.isArray(slot.runningAttacks) ? slot.runningAttacks.length : Number(slot.runningAttacks || 0),
                         is_running: slot.isRunning === true,
-                        keys: found.length === 0 ? Object.keys(slot).slice(0, 16) : undefined,
+                        keys: found.length === 0 ? Object.keys(slot).slice(0, 24) : undefined,
+                        target_keys: found.length === 0 ? Object.keys(target).slice(0, 24) : undefined,
                     });
                 }
             }
