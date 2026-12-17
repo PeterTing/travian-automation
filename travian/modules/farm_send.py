@@ -318,7 +318,13 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                     "skipped",
                     "開始鍵只會整張送：之後整張一起送（同一張的列一起計時），清兵後的單列送出改等例行送單",
                 )
-            alerts.every("skipped", f"{list_id}:send", f"{name}：送出失敗（{result.get('reason')}）")
+            if "arrivals" in result and "足夠" in str(result.get("reason") or ""):
+                # The game refused the whole request for lack of troops: every row in it was skipped.
+                # One line per row, each row at most once per 30 minutes, all in this round's one message.
+                for slot in rows:
+                    alerts.every("skipped", row_key(slot), f"{farm._describe(farm_list, slot)}：兵不夠，這列被跳過")
+            else:
+                alerts.every("skipped", f"{list_id}:send", f"{name}：送出失敗（{result.get('reason')}）")
             print(f"send {name} failed {result.get('reason')}", flush=True)
             continue
         times, refused = arrivals_by_key(rows, result.get("arrivals"))

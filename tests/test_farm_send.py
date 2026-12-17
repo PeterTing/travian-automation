@@ -425,6 +425,29 @@ class SendRound(unittest.TestCase):
         lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
         self.assertEqual(lane.backoff, {"1": NOW + 20, "2": NOW + 20})
 
+    def test_whole_refusal_for_lack_of_troops_reports_each_row_once_in_one_message(self):
+        lane = SendLane(clock=lambda: NOW)
+        lane_module.send_rows = lambda page, list_id, slot_ids, **k: (
+            {"ok": False, "raids_sent": 0, "arrivals": [], "reason": "村莊裡沒有足夠的軍隊。"} if str(list_id) == "1"
+            else {"ok": True, "raids_sent": 1, "arrivals": []})
+        messages = []
+        lane_module.send_round(self.page(), lane, notify=messages.append, clock=lambda: NOW, rng=FixedRng(0.0))
+        self.assertEqual(len(messages), 1)
+        lines = [line for line in messages[0].splitlines() if "兵不夠，這列被跳過" in line]
+        self.assertEqual(len(lines), 2)  # both rows of list 1, listed in the one message
+        self.assertIn("(1|0)", messages[0])
+        self.assertIn("(2|0)", messages[0])
+        # Within 30 minutes the same rows are not reported again.
+        lane.row_retry = {}
+        again = []
+        lane_module.send_round(self.page(), lane, notify=again.append, clock=lambda: NOW + 120, rng=FixedRng(0.0))
+        self.assertEqual(again, [])
+        # After the cooldown they are reported again.
+        lane.row_retry = {}
+        later = []
+        lane_module.send_round(self.page(), lane, notify=later.append, clock=lambda: NOW + 1801, rng=FixedRng(0.0))
+        self.assertEqual(sum("兵不夠，這列被跳過" in line for line in later[0].splitlines()), 2)
+
     def test_late_rows_are_reported(self):
         lane = SendLane(clock=lambda: NOW)
         lane.active_last_round = {rules.row_key(self.rows[0])}

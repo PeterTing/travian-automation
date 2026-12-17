@@ -1271,6 +1271,13 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         lane.yield_to_send()
         open_farm_lists(page)
         outcome = deactivate_slot(page, int(slot["list_id"]), slot["slot_id"]) if slot.get("slot_id") is not None else ""
+        if not outcome and slot.get("slot_id") is not None:
+            # One more try on a freshly loaded page: a menu click can miss while the lists redraw.
+            lane.yield_to_send()
+            open_farm_lists(page, fresh=True)
+            outcome = deactivate_slot(page, int(slot["list_id"]), slot["slot_id"])
+            if outcome:
+                print(f"farm close retry ok {farm_list.get('name')} {slot.get('x')}|{slot.get('y')}", flush=True)
         text = _describe(farm_list, slot, color)
         print(f"farm close {reason} {farm_list.get('name')} {slot.get('x')}|{slot.get('y')} -> {outcome or 'failed'}", flush=True)
         if not outcome:
@@ -1295,10 +1302,13 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             if slot is None or not slot.get("active"):
                 state["follow_after"].pop(key, None)
                 continue
-            if time.time() < float(item.get("not_before") or 0):
-                continue
             farm_list = info.get(str(slot.get("list_id"))) or {"id": slot.get("list_id")}
             village_key = str(farm_list.get("village_id") or "")
+            # Only a Teuton clearing wave (Clubswingers) is slower than the follow-up.
+            if tribe_of(village_key) != 2:
+                pass
+            elif time.time() < float(item.get("not_before") or 0):
+                continue
             state["follow_after"].pop(key, None)
             follow_single(farm_list, slot, tribe_of(village_key))
             if (state["grace"].get(key) or {}).get("pending"):
@@ -1414,7 +1424,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     leg = one_way_seconds(
                         slot.get("distance"), clear_wave_speed(tribe, units), world_speed, factor_, level_
                     )
-                clear_legs[key] = (departed, None if leg is None else float(leg))
+                clear_legs[key] = (departed, None if leg is None else float(leg), dict(units), tribe)
                 measured = measured_speed_factor(slot.get("distance"), tribe, units, world_speed, result.get("duration"))
                 if measured is not None:
                     remember_speed(state, village_key, now, factor=measured)
@@ -1452,12 +1462,22 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             key = row_key(slot)
             not_before = None
             if key in clear_legs:
-                departed, clear_leg = clear_legs[key]
+                departed, clear_leg, clear_units, clear_tribe = clear_legs[key]
                 factor_, level_ = speed_inputs(state, village_key, time.time())
+                follow_tribe = clear_tribe or tribe or tribe_of(village_key)
                 follow_leg = one_way_seconds(
-                    slot.get("distance"), slowest_speed(tribe, slot.get("troops") or {}), world_speed, factor_, level_
+                    slot.get("distance"), slowest_speed(follow_tribe, slot.get("troops") or {}), world_speed, factor_, level_
                 )
-                not_before = follow_delay_until(departed, clear_leg, follow_leg)
+                # Compare like with like: both legs from the speed table. The confirm-page duration
+                # only says when the clearing wave lands.
+                clear_table_leg = one_way_seconds(
+                    slot.get("distance"), clear_wave_speed(follow_tribe, clear_units), world_speed, factor_, level_
+                )
+                if follow_leg is None or clear_table_leg is None or follow_leg >= clear_table_leg:
+                    not_before = None
+                else:
+                    not_before = follow_delay_until(departed, clear_leg, follow_leg)
+                tribe = follow_tribe
             if not_before is not None and not_before > time.time():
                 # The clearing wave (Teuton Clubswingers) is slower than this row: the follow-up
                 # waits, and stays out of the send lane, until the clearing wave has landed.
