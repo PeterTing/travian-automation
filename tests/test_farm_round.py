@@ -1,41 +1,14 @@
-"""One whole farm round against a fake page. Checks the wiring, not the game."""
+"""Whole check rounds against a fake page. Checks the wiring, not the game."""
 
-import sys
-import types
 import unittest
 
-_store = types.ModuleType("travian.store")
-_store.load = lambda: {"automations": {"farm_list": {}}}
-_store.update = lambda mutator: None
-sys.modules.setdefault("travian.store", _store)
-_browser = types.ModuleType("travian.browser")
-_browser.WAIT_FOR_TIMEOUT_MS = 5000
-_browser.browser_page = None
-sys.modules.setdefault("travian.browser", _browser)
-
-from travian.modules import farm_list as module  # noqa: E402
-from travian.modules import farm_rules as rules  # noqa: E402
+import tests  # noqa: F401  (in-memory store)
+from travian.modules import farm_list as module
+from travian.modules import farm_rules as rules
+from travian.modules.farm_send import SendLane
+from travian.modules.patrol import UNIT_FIELDS_PER_HOUR
 
 NOW = 1_797_500_000.0
-
-
-class FakeButton:
-    first = None
-
-    def __init__(self):
-        self.first = self
-
-    def count(self):
-        return 1
-
-    def get_attribute(self, name):
-        return "startFarmList"
-
-    def inner_text(self, timeout=None):
-        return "Start (3)"
-
-    def locator(self, selector):
-        return self
 
 
 class FakePage:
@@ -44,14 +17,11 @@ class FakePage:
     def screenshot(self, **kwargs):
         return None
 
-    def locator(self, selector):
-        return FakeButton()
-
     def wait_for_timeout(self, ms):
         return None
 
 
-def row(list_id, x, order, active=True, icon="1", name="", troops=None, raid_at=None, y=0):
+def row(list_id, x, order, active=True, icon="1", name="", troops=None, raid_at=None, y=0, distance=3.0):
     return {
         "list_id": list_id,
         "village_id": 500,
@@ -62,43 +32,46 @@ def row(list_id, x, order, active=True, icon="1", name="", troops=None, raid_at=
         "active": active,
         "active_state": "on" if active else "off",
         "icon": icon,
+        "raid_class": "",
         "target_name": name,
         "troops": troops or {"t4": 1, "t5": 1, "t6": 1},
-        "distance": 3.0,
+        "distance": distance,
         "raid_at": raid_at,
     }
 
 
-class FarmRound(unittest.TestCase):
+class RoundCase(unittest.TestCase):
+    home = {"t4": 2000, "t5": 300, "t6": 300}
+    ts_level = 0
+    probe_seconds = None
+
     def setUp(self):
-        self.calls = {"close": [], "open": [], "clear": [], "click": []}
-        self.slots = [
-            # Non-oasis list 1: second row has a yellow sword.
-            row(1, 1, 0, name="PFirst's village"),
-            row(1, 2, 1, icon="2", name="WoodWarrior's village", raid_at=NOW - 300),
-            row(1, -70, 2, active=False, name="Natars -70|56", y=56),
-            # Oasis list 2 (first row has no name): a red open row and an off row.
-            row(2, 10, 0),
-            row(2, 11, 1, icon="3", raid_at=NOW - 400),
-            row(2, 12, 2, active=False),
-        ]
-        lists = [
+        self.calls = {"close": [], "open": [], "clear": [], "probe": [], "single": [], "whole": [], "cover": 0}
+        self.saved_state = {}
+        self.lane = SendLane()
+        self.lane.running = True
+        self.lane.beat()
+        self.lists = [
             {"id": 1, "name": "dead", "village_id": 500, "village": "09-3C"},
             {"id": 2, "name": "oasis-iron-brick", "village_id": 500, "village": "09-3C"},
         ]
         patches = {
             "open_farm_lists": lambda page, fresh=False: None,
-            "list_farm_lists": lambda page: [dict(item) for item in lists],
+            "list_farm_lists": lambda page: [dict(item) for item in self.lists],
             "read_player": lambda page: {"villages": {"500": {"name": "09-3C", "tribe": 7}}, "account": 6},
             "red_sword_slots": lambda page: [dict(item) for item in self.slots],
             "read_ownership_notice": lambda page: "由於所有權變更，以下目標已被停用：Natars -70|56",
             "learn_village": lambda page, village_id: {"tribe": 7, "player": {"villages": {}}},
-            "_home_troops": lambda page: {"t4": 2000, "t5": 300, "t6": 300},
+            "_home_troops": lambda page: dict(self.home),
+            "list_buildings": lambda page: [{"gid": 14, "level": self.ts_level}, {"gid": 16, "level": 20}],
             "deactivate_slot": self.fake_close,
             "activate_slot": self.fake_open,
             "send_clear_wave": self.fake_clear,
-            "_click_and_count_raids": self.fake_click,
-            "update": lambda mutator: None,
+            "send_rows": self.fake_send_rows,
+            "send_round": self.fake_cover,
+            "_click_and_count_raids": self.fake_whole_click,
+            "_save_rules": lambda state: self.saved_state.update(rules.normalize_rules(state)),
+            "_save_patrol": lambda patrol: None,
         }
         self.saved = {name: getattr(module, name) for name in patches}
         for name, value in patches.items():
@@ -116,20 +89,52 @@ class FarmRound(unittest.TestCase):
         self.calls["open"].append(slot_id)
         return True
 
-    def fake_clear(self, page, *, village_id, x, y, decide):
-        decision = decide(7, {"t4": 2000, "t5": 300, "t6": 300})
+    def fake_clear(self, page, *, village_id, x, y, decide, dry_run=False):
+        if dry_run:
+            self.calls["probe"].append(x)
+            return {"ok": True, "dry": True, "duration": self.probe_seconds, "tribe": 7}
+        decision = decide(7, dict(self.home))
         self.calls["clear"].append((x, decision))
         return {"ok": True, "tribe": 7, "units": decision["units"], "decision": decision, "player": {"villages": {}}}
 
-    def fake_click(self, page, button, response_timeout=20_000):
-        self.calls["click"].append(response_timeout)
-        return {"raids_sent": 2, "arrivals": [{"x": 10, "y": 0, "at": NOW + 600, "failed": False}, {"x": 11, "y": 0, "at": NOW + 600, "failed": False}]}
+    def fake_send_rows(self, page, list_id, slot_ids, *, allow_whole_list=False, timeout_ms=20_000):
+        self.calls["single"].append((int(list_id), list(slot_ids), allow_whole_list))
+        return {"ok": True, "raids_sent": len(slot_ids), "arrivals": []}
+
+    def fake_cover(self, page, lane, notify=print, **kwargs):
+        self.calls["cover"] += 1
+        return NOW + 60
+
+    def fake_whole_click(self, *args, **kwargs):
+        self.calls["whole"].append(args)
+        return {"raids_sent": 99, "arrivals": []}
+
+    def run_round(self, state=None, now=NOW, startup=False):
+        patrol = {"enabled": True, "count": 200, "villages": {"500": {"name": "09-3C", "tribe": 7}}}
+        return module.start_due_farm_lists(
+            FakePage(), last_sent={}, patrol=patrol, rules=state or {}, now=now, startup=startup, lane=self.lane
+        )
+
+
+class FarmRound(RoundCase):
+    def setUp(self):
+        self.slots = [
+            # Non-oasis list 1: second row has a yellow sword (drawn class), first row green.
+            row(1, 1, 0, name="PFirst's village"),
+            dict(row(1, 2, 1, icon="1", name="WoodWarrior's village", raid_at=NOW - 300),
+                 raid_class="lastRaidState attack_won_withLosses_small"),
+            row(1, -70, 2, active=False, name="Natars -70|56", y=56),
+            # Oasis list 2 (first row has no name): a red open row and an off row.
+            row(2, 10, 0),
+            row(2, 11, 1, icon="3", raid_at=NOW - 400),
+            row(2, 12, 2, active=False),
+        ]
+        super().setUp()
 
     def test_round(self):
-        patrol = {"enabled": True, "count": 200, "villages": {"500": {"name": "09-3C", "tribe": 7}}}
-        result = module.start_due_farm_lists(FakePage(), last_sent={}, next_due={}, patrol=patrol, rules={}, now=NOW)
+        result = self.run_round()
         text = result["alert_text"]
-        # Non-oasis yellow row switched off and reported with a link.
+        # Non-oasis yellow row switched off and reported with a link (yellow read from the drawn class).
         self.assertIn("s12", self.calls["close"])
         self.assertIn("非綠洲羊單黃/紅劍", text)
         self.assertIn("黃劍", text)
@@ -139,30 +144,116 @@ class FarmRound(unittest.TestCase):
         self.assertNotIn("s1-70", self.calls["close"] + self.calls["open"])
         # Oasis: the red row and one planned off row were cleared with 200 Steppe Riders + 1 Marauder.
         cleared = [x for x, _ in self.calls["clear"]]
-        self.assertIn(11, cleared)
-        self.assertIn(12, cleared)
+        self.assertEqual(sorted(cleared), [11, 12])
         self.assertEqual(self.calls["clear"][0][1]["units"], {"t4": 200, "t6": 1})
         self.assertIn("s212", self.calls["open"])
         self.assertNotIn("s211", self.calls["close"])
-        # Both lists were started.
-        self.assertEqual(len(self.calls["click"]), 2)
+
+    def test_after_clearing_only_that_row_is_sent(self):
+        self.run_round()
+        # One send per cleared row, each naming that one row, never the whole list.
+        self.assertEqual(sorted(self.calls["single"]), [(2, ["s211"], False), (2, ["s212"], False)])
+        self.assertEqual(self.calls["whole"], [])
+        # Its clock and grace are set; nothing is still held from the send lane.
+        self.assertIn(rules.row_key(self.slots[4]), self.saved_state["row_sent"])
+        self.assertIn(rules.row_key(self.slots[5]), self.saved_state["grace"])
+        self.assertEqual(self.lane.blocked(), set())
+
+    def test_failed_single_send_waits_with_pending_grace(self):
+        self.fake_send_rows = lambda *a, **k: {"ok": False, "reason": "guard: whole list", "whole": True}
+        module.send_rows = self.fake_send_rows
+        result = self.run_round()
+        grace = self.saved_state["grace"][rules.row_key(self.slots[5])]
+        self.assertTrue(grace.get("pending"))
+        self.assertIn("清兵後單列送出沒成功", result["alert_text"])
+        self.assertEqual(self.calls["whole"], [])
 
     def test_reopened_row_is_not_closed_by_its_old_red_sword(self):
-        patrol = {"enabled": True, "count": 200, "villages": {"500": {"name": "09-3C", "tribe": 7}}}
-        state = rules.normalize_rules({})
-        module.start_due_farm_lists(FakePage(), last_sent={}, next_due={}, patrol=patrol, rules=state, now=NOW)
-        saved = {}
-        original = module._save_rules
-        module._save_rules = lambda value: saved.update(value)
-        try:
-            module.start_due_farm_lists(FakePage(), last_sent={}, next_due={}, patrol=patrol, rules={}, now=NOW)
-        finally:
-            module._save_rules = original
-        self.calls = {"close": [], "open": [], "clear": [], "click": []}
+        self.run_round()
+        state = dict(self.saved_state)
+        self.calls = {key: ([] if isinstance(value, list) else 0) for key, value in self.calls.items()}
         # Next round: same old red report, the follow-up has not landed yet.
-        module.start_due_farm_lists(FakePage(), last_sent={}, next_due={}, patrol=patrol, rules=saved, now=NOW + 120)
+        self.run_round(state, now=NOW + 120)
         self.assertNotIn("s211", self.calls["close"])
         self.assertNotIn(11, [x for x, _ in self.calls["clear"]])
+
+    def test_send_lane_down_means_this_lane_sends(self):
+        self.lane.running = False
+        self.run_round()
+        self.assertGreaterEqual(self.calls["cover"], 1)
+
+
+class StartupCheck(RoundCase):
+    # Short trips (one wave each) and two Horse Archers at home: two of the eight open rows fit.
+    home = {"t4": 30, "t5": 2, "t6": 30}
+
+    def setUp(self):
+        self.slots = [row(2, 10 + index, index, distance=1.0) for index in range(8)]
+        self.slots.append(row(2, 30, 8, active=False, distance=1.0))
+        # An off row that is not on record as closed by the bot: cleared and opened later, not at start-up.
+        self.slots.append(row(2, 31, 9, active=False, distance=1.0))
+        super().setUp()
+
+    def test_startup_closes_every_excess_row_at_once(self):
+        self.assertFalse(self.lane.init_done.is_set())
+        result = self.run_round(startup=True)
+        # Six rows over the limit, all closed in this one round, from the end of the list.
+        self.assertEqual(self.calls["close"], [f"s2{10 + index}" for index in range(2, 8)])
+        self.assertEqual(result["closed"], 6)
+        # Start-up only closes: nothing is cleared or opened, and the send lane may start now.
+        self.assertEqual(self.calls["clear"], [])
+        self.assertEqual(self.calls["open"], [])
+        self.assertTrue(self.lane.init_done.is_set())
+        self.assertEqual(self.lane.blocked(), set())
+        self.assertIn("兵力不足", result["alert_text"])
+
+    def test_closing_rows_are_held_from_the_send_lane(self):
+        seen = []
+        original = self.fake_close
+
+        def close(page, list_id, slot_id):
+            seen.append(set(self.lane.blocked()))
+            return original(page, list_id, slot_id)
+
+        module.deactivate_slot = close
+        self.run_round(startup=True)
+        closing = {rules.row_key(slot) for slot in self.slots[2:8]}
+        self.assertTrue(seen and all(closing <= held for held in seen))
+        self.assertEqual(self.lane.blocked(), set())
+
+
+class SpeedInPlan(RoundCase):
+    home = {"t4": 300, "t5": 60, "t6": 60}
+
+    def setUp(self):
+        self.slots = [row(2, 10 + index, index, distance=9.5) for index in range(8)]
+        super().setUp()
+        self.plan_inputs = []
+        real_plan = rules.plan_village
+
+        def plan(*args, **kwargs):
+            self.plan_inputs.append((kwargs.get("artifact"), kwargs.get("ts_level")))
+            return real_plan(*args, **kwargs)
+
+        self.saved["plan_village"] = module.plan_village
+        module.plan_village = plan
+
+    def test_artifact_probe_and_tournament_level_are_used(self):
+        speed = UNIT_FIELDS_PER_HOUR[7]["t4"]
+        # A 2x artefact: the probe sees half the plain travel time.
+        self.probe_seconds = round(9.5 / speed * 3600 / 2)
+        self.ts_level = 10
+        self.run_round(startup=True)
+        info = self.saved_state["speed"]["500"]
+        self.assertEqual(rules.snap_speed_factor(info["factor"]), 2.0)
+        self.assertEqual(info["ts"], 10)
+        self.assertEqual(self.plan_inputs, [(2.0, 10)])
+
+    def test_unreadable_speed_counts_as_none(self):
+        self.probe_seconds = None
+        module.list_buildings = lambda page: (_ for _ in ()).throw(RuntimeError("no dorf2"))
+        self.run_round(startup=True)
+        self.assertEqual(self.plan_inputs, [(1.0, 0)])
 
 
 if __name__ == "__main__":

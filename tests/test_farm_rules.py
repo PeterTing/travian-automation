@@ -280,7 +280,7 @@ class Alerting(unittest.TestCase):
         for index in range(15):
             first.always("plan", f"row {index}")
         text = first.render()
-        self.assertIn("【綠洲列超過 11 分鐘未發】", text)
+        self.assertIn("【羊單列超過 11 分鐘未發】", text)
         self.assertIn("…另 3 筆", text)
         later = rules.Alerts(state, now=1000 + rules.COOLDOWN_SECONDS["overdue"] + 1)
         self.assertTrue(later.every("overdue", "row", "late"))
