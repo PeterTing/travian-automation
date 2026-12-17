@@ -1,4 +1,4 @@
-"""Start due farm lists from named intervals and stored last_sent."""
+"""Farm-list round. Regular sends stay quiet; Telegram only hears about problems."""
 
 import time
 
@@ -6,6 +6,9 @@ from travian.modules.farm_list import start_due_farm_lists
 from travian.store import load, update
 
 name = "farm_list"
+QUIET_SKIPS = {"empty", "not due", "inactive"}
+ERROR_COOLDOWN_SECONDS = 15 * 60
+_last_error: dict[str, float] = {}
 
 
 def run(page, params: dict) -> dict:
@@ -17,6 +20,7 @@ def run(page, params: dict) -> dict:
         last_sent=auto.get("last_sent") or {},
         next_due=auto.get("next_due") or {},
         patrol=auto.get("patrol") or {},
+        rules=auto.get("rules") or {},
         now=now,
     )
     result["action"] = params.get("action") or "start"
@@ -30,7 +34,7 @@ def run(page, params: dict) -> dict:
         overdue = False
         sent_map = result.get("last_sent") or {}
         for item in result.get("lists_skipped") or []:
-            if item.get("reason") in {"empty", "not due"}:
+            if item.get("reason") in QUIET_SKIPS:
                 continue
             key = str((item.get("farm_list") or {}).get("id"))
             stamp = sent_map.get(key)
@@ -65,62 +69,20 @@ def resolve_command(data: str, session: dict):
     return None
 
 
-def to_telegram_message(result: dict) -> str:
+def _error_kind(message: str) -> str:
+    text = message.split("\n", 1)[0]
+    return text.split(":", 1)[0][:60]
+
+
+def to_telegram_message(result: dict, now: float | None = None) -> str:
+    """Only problems. The same kind of error is sent at most once per 15 minutes."""
     if result.get("error"):
-        return f"Farm lists failed: {result['error']}"
-    started = result.get("lists_started") or []
-    skipped = result.get("lists_skipped") or []
-    pruned = result.get("deactivated") or 0
-    parts = []
-    clears = result.get("patrol_sent") or []
-    if clears:
-        parts.append(
-            "清兵 "
-            + ", ".join(
-                f"{item.get('tribe') or ''}{item['unit']}×{item['count']} → {item['x']}|{item['y']}"
-                for item in clears
-            )
-            + "。"
-        )
-    stopped = result.get("patrol_stopped") or []
-    if stopped:
-        parts.append(
-            "紅劍還在，已關掉 "
-            + ", ".join(f"{item['name']} {item['x']}|{item['y']}" for item in stopped)
-            + "。"
-        )
-    if started:
-        names = ", ".join(
-            f"{item['farm_list'].get('name', '?')} ({item.get('raids_sent', 0)})" for item in started
-        )
-        parts.append(f"Sent: {names}.")
-    if skipped:
-        waiting = [item for item in skipped if item.get("reason") == "not due"]
-        other = [
-            item
-            for item in skipped
-            if item.get("reason") not in {"not due", "click timeout", "empty"}
-        ]
-        if waiting:
-            parts.append(
-                "Waiting: "
-                + ", ".join(item["farm_list"].get("name", "?") for item in waiting)
-                + "."
-            )
-        if other:
-            parts.append(
-                "Skipped: "
-                + ", ".join(
-                    f"{item['farm_list'].get('name', '?')} ({item.get('reason')})" for item in other
-                )
-                + "."
-            )
-    if pruned:
-        parts.append(f"Deactivated unsafe: {pruned}.")
-    if parts:
-        return " ".join(parts)
-    if result.get("started"):
-        return f"Farm lists started. Raids sent: {result.get('raids_sent', 0)}."
-    if result.get("reason") in {"click timeout", "nothing due"}:
-        return ""
-    return f"Farm lists not started: {result.get('reason', 'unknown')}."
+        now = time.time() if now is None else now
+        message = str(result["error"])
+        kind = _error_kind(message)
+        last = _last_error.get(kind)
+        if last is not None and now - last < ERROR_COOLDOWN_SECONDS:
+            return ""
+        _last_error[kind] = now
+        return f"【執行錯誤】\n- 羊單這一輪失敗：{message[:300]}"
+    return result.get("alert_text") or ""

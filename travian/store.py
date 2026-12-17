@@ -28,6 +28,7 @@ DEFAULTS = {
             "interval_max": 900,
             "last_sent": {},
             "next_due": {},
+            "rules": {},
             "patrol": {
                 "enabled": True,
                 "count": 200,
@@ -103,6 +104,8 @@ def _merge(saved: dict) -> dict:
                 if value is not None
             }
         if name == "farm_list":
+            if not isinstance(current.get("rules"), dict):
+                current["rules"] = {}
             base_patrol = {
                 "enabled": True,
                 "count": 200,

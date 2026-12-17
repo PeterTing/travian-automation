@@ -25,10 +25,11 @@ UNITS = {
     8: {"t5": "艾爾皮達", "t6": "科林斯"},
 }
 
-# Fast offensive cavalry for that tribe. Spartan t5 is defensive; t6 is the attacker.
+# Clearing cavalry: Roman Equites Imperatoris, Teutonic Knight, Theutates Thunder, Steppe Rider.
 DEFAULT_UNIT = {1: "t5", 2: "t6", 3: "t4", 6: "t6", 7: "t4", 8: "t6"}
-# One farm wave stays home. These two tribes always clear with this cavalry.
-FORCED_UNIT = {3: "t4", 7: "t4"}
+# These tribes always clear with this cavalry. Egyptians and Spartans do not clear.
+FORCED_UNIT = {1: "t5", 2: "t6", 3: "t4", 7: "t4"}
+NO_CLEAR_TRIBES = {6, 8}
 DEFAULT_COUNT = 200
 TROOP_CHECK_SECONDS = 3600
 # Fields per hour on a 1x world. The slowest troop in a wave sets its arrival.
@@ -919,6 +920,118 @@ def send_clear(page, *, village_id, x: int, y: int, patrol: dict, need: dict | N
         "unit_name": unit_name,
         "count": count,
         "clear_arrive": clear_arrive,
+        "village_name": village["name"],
+        "player": village["player"],
+    }
+
+
+def send_clear_wave(page, *, village_id, x: int, y: int, decide) -> dict:
+    """Send one clearing attack from this village.
+
+    decide(tribe, home) reads the open form's tribe and home troops and returns
+    {"units": {field: count}} to send, or {"skip": reason}. Nothing is filled when
+    it skips. The confirm page must show the target before the final click.
+    """
+    if not village_id:
+        return {"ok": False, "reason": "village missing"}
+    _goto(page, _send_url(village_id))
+    try:
+        page.locator('input[name="t1"], input[name$="[t1]"]').first.wait_for(timeout=8_000)
+    except Exception:
+        return {"ok": False, "reason": "send form missing"}
+    village = village_on_form(page, village_id)
+    if village["mismatch"]:
+        return {"ok": False, "reason": f"wrong village {village['active_id']}", "player": village["player"]}
+    tribe = village["tribe"]
+    if tribe not in UNITS:
+        return {"ok": False, "reason": "village tribe unknown", "player": village["player"]}
+    home = _home_troops(page)
+    if not home:
+        return {"ok": False, "reason": "home troops unread", "tribe": tribe, "player": village["player"]}
+    decision = decide(tribe, home) or {}
+    if decision.get("skip"):
+        return {
+            "ok": False,
+            "held": True,
+            "reason": decision["skip"],
+            "decision": decision,
+            "tribe": tribe,
+            "home": home,
+            "player": village["player"],
+        }
+    units = {str(key): int(value) for key, value in (decision.get("units") or {}).items() if int(value) > 0}
+    if not units:
+        return {"ok": False, "reason": "nothing to send", "tribe": tribe, "player": village["player"]}
+    form = None
+    for unit, count in units.items():
+        field = page.locator(f'input[name="{unit}"], input[name$="[{unit}]"]')
+        if field.count() == 0:
+            return {"ok": False, "reason": f"unit missing {unit}", "tribe": tribe, "player": village["player"]}
+        _set_input(field.first, count)
+        if form is None:
+            form = field.first.locator("xpath=ancestor::form[1]")
+    x_box = form.locator('input[name="x"], input[name="xCoord"]')
+    y_box = form.locator('input[name="y"], input[name="yCoord"]')
+    if x_box.count() == 0 or y_box.count() == 0:
+        return {"ok": False, "reason": "coordinates missing", "tribe": tribe}
+    _set_input(x_box.first, int(x))
+    _set_input(y_box.first, int(y))
+    attack = form.locator('input[name="eventType"][value="3"]')
+    if attack.count():
+        attack.first.check()
+    submit = form.locator("button#btn_ok, button.green, button[type=submit]")
+    if submit.count() == 0:
+        return {"ok": False, "reason": "send button missing", "tribe": tribe}
+    if not _click_locator(submit.first):
+        return {"ok": False, "reason": "send click missed", "tribe": tribe}
+    page.wait_for_timeout(800)
+    confirm = page.locator("button#confirmSendTroops")
+    if confirm.count() == 0:
+        confirm = page.locator("button.rallyPointConfirm")
+    if confirm.count() == 0:
+        return {"ok": False, "reason": "confirm missing", "tribe": tribe}
+    shown = page.evaluate("() => (document.body && document.body.innerText) || ''") or ""
+    compact = (
+        str(shown)
+        .replace(" ", "")
+        .replace("\u2212", "-")
+        .replace("\u2013", "-")
+        .replace("\u2014", "-")
+    )
+    for mark in ("\u200e", "\u200f", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e"):
+        compact = compact.replace(mark, "")
+    wanted = f"{int(x)}|{int(y)}"
+    if wanted not in compact:
+        return {"ok": False, "reason": f"confirm target is not {wanted}", "tribe": tribe}
+    if not _click_locator(confirm.first):
+        return {"ok": False, "reason": "confirm click missed", "tribe": tribe}
+    for _ in range(8):
+        page.wait_for_timeout(500)
+        try:
+            if confirm.count() == 0 or not confirm.first.is_visible():
+                break
+        except Exception:
+            break
+    try:
+        if confirm.count() and confirm.first.is_visible():
+            return {"ok": False, "reason": "still on confirm", "tribe": tribe}
+    except Exception:
+        pass
+    error = page.locator(".error, .errorMessage")
+    if error.count():
+        try:
+            visible = error.first.is_visible()
+        except Exception:
+            visible = False
+        if visible:
+            text = (error.first.inner_text() or "").strip()
+            if text:
+                return {"ok": False, "reason": text[:120], "tribe": tribe}
+    return {
+        "ok": True,
+        "tribe": tribe,
+        "units": units,
+        "decision": decision,
         "village_name": village["name"],
         "player": village["player"],
     }

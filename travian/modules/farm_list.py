@@ -6,30 +6,39 @@ import time
 
 from travian.browser import WAIT_FOR_TIMEOUT_MS
 from travian.config import SERVER
+from travian.modules.farm_rules import (
+    CLEAR_COUNT,
+    COLOR_LABEL,
+    PLAN_INTERVAL_SECONDS,
+    Alerts,
+    classify_list,
+    clear_wave,
+    farm_row_action,
+    normalize_rules,
+    oasis_row_action,
+    overdue_rows,
+    ownership_match,
+    parse_ownership_notice,
+    plan_village,
+    position_link,
+    prune_rules,
+    rainbow_units,
+    record_row_sends,
+    row_key,
+    start_grace,
+    unit_label,
+)
 from travian.modules.patrol import (
-    TRIBE_NAMES,
-    TROOP_CHECK_SECONDS,
     UNITS,
+    _goto,
     _home_troops,
-    can_resume_row,
-    clearing_budget,
-    clear_choice,
     learn_village,
-    list_has_active,
     normalize_patrol,
-    outgoing_marks,
-    patrol_action,
     read_player,
     red_sword_slots,
     remember_villages,
-    send_clear,
-    stamp_clear_arrival,
-    stamp_farm_arrival,
-    target_key,
-    target_kind,
-    troop_check_due,
-    wave_need,
-    _goto,
+    send_clear_wave,
+    sword_color,
 )
 from travian.store import update
 
@@ -259,9 +268,13 @@ def open_village_lists(page, village_id) -> None:
     page.locator("#rallyPointFarmList").wait_for(timeout=15_000)
 
 
-def open_farm_lists(page) -> None:
-    """Open the rally-point farm-list tab. The old build.php?id=39 link now returns to the village."""
-    if page.locator("#rallyPointFarmList").count():
+def open_farm_lists(page, fresh: bool = False) -> None:
+    """Open the rally-point farm-list tab. The old build.php?id=39 link now returns to the village.
+
+    fresh=True loads the page again even when it is open, so the viewData script
+    (rows, on/off state and last-raid icons) is current.
+    """
+    if not fresh and page.locator("#rallyPointFarmList").count():
         return
     if not gold_club_activated(page):
         raise RuntimeError("Gold Club is not activated")
@@ -807,122 +820,6 @@ def _raids_from_send(payload: dict) -> dict:
     return result
 
 
-def _pause_unsent(patrol, farm_list, slots, send, page, expected: int | None = None) -> None:
-    """Turn off active rows this send did not launch. They wait for a later clear."""
-    sent = [item for item in (send.get("arrivals") or []) if not item.get("failed")]
-    raids_sent = int(send.get("raids_sent") or 0)
-    if not sent or raids_sent <= 0:
-        return
-    identified = [
-        item
-        for item in sent
-        if item.get("slot_id") or (item.get("x") is not None and item.get("y") is not None)
-    ]
-    list_name = farm_list.get("name") or "?"
-    if len(identified) < raids_sent:
-        print(f"patrol pause skipped {list_name} response missing row ids", flush=True)
-        return
-    sent_slots = {str(item["slot_id"]) for item in identified if item.get("slot_id")}
-    sent_points = {
-        (int(item["x"]), int(item["y"]))
-        for item in identified
-        if item.get("x") is not None and item.get("y") is not None
-    }
-    if not sent_slots and not sent_points:
-        return
-    active = [slot for slot in slots if slot.get("active") and slot.get("slot_id") is not None]
-    limit = expected if expected is not None else len(active)
-    shortfall = int(limit) - raids_sent
-    if shortfall <= 0:
-        return
-    missing = []
-    for slot in active:
-        try:
-            point = (int(slot["x"]), int(slot["y"]))
-        except (TypeError, ValueError):
-            continue
-        if str(slot["slot_id"]) in sent_slots or point in sent_points:
-            continue
-        missing.append((slot, point))
-    if len(missing) > shortfall:
-        print(
-            f"patrol pause skipped {list_name} unmatched={len(missing)} shortfall={shortfall}",
-            flush=True,
-        )
-        return
-    paused = patrol.setdefault("paused", {})
-    changed = False
-    for slot, point in missing:
-        turned_off = deactivate_slot(page, int(farm_list["id"]), slot["slot_id"])
-        if not turned_off:
-            print(f"patrol pause failed {list_name} {point[0]}|{point[1]}", flush=True)
-            continue
-        paused[target_key(farm_list["id"], point[0], point[1])] = {
-            "list_id": farm_list["id"],
-            "slot_id": str(slot["slot_id"]),
-            "x": point[0],
-            "y": point[1],
-            "village_id": slot.get("village_id") or farm_list.get("village_id"),
-            "at": time.time(),
-        }
-        changed = True
-        print(f"patrol pause {list_name} {point[0]}|{point[1]} not sent this round", flush=True)
-    if changed:
-        _save_patrol(patrol)
-
-
-def _stamp_followed(patrol, opened, red_slots, sent_at: float, arrivals) -> None:
-    """Remember when the farm wave sent right after a clear should arrive."""
-    by_xy = {}
-    for item in arrivals or []:
-        if item.get("failed") or item.get("x") is None or item.get("y") is None or not item.get("at"):
-            continue
-        by_xy[(int(item["x"]), int(item["y"]))] = item["at"]
-    changed = False
-    for item in opened or []:
-        key = target_key(item["list_id"], item["x"], item["y"])
-        record = (patrol.get("sent") or {}).get(key)
-        if not record:
-            continue
-        if not item.get("fresh"):
-            continue
-        if record.get("followed"):
-            print(
-                f"patrol follow locked {item['x']}|{item['y']} "
-                f"clear_arrive={record.get('clear_arrive')} farm_arrive={record.get('farm_arrive')}",
-                flush=True,
-            )
-            continue
-        slot = next(
-            (
-                candidate
-                for candidate in red_slots
-                if str(candidate.get("list_id")) == str(item["list_id"])
-                and int(candidate.get("x")) == int(item["x"])
-                and int(candidate.get("y")) == int(item["y"])
-            ),
-            {},
-        )
-        exact = by_xy.get((int(item["x"]), int(item["y"])))
-        stamp_farm_arrival(
-            record,
-            sent_at,
-            slot.get("distance") or record.get("distance"),
-            record.get("tribe"),
-            slot.get("troops") or record.get("troops") or {},
-            exact,
-        )
-        record["followed"] = True
-        changed = True
-        print(
-            f"patrol follow {item['x']}|{item['y']} "
-            f"clear_arrive={record.get('clear_arrive')} farm_arrive={record.get('farm_arrive')}",
-            flush=True,
-        )
-    if changed:
-        _save_patrol(patrol)
-
-
 def _save_click_view(page, name: str) -> None:
     try:
         page.screenshot(path=f"/tmp/farm-click-{name}.png", full_page=False)
@@ -1034,290 +931,82 @@ def _remember_gap(next_due: dict, key: str, sent_at: float) -> int:
     return gap
 
 
-def _patrol_list(
-    page,
-    farm_list: dict,
-    slots: list,
-    patrol: dict,
-    *,
-    due_ids: set[str],
-    committed: dict,
-    budgets: dict,
-    clear_due: bool,
-    before_clear=None,
-) -> dict:
-    """Clear red swords only when this list still has a target switched on."""
-    follow = False
-    left_page = False
-    sent_now = []
-    stopped = []
-    pending = False
-    waiting = False
-    to_open = []
-    list_id = farm_list["id"]
-    name = farm_list.get("name") or "?"
-    village_id = farm_list.get("village_id")
-    village_key = str(village_id or "")
-    own_slots = [slot for slot in slots if str(slot.get("list_id")) == str(list_id)]
-    # A list with rows and none switched on is not in use. Do not clear it or start it.
-    if own_slots and not list_has_active(own_slots):
-        print(f"patrol skip {name} no active row", flush=True)
-        return {
-            "follow": False,
-            "sent": [],
-            "stopped": [],
-            "left_page": False,
-            "inactive": True,
-            "pending": False,
-            "waiting": False,
-        }
-    known = (patrol.get("villages") or {}).get(village_key) or {}
-    tribe = known.get("tribe") if known.get("tribe") in UNITS else None
-    needs_tribe = tribe is None and any(patrol_action(slot, patrol) != "none" for slot in own_slots)
-    if needs_tribe and village_id:
-        learned_now = learn_village(page, village_id)
-        left_page = True
-        if learned_now.get("player"):
-            remember_villages(patrol, learned_now["player"])
-        learned = (patrol.get("villages") or {}).get(village_key) or {}
-        tribe = learned.get("tribe") if learned.get("tribe") in UNITS else learned_now.get("tribe")
-        if tribe not in UNITS:
-            tribe = None
-        print(
-            f"patrol village {learned.get('name') or learned_now.get('name') or farm_list.get('village') or '?'} "
-            f"id={village_key} tribe={tribe} {TRIBE_NAMES.get(tribe, '')} {learned_now.get('reason') or ''}".rstrip(),
-            flush=True,
-        )
-    # One 11-minute cycle sends every farm list of this village once. The 200s do not come back in that window.
-    active_slots = [
-        slot
-        for slot in slots
-        if slot.get("active") and str(slot.get("village_id") or "") == village_key
-    ]
-    paused = patrol.setdefault("paused", {})
-    for slot in own_slots:
-        slot["list_name"] = name
-        key = target_key(list_id, slot["x"], slot["y"])
-        if key in paused and slot.get("troops") and target_kind(slot) != "other":
-            action = "send"
-        else:
-            action = patrol_action(slot, patrol, tribe, time.time())
-        if action == "none":
-            continue
-        if action == "wait":
-            # A red row stays on only after a clear opened it. Do not turn an off row back on.
-            waiting = True
-            record = (patrol.get("sent") or {}).get(key) or {}
-            if slot.get("active") and record.get("cycling") and slot.get("slot_id") is not None:
-                to_open.append({"list_id": list_id, "slot_id": slot["slot_id"], "x": slot["x"], "y": slot["y"]})
-            continue
-        key = target_key(list_id, slot["x"], slot["y"])
-        if action == "stop":
-            if left_page:
-                open_farm_lists(page)
-                left_page = False
-            turned_off = False
-            if slot.get("slot_id") is not None:
-                turned_off = deactivate_slot(page, list_id, slot["slot_id"])
-            patrol["failed"][key] = time.time()
-            _save_patrol(patrol)
-            stopped.append({"name": name, "x": slot["x"], "y": slot["y"], "off": turned_off})
-            print(
-                f"patrol stop {name} {slot['x']}|{slot['y']} "
-                f"not oasis name={slot.get('target_name') or '-'} off={turned_off}",
-                flush=True,
-            )
-            continue
-        if tribe not in UNITS:
-            print(f"patrol failed {name} {slot['x']}|{slot['y']} village tribe unknown", flush=True)
-            continue
-        if village_key not in budgets:
-            unit, count, tribe_name, unit_name = clear_choice(patrol, tribe)
-            village_name = (known.get("name") if isinstance(known, dict) else "") or farm_list.get("village") or village_key
-            farm_troops = wave_need(active_slots)
-            unread_rows = sum(1 for slot in active_slots if not slot.get("troops"))
-            learned_now = learn_village(page, village_id) if village_id else {}
-            left_page = True
-            if learned_now.get("player"):
-                remember_villages(patrol, learned_now["player"])
-            if learned_now.get("tribe") in UNITS:
-                tribe = learned_now["tribe"]
-                unit, count, tribe_name, unit_name = clear_choice(patrol, tribe)
-            home = _home_troops(page) if village_id else {}
-            counted = clearing_budget(home, farm_troops, unit, count)
-            if unread_rows:
-                counted = {**counted, "waves": 0}
-            village_name = learned_now.get("name") or village_name
-            info = {
-                "waves": counted["waves"],
-                "count": count,
-                "unit": unit,
-                "village": village_name,
-                "unit_name": unit_name,
-                "tribe_name": tribe_name,
-                "farm": int(farm_troops.get(unit) or 0),
-                "need": farm_troops,
-                "home": home,
-            }
-            patrol.setdefault("allowance", {})[village_key] = {
-                "waves": info["waves"],
-                "farm": info["farm"],
-            }
-            _save_patrol(patrol)
-            print(
-                f"patrol reserve {village_name} {unit_name} home={counted['home']} "
-                f"farm={info['farm']} unread_rows={unread_rows} waves={info['waves']}",
-                flush=True,
-            )
-            budgets[village_key] = info
-        budget = budgets[village_key]
-        if key in paused and not can_resume_row(
-            budget.get("home") or {},
-            budget.get("need") or {},
-            slot.get("troops") or {},
-            str(budget["unit"]),
-            int(budget["count"]),
-        ):
-            continue
-        if budget.get("closed") or int(budget.get("waves") or 0) <= 0:
-            if not budget.get("closed"):
-                print(f"patrol budget {budget['village']} no more 200-waves", flush=True)
-                budget["closed"] = True
-            continue
-        if before_clear is not None and before_clear() is False:
-            print(f"patrol defer {name} send the farm list before the next 200", flush=True)
-            break
-        result = send_clear(
-            page,
-            village_id=slot.get("village_id") or village_id,
-            x=int(slot["x"]),
-            y=int(slot["y"]),
-            patrol=patrol,
-            need={str(budget["unit"]): int(budget.get("farm") or 0)},
-            committed=committed.get(village_key) or {},
-        )
-        left_page = True
-        if result.get("player"):
-            remember_villages(patrol, result["player"])
-        if not result.get("ok"):
-            print(
-                f"patrol {'hold' if result.get('held') else 'failed'} {name} {slot['x']}|{slot['y']} "
-                f"{result.get('reason')} tribe={result.get('tribe')} unit={result.get('unit')}",
-                flush=True,
-            )
-            if result.get("held"):
-                budget["closed"] = True
-            continue
-        budget["waves"] = int(budget.get("waves") or 0) - 1
-        patrol.setdefault("allowance", {})[village_key] = {
-            "waves": budget["waves"],
-            "farm": int(budget.get("farm") or 0),
-        }
-        if key in paused:
-            paused.pop(key, None)
-            print(f"patrol resume {name} {slot['x']}|{slot['y']} clear then open", flush=True)
-        sent_at = time.time()
-        patrol["sent"][key] = {
-            "at": sent_at,
-            "raid_at": slot.get("raid_at") or "",
-            "unit": result.get("unit"),
-            "count": result.get("count"),
-            "tribe": result.get("tribe"),
-            "village_id": slot.get("village_id") or village_id,
-            "distance": slot.get("distance"),
-            "troops": slot.get("troops") or {},
-            "cycling": True,
-        }
-        if result.get("clear_arrive"):
-            patrol["sent"][key]["clear_arrive"] = result["clear_arrive"]
-        else:
-            stamp_clear_arrival(
-                patrol["sent"][key],
-                sent_at,
-                slot.get("distance"),
-                result.get("tribe"),
-                result.get("unit"),
-            )
-        bag = committed.setdefault(village_key, {})
-        sent_unit = str(result.get("unit") or "")
-        bag[sent_unit] = int(bag.get(sent_unit) or 0) + int(result.get("count") or 0)
-        if slot.get("slot_id") is not None:
-            to_open.append({
-                "list_id": list_id,
-                "slot_id": slot["slot_id"],
-                "x": slot["x"],
-                "y": slot["y"],
-                "fresh": True,
-            })
-        _save_patrol(patrol)
-        follow = True
-        sent_now.append(
-            {
-                "name": name,
-                "x": slot["x"],
-                "y": slot["y"],
-                "unit": result.get("unit_name"),
-                "count": result.get("count"),
-                "tribe": result.get("tribe_name"),
-            }
-        )
-        print(
-            f"patrol sent {result.get('tribe_name')} {result.get('unit_name')} "
-            f"x{result.get('count')} {name} {slot['x']}|{slot['y']} red sword, farm list next",
-            flush=True,
-        )
-    return {
-        "follow": follow,
-        "sent": sent_now,
-        "stopped": stopped,
-        "left_page": left_page,
-        "inactive": False,
-        "pending": pending,
-        "waiting": waiting,
-        "activate": to_open,
-    }
+def _save_rules(state: dict) -> None:
+    def mutate(data):
+        data["automations"]["farm_list"]["rules"] = state
+
+    update(mutate)
 
 
-def _confirm_outgoing(page, slots: list, patrol: dict) -> None:
-    """Look at the rally point once and record which clears actually left."""
-    sent = patrol.get("sent") or {}
-    pending = [key for key, record in sent.items() if not record.get("checked")]
-    if not pending:
+def _world_speed() -> float:
+    match = re.search(r"\.x(\d+)\.", SERVER)
+    return float(match.group(1)) if match else 1.0
+
+
+def read_ownership_notice(page) -> str:
+    """Text of the notice listing targets switched off after an ownership change."""
+    try:
+        return page.evaluate(
+            """() => {
+                const pattern = /所有權變更|所有权变更|ownership/i;
+                let best = null;
+                for (const node of document.querySelectorAll("div, p, span, li, td")) {
+                    const text = node.innerText || "";
+                    if (!pattern.test(text) || text.length > 3000) continue;
+                    if (best === null || text.length < (best.innerText || "").length) best = node;
+                }
+                if (!best) return "";
+                let box = best;
+                for (let step = 0; step < 3 && box.parentElement; step += 1) {
+                    if ((box.innerText || "").includes("|")) break;
+                    box = box.parentElement;
+                }
+                return (box.innerText || "").slice(0, 3000);
+            }"""
+        ) or ""
+    except Exception:
+        return ""
+
+
+_SAMPLE_LOGGED = False
+
+
+def _log_sample(slots: list) -> None:
+    global _SAMPLE_LOGGED
+    if _SAMPLE_LOGGED or not slots:
         return
-    list_village = {}
-    for slot in slots:
-        list_village[str(slot.get("list_id"))] = slot.get("village_id")
-    by_village: dict = {}
-    for key in pending:
-        parts = str(key).split(":")
-        if len(parts) != 3:
-            continue
-        try:
-            x, y = int(parts[1]), int(parts[2])
-        except ValueError:
-            continue
-        by_village.setdefault(list_village.get(parts[0]), []).append((key, x, y))
-    for village_id, items in by_village.items():
-        marks = outgoing_marks(page, village_id, [(x, y) for _, x, y in items]) if village_id else set()
-        for key, x, y in items:
-            record = sent.get(key) or {}
-            record["checked"] = time.time()
-            record["out"] = (x, y) in marks
-            sent[key] = record
-            slot = next(
-                (
-                    item
-                    for item in slots
-                    if int(item.get("x")) == x and int(item.get("y")) == y and str(item.get("list_id")) == key.split(":")[0]
-                ),
-                {},
-            )
-            print(
-                f"patrol outgoing {'yes' if record['out'] else 'no'} {x}|{y} village={village_id} "
-                f"running={slot.get('running')} moving={slot.get('is_running')} active={slot.get('active_state')}",
-                flush=True,
-            )
-    _save_patrol(patrol)
+    _SAMPLE_LOGGED = True
+    first = slots[0]
+    print(
+        f"farm sample slot_keys={first.get('keys')} target_keys={first.get('target_keys')} "
+        f"type={first.get('target_type')!r} note={first.get('disabled_note')!r}",
+        flush=True,
+    )
+
+
+def _describe(farm_list: dict, slot: dict, color: str | None = None) -> str:
+    target = (slot.get("target_name") or "").strip() or "綠洲/無名目標"
+    parts = [
+        f"{farm_list.get('village') or '?'}",
+        f"{farm_list.get('name') or '?'}",
+        f"{target} ({slot.get('x')}|{slot.get('y')})",
+    ]
+    if color:
+        parts.append(COLOR_LABEL.get(color, color))
+    parts.append(position_link(SERVER, slot.get("x"), slot.get("y")))
+    return "｜".join(parts)
+
+
+CLOSE_PER_ROUND = 3
+
+CLEAR_SKIP_TEXT = {
+    "tribe_off": "這個種族不清兵",
+    "missing_slowest": "家裡沒有彩虹最慢的騎兵",
+    "short_clear": "清兵騎兵不足 200",
+    "reserve": "派完後清兵騎兵少於彩虹其他騎兵的最少量",
+    "follow_short": "派完後不夠發該列接著的那一波",
+    "patrol_off": "清兵開關是關的",
+}
 
 
 def start_due_farm_lists(
@@ -1326,154 +1015,278 @@ def start_due_farm_lists(
     last_sent: dict | None = None,
     next_due: dict | None = None,
     patrol: dict | None = None,
+    rules: dict | None = None,
     now: float | None = None,
 ) -> dict:
-    """Start each farm list whose own 9–11 minute clock has arrived."""
+    """One farm round: reload the lists, apply the oasis and non-oasis rules, then start due lists."""
     now = time.time() if now is None else now
+    state = normalize_rules(rules)
+    prune_rules(state, now)
+    alerts = Alerts(state, now)
+    try:
+        result = _farm_round(page, state, alerts, last_sent, next_due, patrol, now)
+    except Exception:
+        alerts.stash()
+        _save_rules(state)
+        raise
+    result["alert_text"] = alerts.render()
+    _save_rules(state)
+    return result
+
+
+def _farm_round(page, state, alerts, last_sent, next_due, patrol, now) -> dict:
     last_sent = {str(key): float(value) for key, value in (last_sent or {}).items()}
     updated_next_due = {str(key): float(value) for key, value in (next_due or {}).items()}
     for key, sent in last_sent.items():
         if key not in updated_next_due:
             updated_next_due[key] = float(sent) + next_gap_seconds()
-    open_farm_lists(page)
+    # The lists and last-raid icons live in the page's viewData script. Reload so they are current.
+    open_farm_lists(page, fresh=True)
     try:
         page.screenshot(path="/tmp/farm-round.png", full_page=False)
     except Exception:
         pass
     lists = list_farm_lists(page)
+    page_order = [str(item["id"]) for item in lists]
     lists.sort(key=lambda item: updated_next_due.get(str(item["id"]), 0))
-    started = []
-    skipped = []
-    raids_sent = 0
-    deactivated = 0
+    info = {str(item["id"]): item for item in lists}
     updated_last_sent = dict(last_sent)
     patrol_state = normalize_patrol(patrol)
     player = read_player(page)
     remember_villages(patrol_state, player)
-    red_slots = red_sword_slots(page)
-    before_red = sum(1 for slot in red_slots if str(slot.get("icon")) == "3")
-    print(
-        f"patrol dom rows={len(red_slots)} red {before_red} -> {before_red} classes={{}}",
-        flush=True,
-    )
-    icons: dict[str, int] = {}
-    for slot in red_slots:
-        label = str(slot.get("icon") or "-")
-        icons[label] = icons.get(label, 0) + 1
-    tribe_counts = {}
-    for info in (patrol_state.get("villages") or {}).values():
-        label = TRIBE_NAMES.get(info.get("tribe"), "未知")
-        tribe_counts[label] = tribe_counts.get(label, 0) + 1
-    print(
-        f"patrol account={patrol_state.get('account_tribe')} "
-        f"{TRIBE_NAMES.get(patrol_state.get('account_tribe'), '?')} "
-        f"villages={tribe_counts} fields={player.get('sample_keys')} "
-        f"slots={len(red_slots)} icons={icons}",
-        flush=True,
-    )
-    active_states: dict[str, int] = {}
-    for slot in red_slots:
-        label = str(slot.get("active_state") or "?")
-        active_states[label] = active_states.get(label, 0) + 1
-    sample = next((slot for slot in red_slots if slot.get("keys")), None)
-    with_troops = sum(1 for slot in red_slots if slot.get("troops"))
-    off_red = [slot for slot in red_slots if slot.get("active_state") == "off" and str(slot.get("icon")) == "3"]
-    on_red = [slot for slot in red_slots if slot.get("active_state") == "on" and str(slot.get("icon")) == "3"]
-    by_village: dict[str, int] = {}
-    for slot in off_red:
-        vid = str(slot.get("village_id") or "")
-        by_village[vid] = by_village.get(vid, 0) + 1
-    villages = patrol_state.get("villages") or {}
-    parts = []
-    for vid, count in sorted(by_village.items(), key=lambda item: -item[1]):
-        info = villages.get(vid) or {}
-        parts.append(f"{info.get('name') or vid}:{TRIBE_NAMES.get(info.get('tribe'), '?')}={count}")
-    print(
-        f"patrol red-off={len(off_red)} red-on={len(on_red)} by {', '.join(parts)}",
-        flush=True,
-    )
-    shown = next((slot for slot in red_slots if slot.get("active") and slot.get("troops")), None)
-    if shown:
-        print(
-            f"patrol targets {active_states} troop_rows={with_troops} "
-            f"wave {shown.get('x')}|{shown.get('y')} {shown.get('troops')}",
-            flush=True,
-        )
-    watch = {
-        (87, 161), (118, 189), (109, 147), (113, 150), (114, 151), (125, 165),
-        (107, 118), (122, 86), (167, 152), (164, 166), (164, 164), (143, 138), (141, 130),
-    }
-    for slot in red_slots:
-        try:
-            point = (int(slot.get("x")), int(slot.get("y")))
-        except (TypeError, ValueError):
-            continue
-        if point not in watch:
-            continue
-        print(
-            f"patrol spot {point[0]}|{point[1]} icon={slot.get('icon')} "
-            f"active={slot.get('active_state')} running={slot.get('running')} "
-            f"raid={slot.get('raid_fields')}",
-            flush=True,
-        )
-    due_ids = {
-        str(item["id"])
-        for item in lists
-        if farm_list_due(item, last_sent, updated_next_due)
-    }
-    committed: dict[str, dict] = {}
-    budgets: dict[str, dict] = {}
-    clear_due = troop_check_due(patrol_state, now)
-    if clear_due:
-        patrol_state["checked_at"] = now
-        _save_patrol(patrol_state)
-        print(f"patrol troop check, next in {TROOP_CHECK_SECONDS}s", flush=True)
-    patrol_sent = []
-    patrol_stopped = []
-    clicked_ids: set[str] = set()
-    hold_until: dict[str, float] = {}
-    refused: set[str] = set()
+    slots = red_sword_slots(page)
+    _log_sample(slots)
+    world_speed = _world_speed()
 
-    def _click_listed(target_list, follow_outcome) -> None:
-        """Press Start. A list already clicked in this pass is left alone."""
+    by_list: dict[str, list] = {}
+    for slot in slots:
+        by_list.setdefault(str(slot.get("list_id")), []).append(slot)
+    for rows in by_list.values():
+        rows.sort(key=lambda slot: (slot.get("order") is None, slot.get("order") or 0))
+
+    # Ownership changes: never touched, reported once.
+    entries = parse_ownership_notice(read_ownership_notice(page))
+    for slot in slots:
+        key = row_key(slot)
+        if slot.get("active"):
+            state["ownership"].pop(key, None)
+            state["closed"].pop(key, None)
+            continue
+        hit = ownership_match(slot, entries)
+        if hit and key not in state["ownership"]:
+            state["ownership"][key] = {"at": now, "label": str(hit.get("label") or "")[:80]}
+        if key in state["ownership"]:
+            farm_list = info.get(str(slot.get("list_id"))) or {}
+            alerts.once("ownership", key, _describe(farm_list, slot))
+
+    kinds: dict[str, str] = {}
+    counts: dict[str, int] = {}
+    for list_id, rows in by_list.items():
+        kind, why = classify_list(rows)
+        kinds[list_id] = kind
+        counts[f"{kind}:{why}"] = counts.get(f"{kind}:{why}", 0) + 1
+    print(f"farm kinds {counts} ownership={len(state['ownership'])} notice={len(entries)}", flush=True)
+
+    def in_use(list_id: str) -> bool:
+        return any(slot.get("active") for slot in by_list.get(list_id, []))
+
+    plans: dict[str, dict | None] = {}
+    pending_need: dict[str, dict] = {}
+    started, skipped = [], []
+    raids_sent = 0
+    clicked_ids: set[str] = set()
+    closed_now: set[str] = set()
+    opened_by_list: dict[str, list] = {}
+
+    def tribe_of(village_key: str):
+        known = (patrol_state.get("villages") or {}).get(village_key) or {}
+        return known.get("tribe") if known.get("tribe") in UNITS else None
+
+    def village_name(village_key: str) -> str:
+        known = (patrol_state.get("villages") or {}).get(village_key) or {}
+        return known.get("name") or village_key
+
+    def village_plan(village_id, village_key: str) -> dict | None:
+        if village_key in plans:
+            return plans[village_key]
+        plans[village_key] = None
+        if now - float(state["planned_at"].get(village_key) or 0) < PLAN_INTERVAL_SECONDS:
+            return None
+        rows = []
+        for list_id in page_order:
+            farm_list = info.get(list_id) or {}
+            if kinds.get(list_id) != "oasis" or not in_use(list_id):
+                continue
+            if str(farm_list.get("village_id") or "") != village_key:
+                continue
+            for slot in by_list.get(list_id, []):
+                if oasis_row_action(slot, state, now) in {"ok", "clear", "grace", "candidate"}:
+                    rows.append(slot)
+        if not rows:
+            return None
+        learned = learn_village(page, village_id)
+        if learned.get("player"):
+            remember_villages(patrol_state, learned["player"])
+        tribe = learned.get("tribe") if learned.get("tribe") in UNITS else tribe_of(village_key)
+        home = _home_troops(page) if learned.get("player") else {}
+        open_farm_lists(page, fresh=True)
+        state["planned_at"][village_key] = now
+        if not home or tribe is None:
+            alerts.every("plan_unread", village_key, f"{village_name(village_key)}：讀不到在家兵力或種族")
+            return None
+        plan = plan_village(rows, tribe, home, world_speed=world_speed)
+        if plan.get("unread"):
+            alerts.every("plan_unread", village_key, f"{village_name(village_key)}：有列讀不到兵數或距離，暫不規劃")
+            return None
+        last = plan.get("last") or {}
+        print(
+            f"farm plan village={village_key} rows={len(rows)} keep={len(plan['keep'])} "
+            f"close={len(plan['close'])} open={len(plan['open'])} last={last} total={plan['total']}",
+            flush=True,
+        )
+        plans[village_key] = plan
+        return plan
+
+    def close_row(farm_list, slot, reason: str, kind: str | None, color: str | None = None) -> bool:
+        key = row_key(slot)
+        open_farm_lists(page)
+        outcome = deactivate_slot(page, int(slot["list_id"]), slot["slot_id"]) if slot.get("slot_id") is not None else ""
+        text = _describe(farm_list, slot, color)
+        print(f"farm close {reason} {farm_list.get('name')} {slot.get('x')}|{slot.get('y')} -> {outcome or 'failed'}", flush=True)
+        if not outcome:
+            alerts.every("close_failed", key, f"關不掉：{text}")
+            return False
+        closed_now.add(key)
+        state["closed"][key] = {"reason": reason, "at": now}
+        state["grace"].pop(key, None)
+        if kind:
+            note = "（本來就關著）" if outcome == "already" else ""
+            alerts.once(kind, f"{key}:{slot.get('raid_at') or ''}", text + note)
+        return True
+
+    def farm_rows(farm_list, rows) -> None:
+        for slot in rows:
+            action = farm_row_action(slot, state)
+            if action == "close":
+                close_row(farm_list, slot, "sword", "sword", sword_color(slot.get("icon")))
+
+    def flush_near_cap() -> None:
+        for pending in lists:
+            pending_key = str(pending["id"])
+            sent_at = updated_last_sent.get(pending_key)
+            if sent_at is not None and time.time() - float(sent_at) >= SEND_BY_SECONDS:
+                click_listed(pending)
+
+    def oasis_rows(farm_list, rows) -> bool:
+        """Apply the oasis rules to one list. True when a row was just cleared and must be sent now."""
+        list_id = str(farm_list["id"])
+        village_id = farm_list.get("village_id")
+        village_key = str(village_id or "")
+        actions = {row_key(slot): oasis_row_action(slot, state, now) for slot in rows}
+        for slot in rows:
+            if slot.get("active") and sword_color(slot.get("icon")) == "yellow":
+                alerts.once("oasis_yellow", f"{row_key(slot)}:{slot.get('raid_at') or ''}", _describe(farm_list, slot, "yellow"))
+        plan = village_plan(village_id, village_key) if village_id else None
+        for slot in rows:
+            if actions[row_key(slot)] == "close_red":
+                close_row(farm_list, slot, "sword", "oasis_red", "red")
+        # At most a few rows a round, taken from the end, so a bad estimate cannot empty the lists at once.
+        plan_close = {
+            row_key(slot)
+            for slot in (plan or {}).get("close", [])[-CLOSE_PER_ROUND:]
+            if str(slot["list_id"]) == list_id
+        }
+        for slot in rows:
+            key = row_key(slot)
+            if key in plan_close and key not in closed_now:
+                if close_row(farm_list, slot, "plan", None):
+                    alerts.always("plan", f"兵力不足，關掉 {farm_list.get('name')} ({slot['x']}|{slot['y']})")
+        plan_open = [
+            slot for slot in (plan or {}).get("open", [])
+            if str(slot["list_id"]) == list_id and actions.get(row_key(slot)) == "candidate"
+        ]
+        to_clear = [slot for slot in rows if actions[row_key(slot)] == "clear" and row_key(slot) not in closed_now]
+        to_clear += plan_open
+        if not to_clear:
+            return False
+        tribe = tribe_of(village_key)
+        village_rows = [
+            slot
+            for other_id in page_order
+            if kinds.get(other_id) == "oasis" and str((info.get(other_id) or {}).get("village_id") or "") == village_key
+            for slot in by_list.get(other_id, [])
+            if slot.get("active")
+        ]
+        follow = False
+        opened, blocked_open = [], []
+        left_page = False
+        for slot in to_clear:
+            key = row_key(slot)
+            if not patrol_state.get("enabled"):
+                reason, result = "patrol_off", {}
+            else:
+                flush_near_cap()
+                bag = pending_need.setdefault(village_key, {})
+
+                def decide(form_tribe, home, slot=slot, bag=bag):
+                    rainbow = rainbow_units(form_tribe, village_rows or [slot])
+                    return clear_wave(form_tribe, slot.get("troops") or {}, home, rainbow, bag, int(patrol_state.get("count") or CLEAR_COUNT))
+
+                result = send_clear_wave(page, village_id=village_id, x=int(slot["x"]), y=int(slot["y"]), decide=decide)
+                left_page = True
+                if result.get("player"):
+                    remember_villages(patrol_state, result["player"])
+                reason = "" if result.get("ok") else str(result.get("reason") or "failed")
+            if not reason:
+                for unit, value in (slot.get("troops") or {}).items():
+                    bag[unit] = bag.get(unit, 0) + int(value or 0)
+                opened.append(slot)
+                follow = True
+                units = result.get("units") or {}
+                print(
+                    f"farm clear {farm_list.get('name')} {slot['x']}|{slot['y']} units={units} "
+                    f"reserve={(result.get('decision') or {}).get('reserve')}",
+                    flush=True,
+                )
+                continue
+            text = CLEAR_SKIP_TEXT.get(reason, reason)
+            decision = result.get("decision") or {}
+            if decision.get("slowest"):
+                text += f"（{unit_label(result.get('tribe') or tribe, decision['slowest'])}）"
+            alerts.every("clear_blocked", f"{key}:{reason}", f"{_describe(farm_list, slot)}：{text}")
+            print(f"farm clear skipped {farm_list.get('name')} {slot['x']}|{slot['y']} {reason}", flush=True)
+            if slot.get("active"):
+                blocked_open.append(slot)
+        if left_page:
+            open_farm_lists(page, fresh=True)
+        for slot in blocked_open:
+            # An open red row that cannot be cleared would lose the next wave. Switch it off for now.
+            close_row(farm_list, slot, "no_clear", None)
+        for slot in opened:
+            if slot.get("active"):
+                continue
+            if activate_slot(page, int(slot["list_id"]), slot["slot_id"]):
+                state["closed"].pop(row_key(slot), None)
+                if row_key(slot) in {row_key(item) for item in plan_open}:
+                    alerts.always("plan", f"兵力足夠，清兵後打開 {farm_list.get('name')} ({slot['x']}|{slot['y']})")
+            else:
+                alerts.every("close_failed", row_key(slot), f"清兵後打不開：{_describe(farm_list, slot)}")
+        opened_by_list.setdefault(list_id, []).extend(opened)
+        return follow
+
+    def click_listed(target_list) -> None:
         list_key = str(target_list["id"])
-        if list_key in clicked_ids or list_key in refused or time.time() < hold_until.get(list_key, 0):
-            return
-        own = [slot for slot in red_slots if str(slot.get("list_id")) == list_key]
-        if own and not list_has_active(own):
+        if list_key in clicked_ids:
             return
         list_name = target_list.get("name") or "?"
         sent_age = None if list_key not in updated_last_sent else time.time() - float(updated_last_sent[list_key])
-        must_send = sent_age is not None and sent_age >= MAX_GAP_SECONDS
-        opened_ids = {
-            str(item.get("slot_id"))
-            for item in ((follow_outcome or {}).get("activate") or [])
-        }
-        blocked = False
-        for slot in own:
-            slot["list_name"] = list_name
-            if str(slot.get("icon")) != "3" or slot.get("slot_id") is None:
-                continue
-            if str(slot.get("slot_id")) in opened_ids or slot.get("active_state") == "off":
-                continue
-            turned_off = deactivate_slot(page, int(target_list["id"]), slot["slot_id"])
-            print(
-                f"patrol keep off {list_name} {slot['x']}|{slot['y']} red row off={turned_off}",
-                flush=True,
-            )
-            if not turned_off and target_kind(slot) != "other":
-                blocked = True
-        if blocked:
-            refused.add(list_key)
-            hold_until[list_key] = time.time() + 90
-            print(f"farm {list_name} id={list_key} red row still on, not started", flush=True)
-            return
         try:
+            open_farm_lists(page)
             wrapper = page.locator(f'.farmListWrapper:has([data-list="{target_list["id"]}"])')
             button = wrapper.locator(".farmListHeader button.startFarmList")
             if button.count() == 0:
                 skipped.append({"farm_list": target_list, "reason": "start button missing"})
-                print(f"farm {list_name} id={list_key} missing button age={sent_age}", flush=True)
+                alerts.every("skipped", f"{list_key}:missing", f"{list_name}：找不到開始按鈕")
                 return
             disabled = _is_disabled(button)
             count = _start_count(button)
@@ -1481,154 +1294,99 @@ def start_due_farm_lists(
                 skipped.append({"farm_list": target_list, "reason": "empty"})
                 updated_next_due[list_key] = time.time() + MAX_GAP_SECONDS
                 clicked_ids.add(list_key)
-                if must_send:
-                    print(f"farm {list_name} id={list_key} empty, nothing to send", flush=True)
                 return
-            if disabled:
-                print(f"farm {list_name} id={list_key} disabled count={count} age={sent_age} sending", flush=True)
-            send = _click_and_count_raids(
-                page,
-                button,
-                response_timeout=4_000 if disabled else 20_000,
-            )
+            send = _click_and_count_raids(page, button, response_timeout=4_000 if disabled else 20_000)
             if send.get("raids_sent", 0) <= 0 and disabled:
                 skipped.append({"farm_list": target_list, "reason": "disabled"})
-                print(f"farm {list_name} id={list_key} disabled click sent nothing", flush=True)
+                alerts.every("skipped", f"{list_key}:disabled", f"{list_name}：開始按鈕停用，沒有送出")
                 return
             sent_at = time.time()
             gap = _remember_gap(updated_next_due, list_key, sent_at)
             updated_last_sent[list_key] = sent_at
             clicked_ids.add(list_key)
+            rows = by_list.get(list_key, [])
+            refused = record_row_sends(state, list_key, send.get("arrivals"), sent_at, rows)
+            for item in refused:
+                alerts.every("row_failed", row_key(item["slot"]), f"{_describe(target_list, item['slot'])}：{item['error']}")
+            arrivals = {
+                (int(item["x"]), int(item["y"])): item.get("at")
+                for item in send.get("arrivals") or []
+                if item.get("x") is not None and item.get("y") is not None and not item.get("failed")
+            }
+            village_key = str(target_list.get("village_id") or "")
+            for slot in opened_by_list.pop(list_key, []):
+                start_grace(state, slot, sent_at, arrivals.get((int(slot["x"]), int(slot["y"]))), tribe_of(village_key))
+                state["row_sent"][row_key(slot)] = sent_at
 
-            def _store_clocks(data, sent=dict(updated_last_sent), nxt=dict(updated_next_due)):
-                data["automations"]["farm_list"]["last_sent"] = {
-                    str(item_key): float(item_value) for item_key, item_value in sent.items()
-                }
-                data["automations"]["farm_list"]["next_due"] = {
-                    str(item_key): float(item_value) for item_key, item_value in nxt.items()
-                }
+            def store_clocks(data, sent=dict(updated_last_sent), nxt=dict(updated_next_due)):
+                data["automations"]["farm_list"]["last_sent"] = {str(k): float(v) for k, v in sent.items()}
+                data["automations"]["farm_list"]["next_due"] = {str(k): float(v) for k, v in nxt.items()}
 
-            update(_store_clocks)
+            update(store_clocks)
             nonlocal raids_sent
             raids_sent += send.get("raids_sent", 0)
-            started.append(
-                {
-                    "farm_list": target_list,
-                    "raids_sent": send.get("raids_sent", 0),
-                    "reason": send.get("reason"),
-                    "last_sent": sent_at,
-                    "gap_seconds": gap,
-                }
-            )
-            print(f"farm {list_name} sent age={sent_age} next={gap}s", flush=True)
-            _pause_unsent(patrol_state, target_list, own, send, page, count)
-            _stamp_followed(
-                patrol_state,
-                (follow_outcome or {}).get("activate"),
-                red_slots,
-                sent_at,
-                send.get("arrivals"),
-            )
+            started.append({"farm_list": target_list, "raids_sent": send.get("raids_sent", 0), "last_sent": sent_at, "gap_seconds": gap})
+            print(f"farm {list_name} sent age={sent_age} next={gap}s raids={send.get('raids_sent', 0)}/{count}", flush=True)
             page.wait_for_timeout(random.randint(300, 900))
         except Exception as error:
             skipped.append({"farm_list": target_list, "reason": "click timeout"})
+            alerts.every("skipped", f"{list_key}:timeout", f"{list_name}：按開始逾時（{type(error).__name__}）")
             print(f"farm {list_name} id={list_key} click skipped: {type(error).__name__}", flush=True)
-
-    send_now: set[str] = set()
-
-    def _flush_near_cap() -> None:
-        """Click any list that has reached 10 minutes before more row work."""
-        for pending in lists:
-            pending_key = str(pending["id"])
-            sent_at = updated_last_sent.get(pending_key)
-            if sent_at is None:
-                continue
-            if time.time() - float(sent_at) >= SEND_BY_SECONDS:
-                _click_listed(pending, None)
 
     for farm_list in lists:
         key = str(farm_list["id"])
-        follow = False
-        outcome = {"inactive": False, "sent": [], "stopped": [], "left_page": False}
-        _flush_near_cap()
-
-        def _before_clear(list_key=key) -> bool:
-            _flush_near_cap()
-            sent_at = updated_last_sent.get(list_key)
-            if sent_at is not None and time.time() - float(sent_at) >= MIN_GAP_SECONDS:
-                send_now.add(list_key)
-                return False
-            return True
-
-        if patrol_state["enabled"]:
-            outcome = _patrol_list(
-                page,
-                farm_list,
-                red_slots,
-                patrol_state,
-                due_ids=due_ids,
-                committed=committed,
-                budgets=budgets,
-                clear_due=clear_due,
-                before_clear=_before_clear,
-            )
-            follow = outcome["follow"]
-            patrol_sent.extend(outcome["sent"])
-            patrol_stopped.extend(outcome["stopped"])
-            if outcome["sent"] or outcome["stopped"] or outcome.get("left_page") or outcome.get("activate"):
-                open_farm_lists(page)
-            for item in outcome.get("activate") or []:
-                opened = activate_slot(page, int(item["list_id"]), item["slot_id"])
-                print(f"patrol open {item['x']}|{item['y']} {opened}", flush=True)
-        if outcome.get("inactive"):
+        rows = by_list.get(key, [])
+        flush_near_cap()
+        if rows and not in_use(key):
             skipped.append({"farm_list": farm_list, "reason": "inactive"})
-            print(f"farm {farm_list.get('name') or '?'} id={key} inactive, no clear and no restart", flush=True)
             continue
-        if key in clicked_ids:
+        follow = False
+        if kinds.get(key) == "oasis":
+            follow = oasis_rows(farm_list, rows)
+        elif kinds.get(key) == "farm":
+            farm_rows(farm_list, rows)
+        if follow:
+            # A row was just cleared and opened: send the list now, even if it went out a moment ago.
+            clicked_ids.discard(key)
+        elif key in clicked_ids:
             continue
-        if key not in send_now and not follow and not farm_list_due(farm_list, updated_last_sent, updated_next_due):
-            skipped.append(
-                {
-                    "farm_list": farm_list,
-                    "reason": "not due",
-                    "last_sent": updated_last_sent.get(key),
-                }
-            )
+        if not follow and not farm_list_due(farm_list, updated_last_sent, updated_next_due):
+            skipped.append({"farm_list": farm_list, "reason": "not due", "last_sent": updated_last_sent.get(key)})
             continue
-        _click_listed(farm_list, outcome)
+        click_listed(farm_list)
 
+    # Every open oasis row needs a send within 11 minutes.
+    check_time = time.time()
+    for list_id, rows in by_list.items():
+        if kinds.get(list_id) != "oasis" or not in_use(list_id):
+            continue
+        farm_list = info.get(list_id) or {}
+        live = [slot for slot in rows if slot.get("active") and row_key(slot) not in closed_now]
+        for slot in live:
+            state["row_sent"].setdefault(row_key(slot), updated_last_sent.get(list_id, check_time))
+        for slot, age in overdue_rows(live, state, check_time):
+            alerts.every("overdue", row_key(slot), f"{_describe(farm_list, slot)}：{int(age // 60)} 分鐘未發")
+
+    _save_patrol(patrol_state)
+    reasons: dict[str, int] = {}
+    for item in skipped:
+        reasons[item.get("reason") or "?"] = reasons.get(item.get("reason") or "?", 0) + 1
+    print(f"farm round started={len(started)} raids={raids_sent} skipped={reasons}", flush=True)
     result = {
         "started": bool(started),
         "raids_sent": raids_sent,
-        "deactivated": deactivated,
         "lists_started": started,
         "lists_skipped": skipped,
         "last_sent": updated_last_sent,
         "next_due": updated_next_due,
         "patrol": patrol_state,
-        "patrol_sent": patrol_sent,
-        "patrol_stopped": patrol_stopped,
         "farm_lists": lists,
     }
-    reasons: dict[str, int] = {}
-    for item in skipped:
-        reason = item.get("reason") or "?"
-        reasons[reason] = reasons.get(reason, 0) + 1
-    on_page = {str(item["id"]) for item in lists}
-    missing = [key for key in last_sent if key not in on_page and (time.time() - float(last_sent[key])) >= MAX_GAP_SECONDS]
-    if missing:
-        print(f"farm overdue missing from page {missing}", flush=True)
-    print(
-        f"farm round started={len(started)} raids={raids_sent} skipped={reasons}",
-        flush=True,
-    )
     if not started:
-        if skipped and all(item.get("reason") == "not due" for item in skipped):
+        if skipped and all(item.get("reason") in {"not due", "inactive", "empty"} for item in skipped):
             result["reason"] = "nothing due"
-        elif skipped:
-            result["reason"] = skipped[0].get("reason") or "nothing started"
         else:
-            result["reason"] = "no farm list"
+            result["reason"] = (skipped[0].get("reason") if skipped else "no farm list") or "nothing started"
     return result
 
 

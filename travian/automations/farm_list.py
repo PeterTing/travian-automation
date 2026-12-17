@@ -3,6 +3,7 @@
 from travian.functions.farm_list import to_telegram_message as farm_message
 from travian.keyboard import button
 from travian.modules.patrol import (
+    NO_CLEAR_TRIBES,
     TRIBE_NAMES,
     UNITS,
     clear_choice,
@@ -42,7 +43,7 @@ def telegram_menu(config: dict):
             button(f"羊單：{farm_state}", "au:farm:" + ("0" if auto["enabled"] else "1")),
             button(f"清兵：{patrol_state}", "au:fp:" + ("0" if patrol["enabled"] else "1")),
         ],
-        [button("間隔：每張 9–11 分，秒數錯開", "au:farmn")],
+        [button("間隔：每張 9–10 分點擊，綠洲每列 11 分內", "au:farmn")],
         [button(f"帳號英雄：{account}。兵跟村莊走", "au:farmn")],
         [button(f"每村數量：{count}", "au:farmn")],
         [button(str(item), f"au:fc:{item}") for item in COUNTS],
@@ -52,7 +53,9 @@ def telegram_menu(config: dict):
         label = tribe_name
         if owned.get(tribe):
             label += f" {owned[tribe]}村"
-        rows.append([button(f"{label}：{unit_name}", f"au:fu:{tribe}")])
+        if tribe in NO_CLEAR_TRIBES:
+            unit_name = "不清兵"
+        rows.append([button(f"{label}：{unit_name}", "au:farmn")])
     return rows
 
 
