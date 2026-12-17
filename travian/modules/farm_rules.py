@@ -20,14 +20,20 @@ Oasis lists and other lists follow different rules:
 from __future__ import annotations
 
 import math
+import random
 import re
 import time
 
 from travian.modules.patrol import UNIT_FIELDS_PER_HOUR, sword_color, target_key
 
 ROW_LIMIT_SECONDS = 11 * 60
-# The list clock clicks every 9 to 10 minutes. The plan uses the middle.
-PLAN_GAP_SECONDS = 570
+# Each row is sent at a random moment 10:00-10:40 after its last send. A row that
+# reaches 10:50 goes first. 11:00 is the wall; past it the row is reported.
+SEND_EARLIEST_SECONDS = 10 * 60
+SEND_TARGET_LATEST_SECONDS = 10 * 60 + 40
+SEND_HARD_SECONDS = 10 * 60 + 50
+# The plan uses the shortest gap, so it never counts fewer waves on the road than there are.
+PLAN_GAP_SECONDS = SEND_EARLIEST_SECONDS
 GRACE_SLACK_SECONDS = 90
 GRACE_MAX_SECONDS = 3 * 3600
 OPEN_PER_ROUND = 2
@@ -75,6 +81,17 @@ _BIDI = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _COORD = re.compile(r"\(?\s*(-?\d+)\s*\|\s*(-?\d+)\s*\)?")
 
 
+def slot_color(slot: dict) -> str | None:
+    """Sword colour of a row's last raid.
+
+    The drawn row's class (attack_won_withoutLosses_small, attack_won_withLosses_small,
+    attack_lost_small) wins. Page data (lastRaid.icon 1/2/3) is the fallback for rows
+    that are not drawn.
+    """
+    drawn = sword_color(slot.get("raid_class"))
+    return drawn if drawn else sword_color(slot.get("icon"))
+
+
 def unix_time(value) -> float | None:
     try:
         number = float(value)
@@ -101,7 +118,7 @@ def unit_label(tribe, unit) -> str:
 def normalize_rules(raw: dict | None) -> dict:
     raw = raw if isinstance(raw, dict) else {}
     state = {}
-    for name in ("row_sent", "grace", "closed", "ownership", "notified", "alerted", "planned_at"):
+    for name in ("row_sent", "row_target", "grace", "closed", "ownership", "notified", "alerted", "planned_at", "speed"):
         value = raw.get(name)
         state[name] = dict(value) if isinstance(value, dict) else {}
     pending = raw.get("pending_alerts")
@@ -211,7 +228,7 @@ def farm_row_action(slot: dict, state: dict) -> str:
         return "ownership"
     if not slot.get("active"):
         return "skip"
-    if sword_color(slot.get("icon")) in {"yellow", "red"}:
+    if slot_color(slot) in {"yellow", "red"}:
         return "close"
     return "ok"
 
@@ -220,6 +237,9 @@ def grace_status(slot: dict, grace: dict | None, now: float) -> str:
     """"none", "waiting" (old swords are ignored), or "landed" (a new report exists)."""
     if not grace:
         return "none"
+    if grace.get("pending"):
+        # Opened, but its own send has not gone out yet.
+        return "waiting" if now - float(grace.get("sent_at") or 0) <= GRACE_MAX_SECONDS else "none"
     arrive = unix_time(grace.get("arrive"))
     sent_at = float(grace.get("sent_at") or 0)
     if arrive is None:
@@ -246,7 +266,7 @@ def oasis_row_action(slot: dict, state: dict, now: float) -> str:
     key = row_key(slot)
     if key in state["ownership"]:
         return "ownership"
-    color = sword_color(slot.get("icon"))
+    color = slot_color(slot)
     if not slot.get("active"):
         closed = state["closed"].get(key) or {}
         if closed.get("reason") == "sword":
@@ -346,26 +366,134 @@ def slowest_speed(tribe, troops: dict) -> float | None:
     return float(min(speeds)) if speeds else None
 
 
-def round_trip_seconds(distance, tribe, troops: dict, world_speed: float = 1.0) -> float | None:
-    """Out and back at the slowest troop of the row: 2 × distance ÷ speed × 3600 ÷ world speed."""
-    speed = slowest_speed(tribe, troops)
+# Faster-troops artefacts (Travian: Legends support, "Artefact Effects" and
+# "Troops Speed Increase & Tournament Square"): small (village) 2x, large
+# (account) 1.5x, unique (account) 2x, on the whole trip. A negative Fool
+# artefact inverts the value, so 1/2 and 1/1.5 are possible too.
+ARTIFACT_SPEED = {"small": 2.0, "large": 1.5, "unique": 2.0}
+KNOWN_SPEED_FACTORS = (0.5, 1 / 1.5, 1.0, 1.5, 2.0)
+SPEED_SNAP = 0.08
+SPEED_MAX_AGE_SECONDS = 3 * 3600
+TOURNAMENT_LEVEL_MAX_AGE_SECONDS = 6 * 3600
+# Tournament Square: +20% speed per level, only for the part of the trip beyond 20 fields.
+TOURNAMENT_FREE_FIELDS = 20
+TOURNAMENT_STEP = 0.20
+MIN_PROBE_SECONDS = 30
+
+
+def tournament_bonus(level) -> float:
+    try:
+        value = int(level or 0)
+    except (TypeError, ValueError):
+        value = 0
+    return 1.0 + TOURNAMENT_STEP * max(0, min(20, value))
+
+
+def one_way_seconds(distance, speed, world_speed: float = 1.0, artifact: float = 1.0, ts_level=0) -> float | None:
+    """Travel time for one leg.
+
+    The first 20 fields at the unit speed; the rest also gets the Tournament Square
+    bonus. The artefact factor multiplies the whole leg, and so does the world speed.
+    """
     try:
         fields = float(distance)
+        speed = float(speed)
     except (TypeError, ValueError):
         return None
-    if not speed or fields <= 0:
+    if speed <= 0 or fields <= 0:
         return None
-    return 2 * fields / speed * 3600 / float(world_speed or 1)
+    near = min(fields, TOURNAMENT_FREE_FIELDS)
+    far = max(fields - TOURNAMENT_FREE_FIELDS, 0.0)
+    hours = near / speed + far / (speed * tournament_bonus(ts_level))
+    return hours * 3600 / float(world_speed or 1) / float(artifact or 1)
 
 
-def row_plan_need(slot: dict, tribe, gap: float = PLAN_GAP_SECONDS, world_speed: float = 1.0) -> dict | None:
+def snap_speed_factor(measured) -> float:
+    """A measured speed factor, snapped to a known artefact value.
+
+    Anything that does not match a known value within 8% counts as no speed-up
+    (1.0), so a bad reading can only make the plan slower and safer. A clear
+    slow-down is kept, because ignoring it would undercount the waves on the road.
+    """
+    try:
+        value = float(measured)
+    except (TypeError, ValueError):
+        return 1.0
+    if value <= 0:
+        return 1.0
+    best = min(KNOWN_SPEED_FACTORS, key=lambda known: abs(value / known - 1))
+    if abs(value / best - 1) <= SPEED_SNAP:
+        return best
+    return 1.0 if value > 1 else value
+
+
+def measured_speed_factor(distance, tribe, units: dict, world_speed: float, observed_seconds) -> float | None:
+    """Speed factor from a real travel time read on the send-confirm page.
+
+    Only trips within 20 fields count, so the Tournament Square plays no part and
+    what is left is the artefact effect.
+    """
+    try:
+        fields = float(distance)
+        seen = float(observed_seconds)
+    except (TypeError, ValueError):
+        return None
+    if fields <= 0 or fields > TOURNAMENT_FREE_FIELDS or seen < MIN_PROBE_SECONDS:
+        return None
+    base = one_way_seconds(fields, slowest_speed(tribe, units), world_speed)
+    if not base:
+        return None
+    return base / seen
+
+
+def speed_inputs(state: dict, village_key: str, now: float) -> tuple[float, int]:
+    """(artefact factor, tournament level) for one village. Unknown or stale -> (1.0, 0)."""
+    info = (state.get("speed") or {}).get(str(village_key)) or {}
+    factor = 1.0
+    if now - float(info.get("factor_at") or 0) <= SPEED_MAX_AGE_SECONDS:
+        factor = snap_speed_factor(info.get("factor"))
+    level = 0
+    if now - float(info.get("ts_at") or 0) <= TOURNAMENT_LEVEL_MAX_AGE_SECONDS:
+        try:
+            level = max(0, min(20, int(info.get("ts") or 0)))
+        except (TypeError, ValueError):
+            level = 0
+    return factor, level
+
+
+def remember_speed(state: dict, village_key: str, now: float, *, factor=None, ts_level=None) -> None:
+    info = state.setdefault("speed", {}).setdefault(str(village_key), {})
+    if factor is not None:
+        info["factor"] = float(factor)
+        info["factor_at"] = now
+    if ts_level is not None:
+        info["ts"] = int(ts_level)
+        info["ts_at"] = now
+
+
+def round_trip_seconds(
+    distance, tribe, troops: dict, world_speed: float = 1.0, artifact: float = 1.0, ts_level=0
+) -> float | None:
+    """Out and back at the slowest troop of the row, with artefact and Tournament Square."""
+    leg = one_way_seconds(distance, slowest_speed(tribe, troops), world_speed, artifact, ts_level)
+    return None if leg is None else 2 * leg
+
+
+def row_plan_need(
+    slot: dict,
+    tribe,
+    gap: float = PLAN_GAP_SECONDS,
+    world_speed: float = 1.0,
+    artifact: float = 1.0,
+    ts_level=0,
+) -> dict | None:
     """Troops this row ties up to be sent every gap seconds.
 
     waves = floor(round trip ÷ gap) + 1. The row needs troops × waves; floor(...)
     of those waves are on the road at any time, one more must be home at the click.
     """
     troops = {key: int(value or 0) for key, value in (slot.get("troops") or {}).items() if int(value or 0) > 0}
-    trip = round_trip_seconds(slot.get("distance"), tribe, troops, world_speed)
+    trip = round_trip_seconds(slot.get("distance"), tribe, troops, world_speed, artifact, ts_level)
     if not troops or trip is None:
         return None
     waves = math.floor(trip / gap) + 1
@@ -386,18 +514,20 @@ def plan_village(
     gap: float = PLAN_GAP_SECONDS,
     world_speed: float = 1.0,
     open_limit: int = OPEN_PER_ROUND,
+    artifact: float = 1.0,
+    ts_level=0,
 ) -> dict:
     """Which oasis rows of one village fit the troops.
 
     rows: open rows and candidate rows in list order, then row order. Owned troops
     are estimated as home + the waves of every open row that are on the road.
     Rows are added in order until one does not fit; that row and every row after it
-    are over the limit. Candidate rows need a 5% margin so a row is not opened and
-    closed again on small changes.
+    are over the limit and all of them close at once. Candidate rows need a 5% margin
+    so a row is not opened and closed again on small changes; open_limit=0 opens none.
     """
     plans = []
     for slot in rows:
-        plan = row_plan_need(slot, tribe, gap, world_speed)
+        plan = row_plan_need(slot, tribe, gap, world_speed, artifact, ts_level)
         if plan is None:
             return {"unread": row_key(slot), "close": [], "open": [], "keep": [], "total": {}}
         plans.append((slot, plan))
@@ -487,13 +617,200 @@ def record_row_sends(state: dict, list_id, arrivals: list, sent_at: float, rows:
     return refused
 
 
-def start_grace(state: dict, slot: dict, sent_at: float, arrive: float | None, tribe=None) -> None:
-    if arrive is None:
-        speed = slowest_speed(tribe, slot.get("troops") or {})
+# ---------------------------------------------------------------- send clock
+
+
+def pick_send_target(sent_at: float, rng=random) -> float:
+    return float(sent_at) + rng.uniform(SEND_EARLIEST_SECONDS, SEND_TARGET_LATEST_SECONDS)
+
+
+def record_sent(state: dict, keys, sent_at: float, rng=random) -> None:
+    for key in keys:
+        state["row_sent"][key] = float(sent_at)
+        state["row_target"][key] = pick_send_target(sent_at, rng)
+
+
+def seed_row_clock(state: dict, rows_by_list: dict, list_last_sent: dict, now: float, rng=random) -> None:
+    """Rows with no clock yet take their list's last send, when that is recent."""
+    for list_id, rows in rows_by_list.items():
+        stamp = (list_last_sent or {}).get(str(list_id))
         try:
-            arrive = sent_at + float(slot.get("distance")) / speed * 3600 if speed else None
+            stamp = float(stamp) if stamp is not None else None
         except (TypeError, ValueError):
-            arrive = None
+            stamp = None
+        if stamp is None or now - stamp > ROW_LIMIT_SECONDS:
+            continue
+        for slot in rows:
+            key = row_key(slot)
+            if slot.get("active") and key not in state["row_sent"]:
+                record_sent(state, [key], stamp, rng)
+
+
+def _row_times(state: dict, key: str) -> tuple[float | None, float | None]:
+    sent = state["row_sent"].get(key)
+    if sent is None:
+        return None, None
+    target = state["row_target"].get(key)
+    sent = float(sent)
+    if target is None or not (sent + SEND_EARLIEST_SECONDS <= float(target) <= sent + SEND_TARGET_LATEST_SECONDS):
+        target = sent + SEND_EARLIEST_SECONDS
+    return sent, float(target)
+
+
+def live_rows(rows: list, blocked=()) -> list:
+    return [
+        slot for slot in rows
+        if slot.get("active") and slot.get("slot_id") is not None and row_key(slot) not in blocked
+    ]
+
+
+def schedule_sends(rows_by_list: dict, state: dict, now: float, *, blocked=()) -> list[dict]:
+    """Lists to send now, most urgent first.
+
+    A row is due at its random target (10:00-10:40), at 10:50 at the latest, or at
+    once when it has no clock. When a list sends, its other rows that are past 10:00
+    go along, so a list's rows stay together and no row leaves before 10:00.
+    """
+    batches = []
+    for list_id, rows in rows_by_list.items():
+        due, ready = [], []
+        deadline = None
+        for slot in live_rows(rows, blocked):
+            key = row_key(slot)
+            sent, target = _row_times(state, key)
+            if sent is None:
+                due.append(slot)
+                deadline = now if deadline is None else min(deadline, now)
+                continue
+            hard = sent + SEND_HARD_SECONDS
+            if now >= target or now >= hard:
+                due.append(slot)
+                deadline = hard if deadline is None else min(deadline, hard)
+            elif now - sent >= SEND_EARLIEST_SECONDS:
+                ready.append(slot)
+        if due:
+            batches.append({"list_id": str(list_id), "slots": due + ready, "deadline": deadline})
+    batches.sort(key=lambda item: item["deadline"])
+    return batches
+
+
+def next_send_at(rows_by_list: dict, state: dict, now: float, *, blocked=(), refresh: float = 60.0) -> float:
+    """When the send lane must wake next; at most 'refresh' seconds away, so new rows are seen."""
+    soonest = now + refresh
+    for rows in rows_by_list.values():
+        for slot in live_rows(rows, blocked):
+            sent, target = _row_times(state, row_key(slot))
+            soonest = min(soonest, now if sent is None else target)
+    return max(now, soonest)
+
+
+def late_rows(rows_by_list: dict, state: dict, now: float) -> list[tuple[dict, float]]:
+    """Open rows of any list whose last send is more than 11 minutes ago."""
+    late = []
+    for rows in rows_by_list.values():
+        late.extend(overdue_rows(rows, state, now))
+    return late
+
+
+def check_send_body(body, list_id, wanted, *, allow_whole_list: bool = False) -> dict:
+    """Decide whether a farm-list send request may leave.
+
+    Only this list, and only the rows in wanted. A request that names a list but
+    no rows sends the whole list; that is allowed only when the caller says the
+    whole list is exactly what it wants.
+    """
+    wanted = {str(item) for item in wanted}
+    if not isinstance(body, dict):
+        return {"ok": False, "why": "unreadable body"}
+    lists = body.get("lists")
+    if not isinstance(lists, list) or not lists:
+        return {"ok": False, "why": "no lists in body"}
+    seen: set[str] = set()
+    whole = False
+    for item in lists:
+        if not isinstance(item, dict):
+            return {"ok": False, "why": "unreadable list"}
+        named = item.get("id", item.get("listId", item.get("farmListId")))
+        if str(named) != str(list_id):
+            return {"ok": False, "why": f"other list {named}"}
+        picked = None
+        for field in ("targets", "slots", "slotIds", "targetIds", "selected"):
+            if field in item:
+                picked = item[field]
+                break
+        if picked is None:
+            whole = True
+            continue
+        if not isinstance(picked, list):
+            return {"ok": False, "why": "unreadable rows"}
+        for entry in picked:
+            if isinstance(entry, dict):
+                entry = entry.get("id", entry.get("slotId", entry.get("targetId")))
+            seen.add(str(entry))
+    if whole:
+        if allow_whole_list:
+            return {"ok": True, "whole": True, "rows": sorted(wanted)}
+        return {"ok": False, "why": "whole list", "whole": True}
+    if not seen:
+        return {"ok": False, "why": "no rows"}
+    extra = seen - wanted
+    if extra:
+        return {"ok": False, "why": f"extra rows {sorted(extra)[:5]}"}
+    return {"ok": True, "whole": False, "rows": sorted(seen)}
+
+
+def body_shape(body) -> str:
+    """Keys of a send request, without values, for the log."""
+    if not isinstance(body, dict):
+        return type(body).__name__
+    lists = body.get("lists")
+    first = lists[0] if isinstance(lists, list) and lists and isinstance(lists[0], dict) else {}
+    return f"keys={sorted(body)} list_keys={sorted(first)}"
+
+
+def merge_clocks(current: dict, ours: dict) -> dict:
+    """Merge two copies of the rules state's send clocks: the later send wins."""
+    merged_sent = dict(current.get("row_sent") or {})
+    merged_target = dict(current.get("row_target") or {})
+    for key, stamp in (ours.get("row_sent") or {}).items():
+        if key not in merged_sent or float(stamp) > float(merged_sent[key]):
+            merged_sent[key] = float(stamp)
+            if key in (ours.get("row_target") or {}):
+                merged_target[key] = ours["row_target"][key]
+            else:
+                merged_target.pop(key, None)
+    grace = dict(current.get("grace") or {})
+    for key, value in (ours.get("grace") or {}).items():
+        old = grace.get(key)
+        if old is None or float(value.get("sent_at") or 0) > float(old.get("sent_at") or 0):
+            grace[key] = value
+        elif float(value.get("sent_at") or 0) == float(old.get("sent_at") or 0) and old.get("pending") and not value.get("pending"):
+            grace[key] = value
+    return {"row_sent": merged_sent, "row_target": merged_target, "grace": grace}
+
+
+def stamp_grace_sends(state: dict, keys, sent_at: float, arrivals: dict) -> None:
+    """A reopened row whose single send did not go out gets its grace clock from the next real send."""
+    for key in keys:
+        grace = state["grace"].get(key)
+        if grace and grace.get("pending"):
+            arrive = arrivals.get(key)
+            if arrive is None and grace.get("leg") is not None:
+                arrive = float(sent_at) + float(grace["leg"])
+            state["grace"][key] = {"sent_at": float(sent_at), "arrive": arrive or float(sent_at)}
+
+
+def open_grace(state: dict, slot: dict, opened_at: float, leg: float | None = None) -> None:
+    """Grace for a row just switched on: old swords wait until its first send has landed."""
+    state["grace"][row_key(slot)] = {"sent_at": float(opened_at), "arrive": None, "pending": True, "leg": leg}
+
+
+def start_grace(
+    state: dict, slot: dict, sent_at: float, arrive: float | None, tribe=None, world_speed: float = 1.0
+) -> None:
+    if arrive is None:
+        leg = one_way_seconds(slot.get("distance"), slowest_speed(tribe, slot.get("troops") or {}), world_speed)
+        arrive = sent_at + leg if leg else None
     state["grace"][row_key(slot)] = {"sent_at": sent_at, "arrive": arrive or sent_at}
 
 
@@ -505,7 +822,7 @@ ALERT_TITLES = {
     "oasis_red": "綠洲列清兵後仍紅劍，已關掉該列",
     "oasis_yellow": "綠洲列黃劍（有死兵）",
     "ownership": "所有權變更被遊戲停用（未動）",
-    "overdue": "綠洲列超過 11 分鐘未發",
+    "overdue": "羊單列超過 11 分鐘未發",
     "skipped": "羊單或列被跳過",
     "row_failed": "羊單送出時有列沒發出",
     "clear_blocked": "清兵波未派",
