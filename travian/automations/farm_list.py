@@ -22,7 +22,7 @@ def run(config: dict, now: float) -> dict | None:
         return None
     if now < float(config["clocks"].get("farm_list") or 0):
         return None
-    return {"function": "farm_list", "params": {"action": "start"}}
+    return {"function": "farm_list", "params": {"action": "check"}}
 
 
 def telegram_menu(config: dict):
@@ -43,7 +43,7 @@ def telegram_menu(config: dict):
             button(f"羊單：{farm_state}", "au:farm:" + ("0" if auto["enabled"] else "1")),
             button(f"清兵：{patrol_state}", "au:fp:" + ("0" if patrol["enabled"] else "1")),
         ],
-        [button("間隔：每張 9–10 分點擊，綠洲每列 11 分內", "au:farmn")],
+        [button("送單：每列 10:00–10:40 隨機，10:50 必送；檢查每 45–90 秒", "au:farmn")],
         [button(f"帳號英雄：{account}。兵跟村莊走", "au:farmn")],
         [button(f"每村數量：{count}", "au:farmn")],
         [button(str(item), f"au:fc:{item}") for item in COUNTS],

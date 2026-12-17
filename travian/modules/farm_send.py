@@ -1,0 +1,404 @@
+"""Send lane: the routine farm-list sends, on their own browser page.
+
+Every open row is sent at a random moment 10:00-10:40 after its last send and at
+10:50 at the latest. A row that has no clock goes at once. When a list sends, its
+other rows that are past 10:00 go along, so the rows of a list stay together.
+
+The check lane (swords, clearing waves, switching rows on and off, troop plan,
+artefact speed) runs in the main browser. It never holds this lane up: it waits
+while a send is in flight, and rows it is about to change are left out of sends.
+
+Every send selects its rows with the row checkboxes and presses the list's start
+button. A request guard looks at the outgoing request and stops it unless it
+names exactly this list and only the selected rows.
+"""
+
+from __future__ import annotations
+
+import random
+import threading
+import time
+
+from travian.modules.farm_rules import (
+    Alerts,
+    body_shape,
+    check_send_body,
+    late_rows,
+    live_rows,
+    merge_clocks,
+    next_send_at,
+    normalize_rules,
+    record_sent,
+    row_key,
+    schedule_sends,
+    seed_row_clock,
+    stamp_grace_sends,
+)
+
+SEND_API = "**/api/v1/farm-list/send"
+INIT_WAIT_SECONDS = 240
+HEALTHY_SECONDS = 120
+IDLE_POLL_SECONDS = 5
+ERROR_COOLDOWN_SECONDS = 15 * 60
+
+
+class SendLane:
+    """What the two lanes share inside one process. Every field sits behind one lock."""
+
+    def __init__(self, clock=time.time) -> None:
+        self._clock = clock
+        self._cond = threading.Condition()
+        self._busy = False
+        self._blocked: set[str] = set()
+        self.heartbeat = 0.0
+        self.running = False
+        self.init_done = threading.Event()
+        self.whole_list_only = False
+        self.active_last_round: set[str] = set()
+
+    def begin_send(self) -> None:
+        with self._cond:
+            self._busy = True
+
+    def end_send(self) -> None:
+        with self._cond:
+            self._busy = False
+            self.heartbeat = self._clock()
+            self._cond.notify_all()
+
+    @property
+    def busy(self) -> bool:
+        with self._cond:
+            return self._busy
+
+    def beat(self) -> None:
+        with self._cond:
+            self.heartbeat = self._clock()
+
+    def healthy(self) -> bool:
+        """True while the send lane is up and has checked in within two minutes."""
+        with self._cond:
+            return self.running and self._clock() - self.heartbeat <= HEALTHY_SECONDS
+
+    def yield_to_send(self, timeout: float = 60.0) -> bool:
+        """The check lane calls this before each step: wait while a send is in flight."""
+        with self._cond:
+            return self._cond.wait_for(lambda: not self._busy, timeout=timeout)
+
+    def block(self, keys) -> None:
+        with self._cond:
+            self._blocked.update(keys)
+
+    def unblock(self, keys) -> None:
+        with self._cond:
+            self._blocked.difference_update(keys)
+
+    def blocked(self) -> set[str]:
+        with self._cond:
+            return set(self._blocked)
+
+
+LANE = SendLane()
+
+_SELECT_JS = """([listId, wanted]) => {
+    const wrap = [...document.querySelectorAll('.farmListWrapper')]
+        .find((node) => node.querySelector('[data-list="' + listId + '"]'));
+    if (!wrap) return {missing: wanted, checked: [], before: []};
+    const boxes = [...wrap.querySelectorAll('input[name="selectOne"]')];
+    const before = boxes.filter((box) => box.checked).map((box) => String(box.dataset.slotId));
+    const want = new Set(wanted);
+    for (const box of boxes) {
+        const id = String(box.dataset.slotId);
+        if (box.checked !== want.has(id) && !box.disabled) box.click();
+    }
+    const ids = new Set(boxes.map((box) => String(box.dataset.slotId)));
+    return {
+        missing: wanted.filter((id) => !ids.has(id)),
+        checked: boxes.filter((box) => box.checked).map((box) => String(box.dataset.slotId)),
+        before,
+    };
+}"""
+
+_SHAPE_LOGGED = False
+
+
+def _select_only(page, list_id: int, wanted: list[str]) -> dict:
+    return page.evaluate(_SELECT_JS, [str(list_id), list(wanted)]) or {}
+
+
+def send_rows(page, list_id, slot_ids, *, allow_whole_list: bool = False, timeout_ms: int = 20_000) -> dict:
+    """Send only these rows of one list.
+
+    Ticks exactly these rows, presses the list's start button and lets the request
+    out only when it names this list and these rows (or the whole list, when
+    allow_whole_list says that is the same thing). The ticks are put back after.
+    """
+    from travian.modules import farm_list as farm
+
+    global _SHAPE_LOGGED
+    wanted = sorted({str(item) for item in slot_ids})
+    if not wanted:
+        return {"ok": False, "reason": "no rows"}
+    if not farm._ensure_farm_list_expanded(page, int(list_id)):
+        return {"ok": False, "reason": "list not expanded"}
+    picked = _select_only(page, int(list_id), wanted)
+    try:
+        if picked.get("missing"):
+            return {"ok": False, "reason": f"row missing {picked['missing'][:3]}"}
+        if sorted(picked.get("checked") or []) != wanted:
+            return {"ok": False, "reason": "row ticks did not take"}
+        button = farm._farm_list_wrapper(page, int(list_id)).locator(".farmListHeader button.startFarmList")
+        if button.count() == 0:
+            return {"ok": False, "reason": "start button missing"}
+        verdict: dict = {}
+
+        def guard(route, request) -> None:
+            try:
+                body = request.post_data_json
+            except Exception:
+                body = None
+            result = check_send_body(body, list_id, wanted, allow_whole_list=allow_whole_list)
+            result["shape"] = body_shape(body)
+            verdict.update(result)
+            if result["ok"]:
+                route.continue_()
+            else:
+                route.abort()
+
+        page.route(SEND_API, guard)
+        try:
+            with page.expect_request(SEND_API, timeout=timeout_ms) as asked:
+                try:
+                    button.first.click(timeout=4_000)
+                except Exception:
+                    button.first.evaluate("node => node.click()")
+            request = asked.value
+            for _ in range(30):
+                if verdict:
+                    break
+                page.wait_for_timeout(100)
+            if not _SHAPE_LOGGED:
+                _SHAPE_LOGGED = True
+                print(f"farm send body {verdict.get('shape')} verdict={verdict.get('ok')} why={verdict.get('why')}", flush=True)
+            if not verdict.get("ok"):
+                return {"ok": False, "reason": f"guard: {verdict.get('why') or 'no verdict'}", "whole": bool(verdict.get("whole"))}
+            response = request.response()
+            if response is None:
+                return {"ok": False, "reason": "no response"}
+            sent = farm._raids_from_send(response.json())
+        finally:
+            try:
+                page.unroute(SEND_API, guard)
+            except Exception:
+                pass
+        sent["ok"] = sent.get("raids_sent", 0) > 0
+        sent["rows"] = wanted
+        sent["whole"] = bool(verdict.get("whole"))
+        return sent
+    finally:
+        try:
+            _select_only(page, int(list_id), list(picked.get("before") or []))
+        except Exception:
+            pass
+
+
+def arrivals_by_key(rows: list, arrivals: list) -> tuple[dict, set]:
+    by_slot = {str(slot.get("slot_id")): slot for slot in rows}
+    by_xy = {(int(slot["x"]), int(slot["y"])): slot for slot in rows}
+    times, refused = {}, set()
+    for item in arrivals or []:
+        slot = by_slot.get(str(item.get("slot_id"))) if item.get("slot_id") else None
+        if slot is None and item.get("x") is not None and item.get("y") is not None:
+            slot = by_xy.get((int(item["x"]), int(item["y"])))
+        if slot is None:
+            continue
+        if item.get("failed"):
+            refused.add(row_key(slot))
+        elif item.get("at"):
+            times[row_key(slot)] = float(item["at"])
+    return times, refused
+
+
+def save_send_state(state: dict, notes: dict, stamped: set[str]) -> None:
+    """Write this lane's part only: row clocks (the later send wins) and grace clocks it filled."""
+    from travian.store import update
+
+    def mutate(data):
+        auto = data["automations"]["farm_list"]
+        current = dict(auto.get("rules") or {})
+        clocks = merge_clocks(current, state)
+        current["row_sent"] = clocks["row_sent"]
+        current["row_target"] = clocks["row_target"]
+        grace = dict(current.get("grace") or {})
+        for key in stamped:
+            mine = state["grace"].get(key)
+            if mine is not None and key in grace and grace[key].get("pending"):
+                grace[key] = mine
+        current["grace"] = grace
+        auto["rules"] = current
+        auto["send_notes"] = {name: notes[name] for name in ("notified", "alerted", "pending_alerts")}
+
+    update(mutate)
+
+
+def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=random) -> float:
+    """One pass of the send lane. Returns when it must wake next (unix time)."""
+    from travian.modules import farm_list as farm
+    from travian.modules.patrol import red_sword_slots
+    from travian.store import load
+
+    farm.open_farm_lists(page, fresh=True)
+    lists = {str(item["id"]): item for item in farm.list_farm_lists(page)}
+    slots = red_sword_slots(page)
+    rows_by_list: dict[str, list] = {}
+    for slot in slots:
+        rows_by_list.setdefault(str(slot.get("list_id")), []).append(slot)
+    auto = load()["automations"]["farm_list"]
+    state = normalize_rules(auto.get("rules"))
+    notes = normalize_rules(auto.get("send_notes"))
+    now = clock()
+    alerts = Alerts(notes, now)
+    seed_row_clock(state, rows_by_list, auto.get("last_sent") or {}, now, rng)
+    stamped: set[str] = set()
+    for batch in schedule_sends(rows_by_list, state, clock(), blocked=lane.blocked()):
+        list_id = batch["list_id"]
+        farm_list = lists.get(list_id) or {"id": list_id}
+        name = farm_list.get("name") or list_id
+        rows = batch["slots"]
+        # The whole list is only the same thing when every open row is in this batch, held rows included.
+        every_open = live_rows(rows_by_list.get(list_id, []))
+        whole_ok = {row_key(slot) for slot in rows} == {row_key(slot) for slot in every_open}
+        if lane.whole_list_only and not whole_ok:
+            if len(live_rows(every_open, lane.blocked())) < len(every_open):
+                continue  # A held row would go along; the hold is short, try next round.
+            rows, whole_ok = every_open, True
+        lane.begin_send()
+        try:
+            result = send_rows(page, list_id, [slot["slot_id"] for slot in rows], allow_whole_list=whole_ok)
+        except Exception as error:
+            result = {"ok": False, "reason": type(error).__name__}
+        finally:
+            lane.end_send()
+        sent_at = clock()
+        if not result.get("ok"):
+            if result.get("whole") and not lane.whole_list_only:
+                lane.whole_list_only = True
+                alerts.always(
+                    "skipped",
+                    "開始鍵只會整張送：之後整張一起送（同一張的列一起計時），清兵後的單列送出改等例行送單",
+                )
+            alerts.every("skipped", f"{list_id}:send", f"{name}：送出失敗（{result.get('reason')}）")
+            print(f"send {name} failed {result.get('reason')}", flush=True)
+            continue
+        times, refused = arrivals_by_key(rows, result.get("arrivals"))
+        done = [row_key(slot) for slot in rows if row_key(slot) not in refused]
+        record_sent(state, done, sent_at, rng)
+        stamp_grace_sends(state, done, sent_at, times)
+        stamped.update(done)
+        for slot in rows:
+            if row_key(slot) in refused:
+                alerts.every("row_failed", row_key(slot), f"{farm._describe(farm_list, slot)}：遊戲沒有發出")
+        save_send_state(state, notes, stamped)
+        print(f"send {name} rows={len(done)}/{len(rows)} raids={result.get('raids_sent', 0)}", flush=True)
+        page.wait_for_timeout(rng.randint(300, 900))
+    blocked = lane.blocked()
+    active_now = {row_key(slot) for rows in rows_by_list.values() for slot in live_rows(rows, blocked)}
+    check_at = clock()
+    for slot, age in late_rows(rows_by_list, state, check_at):
+        key = row_key(slot)
+        # A row someone just switched back on carries an old clock; that is not a late row.
+        if key in blocked or key not in lane.active_last_round:
+            continue
+        farm_list = lists.get(str(slot.get("list_id"))) or {}
+        alerts.every("overdue", key, f"{farm._describe(farm_list, slot)}：{int(age // 60)} 分 {int(age % 60)} 秒未發")
+    lane.active_last_round = active_now
+    save_send_state(state, notes, stamped)
+    text = alerts.render()
+    if text:
+        notify(text)
+    return next_send_at(rows_by_list, state, clock(), blocked=lane.blocked())
+
+
+def drive(lane: SendLane, stopped, round_fn, *, clock=time.time, sleep=None, enabled=lambda: True, on_error=None) -> None:
+    """Run send rounds until stopped or switched off. Sleeps in short steps and keeps the heartbeat fresh."""
+    sleep = sleep or stopped.wait
+    while not stopped.is_set() and enabled():
+        try:
+            wake = float(round_fn())
+        except Exception as error:
+            if on_error is None:
+                raise
+            on_error(error)
+            wake = clock() + 10
+        lane.beat()
+        while not stopped.is_set() and clock() < wake:
+            lane.beat()
+            sleep(min(1.0, max(0.05, wake - clock())))
+
+
+def send_loop(stopped, lane: SendLane = LANE, notify=print) -> None:
+    """Thread body: its own Camoufox and login, then send rounds while the farm automation is on."""
+    from travian.browser import browser_page
+    from travian.modules.login import login
+    from travian.store import load
+
+    last_error: dict[str, float] = {}
+
+    def enabled() -> bool:
+        try:
+            return bool(load()["automations"]["farm_list"]["enabled"])
+        except Exception:
+            return False
+
+    def report(text: str, kind: str) -> None:
+        now = time.time()
+        if now - last_error.get(kind, 0) >= ERROR_COOLDOWN_SECONDS:
+            last_error[kind] = now
+            notify(text)
+
+    lane.running = True
+    lane.beat()
+    while not stopped.is_set():
+        if not enabled():
+            lane.beat()
+            stopped.wait(IDLE_POLL_SECONDS)
+            continue
+        # The start-up troop check closes rows the troops cannot cover before anything is sent.
+        waited = 0
+        while not lane.init_done.is_set() and waited < INIT_WAIT_SECONDS and not stopped.is_set():
+            lane.beat()
+            lane.init_done.wait(1)
+            waited += 1
+        if not lane.init_done.is_set():
+            report("【執行錯誤】\n- 啟動兵力檢查 4 分鐘內沒完成，送單先開始", "init")
+        try:
+            with browser_page() as page:
+                login(page)
+                print("send lane logged in", flush=True)
+
+                def on_error(error: Exception) -> None:
+                    message = str(error).lower()
+                    if "has been closed" in message or "target closed" in message:
+                        raise error
+                    try:
+                        on_login = page.get_by_role("textbox", name="Enter your email address or").is_visible()
+                    except Exception:
+                        on_login = False
+                    if on_login:
+                        print("send lane redirected to login, logging in again", flush=True)
+                        login(page)
+                        return
+                    print(f"send lane round failed: {type(error).__name__}: {str(error)[:200]}", flush=True)
+                    report(f"【執行錯誤】\n- 送單這一輪失敗：{type(error).__name__}", type(error).__name__)
+
+                drive(
+                    lane,
+                    stopped,
+                    lambda: send_round(page, lane, notify=notify),
+                    enabled=enabled,
+                    on_error=on_error,
+                )
+        except Exception as error:
+            print(f"send lane stopped: {type(error).__name__}: {str(error)[:200]}", flush=True)
+            report("【執行錯誤】\n- 送單瀏覽器停了，檢查那邊會先代送，10 秒後重開", "browser")
+            stopped.wait(10)

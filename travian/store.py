@@ -29,6 +29,7 @@ DEFAULTS = {
             "last_sent": {},
             "next_due": {},
             "rules": {},
+            "send_notes": {},
             "patrol": {
                 "enabled": True,
                 "count": 200,
@@ -106,6 +107,8 @@ def _merge(saved: dict) -> dict:
         if name == "farm_list":
             if not isinstance(current.get("rules"), dict):
                 current["rules"] = {}
+            if not isinstance(current.get("send_notes"), dict):
+                current["send_notes"] = {}
             base_patrol = {
                 "enabled": True,
                 "count": 200,
@@ -150,7 +153,10 @@ def _read() -> dict:
 
 
 def _write(data: dict) -> None:
-    PATH.write_text(json.dumps(data, indent=2) + "\n")
+    """Write a temp file and swap it in, so a crash never leaves half a config."""
+    temp = PATH.with_name(PATH.name + ".tmp")
+    temp.write_text(json.dumps(data, indent=2) + "\n")
+    os.replace(temp, PATH)
 
 
 _cache = _read()

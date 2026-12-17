@@ -1,4 +1,4 @@
-"""Three loops: Telegram menus, a scheduler, and one Camoufox consumer."""
+"""Four loops: Telegram menus, a scheduler, one Camoufox consumer, and the farm send lane."""
 
 import functools
 import queue
@@ -13,6 +13,7 @@ from travian.functions import FUNCTIONS
 from travian.inflight import Inflight
 from travian.keyboard import with_home
 from travian.menu import home_menu, on_callback
+from travian.modules.farm_send import LANE, send_loop
 from travian.modules.login import login
 from travian.modules.telegram import answer_callback, delete_message, edit_message, get_updates, send_message
 from travian.notifications import NOTIFICATIONS
@@ -336,6 +337,26 @@ def main() -> None:
     results: queue.Queue = queue.Queue()
     inflight = Inflight()
     stopped = threading.Event()
+
+    # The farm check runs at once after login: its start-up troop check closes rows
+    # the troops cannot cover, then the send lane starts.
+    def check_now(data):
+        data["clocks"]["farm_list"] = 0
+
+    update(check_now)
+
+    def farm_alert(text: str) -> None:
+        results.put({
+            "task": {"function": "farm_list", "requester": {"kind": "automation", "name": "farm_list"}},
+            "result": {"alert_text": text},
+        })
+
+    sender = threading.Thread(
+        target=send_loop,
+        args=(stopped, LANE, farm_alert),
+        name="farm-send",
+        daemon=True,
+    )
     poller = threading.Thread(
         target=telegram_loop,
         args=(tasks, results, inflight, stopped),
@@ -350,12 +371,14 @@ def main() -> None:
     )
     poller.start()
     scheduler.start()
+    sender.start()
     try:
         browser_loop(tasks, results, stopped)
     finally:
         stopped.set()
         poller.join(timeout=5)
         scheduler.join(timeout=5)
+        sender.join(timeout=5)
 
 
 if __name__ == "__main__":
