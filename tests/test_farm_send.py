@@ -371,6 +371,19 @@ class SendRound(unittest.TestCase):
         lane_module.send_round(self.page(), lane, clock=lambda: NOW, rng=FixedRng(0.5))
         self.assertIn(("1", ["s1-1"], False), self.calls)
 
+    def test_a_refused_list_waits_before_the_next_try(self):
+        lane = SendLane(clock=lambda: NOW)
+        lane_module.send_rows = lambda *a, **k: {"ok": False, "reason": "村莊裡沒有足夠的軍隊。"}
+        wake = lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
+        self.assertEqual(set(lane.backoff), {"1", "2"})
+        self.assertEqual(wake, NOW + 60)  # nothing else due: the usual one-minute look
+        tried = []
+        lane_module.send_rows = lambda page, list_id, *a, **k: tried.append(list_id) or {"ok": False, "reason": "x"}
+        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW + 30, rng=FixedRng(0.0))
+        self.assertEqual(tried, [])
+        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW + 91, rng=FixedRng(0.0))
+        self.assertEqual(sorted(tried), ["1", "2"])
+
     def test_late_rows_are_reported(self):
         lane = SendLane(clock=lambda: NOW)
         lane.active_last_round = {rules.row_key(self.rows[0])}

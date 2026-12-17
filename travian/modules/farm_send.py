@@ -38,6 +38,8 @@ from travian.modules.farm_rules import (
 SEND_API = "**/api/v1/farm-list/send"
 INIT_WAIT_SECONDS = 240
 HEALTHY_SECONDS = 120
+# A list the game refused (no troops at home, start disabled) waits this long before the next try.
+RETRY_SECONDS = (90, 150)
 IDLE_POLL_SECONDS = 5
 ERROR_COOLDOWN_SECONDS = 15 * 60
 
@@ -55,6 +57,7 @@ class SendLane:
         self.init_done = threading.Event()
         self.whole_list_only = False
         self.active_last_round: set[str] = set()
+        self.backoff: dict[str, float] = {}
 
     def begin_send(self) -> None:
         with self._cond:
@@ -260,7 +263,10 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     alerts = Alerts(notes, now)
     seed_row_clock(state, rows_by_list, auto.get("last_sent") or {}, now, rng)
     stamped: set[str] = set()
-    for batch in schedule_sends(rows_by_list, state, clock(), blocked=lane.blocked()):
+    # Lists the game refused a moment ago wait out their retry time instead of being tried every few seconds.
+    lane.backoff = {key: until for key, until in lane.backoff.items() if until > now}
+    sendable = {key: rows for key, rows in rows_by_list.items() if key not in lane.backoff}
+    for batch in schedule_sends(sendable, state, clock(), blocked=lane.blocked()):
         list_id = batch["list_id"]
         farm_list = lists.get(list_id) or {"id": list_id}
         name = farm_list.get("name") or list_id
@@ -281,6 +287,7 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
             lane.end_send()
         sent_at = clock()
         if not result.get("ok"):
+            lane.backoff[list_id] = sent_at + rng.uniform(*RETRY_SECONDS)
             if result.get("whole") and not lane.whole_list_only:
                 lane.whole_list_only = True
                 alerts.always(
@@ -316,7 +323,10 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     text = alerts.render()
     if text:
         notify(text)
-    return next_send_at(rows_by_list, state, clock(), blocked=lane.blocked())
+    sendable = {key: rows for key, rows in rows_by_list.items() if key not in lane.backoff}
+    wake = next_send_at(sendable, state, clock(), blocked=lane.blocked())
+    waiting = [until for key, until in lane.backoff.items() if live_rows(rows_by_list.get(key, []))]
+    return min([wake] + waiting)
 
 
 def drive(lane: SendLane, stopped, round_fn, *, clock=time.time, sleep=None, enabled=lambda: True, on_error=None) -> None:
