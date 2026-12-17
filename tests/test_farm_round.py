@@ -325,3 +325,93 @@ class RefusedOasisRows(RoundCase):
         state = {"planned_at": {"500": NOW - 60}}
         self.run_round(state=state)
         self.assertEqual(self.calls["close"], [])
+
+
+class RefusedShortfall(RoundCase):
+    # Plenty at home by the estimate; the game refused a whole list, so the shortfall decides the closes.
+    home = {"t4": 5000, "t5": 5000, "t6": 5000}
+
+    def setUp(self):
+        self.slots = [row(2, 10 + index, index) for index in range(5)]
+        self.slots += [row(2, 20 + index, 5 + index, active=False) for index in range(4)]
+        super().setUp()
+
+    def closed_off(self):
+        return {rules.row_key(slot): {"reason": "plan", "at": NOW - 100} for slot in self.slots[5:]}
+
+    def test_whole_refusal_closes_only_what_the_shortfall_needs(self):
+        marks = {"list:2": {"at": NOW - 20, "need": {"t4": 5002, "t5": 3, "t6": 3}, "rows": 3}}
+        self.run_round(state={"planned_at": {"500": NOW - 60}, "refused_rows": marks, "closed": self.closed_off()})
+        # Two t4 short, one t4 per row: two rows from the tail, not the whole batch.
+        self.assertEqual(self.calls["close"], [self.slots[3]["slot_id"], self.slots[4]["slot_id"]])
+        self.assertEqual(self.calls["open"], [])
+        self.assertNotIn("list:2", self.saved_state.get("refused_rows") or {})
+
+    def test_whole_refusal_with_no_shortfall_left_still_closes_one(self):
+        marks = {"list:2": {"at": NOW - 20, "need": {"t4": 3, "t5": 3, "t6": 3}, "rows": 3}}
+        self.run_round(state={"planned_at": {"500": NOW - 60}, "refused_rows": marks, "closed": self.closed_off()})
+        self.assertEqual(self.calls["close"], [self.slots[4]["slot_id"]])
+
+    def test_closed_rows_reopen_a_few_at_a_time_with_a_clear_first(self):
+        marks = {"list:2": {"at": NOW - 20, "need": {"t4": 5001}, "rows": 5}}
+        self.run_round(state={"planned_at": {"500": NOW - 60}, "refused_rows": marks, "closed": self.closed_off()})
+        state = dict(self.saved_state)
+        self.assertGreater(state["reopen_after"]["500"], NOW)
+        # The next plan inside the hold does not reopen anything.
+        state["planned_at"] = {"500": NOW - 2000}
+        self.calls = {key: ([] if isinstance(value, list) else 0) for key, value in self.calls.items()}
+        self.run_round(state=dict(state), now=NOW + 600)
+        self.assertEqual(self.calls["open"], [])
+        self.assertEqual(self.calls["clear"], [])
+        # After it: at most OPEN_PER_ROUND rows, each one cleared before it is switched on.
+        order = []
+        module.send_clear_wave = lambda page, *, village_id, x, y, decide, dry_run=False: (
+            order.append(("clear", x)) or self.calls["clear"].append((x, {})) or
+            {"ok": True, "dry": dry_run, "duration": None, "tribe": 7, "units": {"t4": 1}, "player": {"villages": {}}}
+        )
+        opener = self.fake_open
+        module.activate_slot = lambda page, list_id, slot_id: order.append(("open", slot_id)) or opener(page, list_id, slot_id)
+        state = dict(self.saved_state)
+        state["planned_at"] = {"500": NOW - 2000}
+        self.calls = {key: ([] if isinstance(value, list) else 0) for key, value in self.calls.items()}
+        self.run_round(state=dict(state), now=NOW + 1300)
+        self.assertTrue(0 < len(self.calls["open"]) <= rules.OPEN_PER_ROUND)
+        cleared = [x for x, _ in self.calls["clear"]]
+        for slot_id in self.calls["open"]:
+            x = next(slot["x"] for slot in self.slots if slot["slot_id"] == slot_id)
+            self.assertIn(x, cleared)
+
+    def test_a_failed_plan_close_is_tried_again_next_round(self):
+        fails = {"left": 2}
+
+        def close(page, list_id, slot_id):
+            self.calls["close"].append(slot_id)
+            if slot_id == self.slots[4]["slot_id"] and fails["left"]:
+                fails["left"] -= 1
+                return ""
+            return "closed"
+
+        module.deactivate_slot = close
+        marks = {rules.row_key(self.slots[4]): NOW - 20}
+        self.run_round(state={"planned_at": {"500": NOW - 60}, "refused_rows": marks, "closed": self.closed_off()})
+        key = rules.row_key(self.slots[4])
+        self.assertIn(key, self.saved_state["close_retry"])
+        state = dict(self.saved_state)
+        self.calls["close"] = []
+        self.run_round(state=state, now=NOW + 60)
+        self.assertEqual(self.calls["close"], [self.slots[4]["slot_id"]])
+        self.assertNotIn(key, self.saved_state.get("close_retry") or {})
+
+
+class StartupDoesNotHoldSends(StartupCheck):
+    def test_send_lane_is_free_before_the_closes_start(self):
+        seen = []
+        original = self.fake_close
+
+        def close(page, list_id, slot_id):
+            seen.append(self.lane.plans_ready.is_set())
+            return original(page, list_id, slot_id)
+
+        module.deactivate_slot = close
+        self.run_round(startup=True)
+        self.assertTrue(seen and all(seen))

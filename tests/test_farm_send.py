@@ -458,9 +458,6 @@ class SendRound(unittest.TestCase):
         self.assertTrue(texts and "超過 11 分鐘未發" in texts[0] and "送出失敗" in texts[0])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class RefusedAndTimeout(SendRound):
     def test_refused_oasis_rows_are_handed_to_the_troop_plan(self):
@@ -505,3 +502,56 @@ class RefusedAndTimeout(SendRound):
         self.assertLess(worst, rules.ROW_LIMIT_SECONDS)
         # A refused row tried again soon also stays inside 11 minutes.
         self.assertLess(rules.SEND_HARD_SECONDS + lane_module.ROW_REFUSED_RETRY_SECONDS[1], rules.ROW_LIMIT_SECONDS + 20)
+
+
+class WholeRefusalAndStartup(SendRound):
+    def test_a_whole_refusal_records_the_shortfall_not_every_row(self):
+        lane = SendLane(clock=lambda: NOW)
+
+        def refuse(page, list_id, slot_ids, **kwargs):
+            if str(list_id) == "1":
+                return {"ok": False, "reason": "村莊裡沒有足夠的軍隊。", "arrivals": [], "raids_sent": 0}
+            return {"ok": True, "raids_sent": len(slot_ids), "arrivals": []}
+
+        lane_module.send_rows = refuse
+        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
+        marks = MEMORY["automations"]["farm_list"]["rules"].get("refused_rows") or {}
+        self.assertIn("list:1", marks)
+        self.assertIsInstance(marks["list:1"].get("need"), dict)
+        self.assertFalse(any(rules.row_key(item) in marks for item in self.rows))
+
+    def test_the_send_lane_waits_only_for_the_plans(self):
+        import threading
+        lane = SendLane(clock=lambda: NOW)
+        stopped = threading.Event()
+        lane.plans_ready.set()
+        ticks = []
+        self.assertTrue(lane_module.wait_for_plans(lane, stopped, 90, sleep=ticks.append))
+        self.assertEqual(ticks, [])
+        other = SendLane(clock=lambda: NOW)
+        self.assertFalse(lane_module.wait_for_plans(other, stopped, 3, sleep=ticks.append))
+        self.assertEqual(len(ticks), 3)
+
+
+class RefusedCloseCount(unittest.TestCase):
+    def rows(self, count):
+        return [{"troops": {"t4": 2}} for _ in range(count)]
+
+    def test_partial_refusals_count_as_they_are(self):
+        self.assertEqual(rules.refused_close_count(self.rows(10), 3, {}, False), 3)
+
+    def test_whole_refusal_covers_the_shortfall_from_the_tail(self):
+        self.assertEqual(rules.refused_close_count(self.rows(10), 0, {"t4": 5}, True), 3)
+        self.assertEqual(rules.refused_close_count(self.rows(10), 2, {"t4": 4}, True), 4)
+
+    def test_whole_refusal_closes_at_least_one_and_never_more_than_open(self):
+        self.assertEqual(rules.refused_close_count(self.rows(10), 0, {}, True), 1)
+        self.assertEqual(rules.refused_close_count(self.rows(3), 0, {"t4": 999}, True), 3)
+
+    def test_deficit_is_need_minus_home(self):
+        marks = [{"need": {"t4": 10, "t5": 1}}, {"need": {"t4": 7}}]
+        self.assertEqual(rules.refused_deficit(marks, {"t4": 6, "t5": 5}), {"t4": 4})
+
+
+if __name__ == "__main__":
+    unittest.main()

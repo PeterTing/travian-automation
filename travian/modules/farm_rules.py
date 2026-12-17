@@ -122,7 +122,7 @@ def normalize_rules(raw: dict | None) -> dict:
     state = {}
     for name in (
         "row_sent", "row_target", "grace", "closed", "ownership", "notified", "alerted", "planned_at", "speed",
-        "follow_after", "refused_rows",
+        "follow_after", "refused_rows", "close_retry", "reopen_after",
     ):
         value = raw.get(name)
         state[name] = dict(value) if isinstance(value, dict) else {}
@@ -530,6 +530,40 @@ def row_plan_need(
         "need": {key: value * waves for key, value in troops.items()},
         "per_wave": troops,
     }
+
+
+def refused_deficit(list_marks: list, home: dict) -> dict:
+    """Troops short per unit for whole-list refusals: what those sends needed minus what is home now."""
+    short: dict = {}
+    for mark in list_marks:
+        need = (mark or {}).get("need") if isinstance(mark, dict) else None
+        for unit, value in (need or {}).items():
+            gap = int(value or 0) - int((home or {}).get(unit) or 0)
+            if gap > 0:
+                short[unit] = max(short.get(unit, 0), gap)
+    return short
+
+
+def refused_close_count(kept: list, partial: int, deficit: dict, whole_refused: bool) -> int:
+    """How many open rows to close from the tail after the game refused sends for lack of troops.
+
+    Rows refused one by one count as they are. A whole-list refusal adds rows from the tail (before the
+    ones already counted) until their per-wave troops cover the shortfall, and always at least one: the
+    game said no, so fewer open rows is fine but too many is not.
+    """
+    count = min(max(0, int(partial)), len(kept))
+    if whole_refused:
+        left = {unit: int(value) for unit, value in (deficit or {}).items() if int(value) > 0}
+        extra = 0
+        for slot in reversed(kept[: len(kept) - count]):
+            if extra >= 1 and all(value <= 0 for value in left.values()):
+                break
+            extra += 1
+            for unit, value in (slot.get("troops") or {}).items():
+                if unit in left:
+                    left[unit] -= int(value or 0)
+        count += extra
+    return min(count, len(kept))
 
 
 def plan_village(

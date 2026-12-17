@@ -32,6 +32,8 @@ from travian.modules.farm_rules import (
     ownership_match,
     parse_ownership_notice,
     plan_village,
+    refused_close_count,
+    refused_deficit,
     position_link,
     prune_rules,
     rainbow_units,
@@ -719,10 +721,14 @@ def deactivate_slot(page, list_id: int, slot_id) -> str:
     Returns "closed" when this call switched it off, "already" when the row was
     already off, and "" when it could not be switched off.
     """
+    global LAST_CLOSE_FAIL
+    LAST_CLOSE_FAIL = ""
     if not _ensure_farm_list_expanded(page, int(list_id)):
+        LAST_CLOSE_FAIL = "list_not_expanded"
         return ""
     row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
     if row.count() == 0:
+        LAST_CLOSE_FAIL = "row_missing"
         return ""
     result = _deactivate_row(page, row.first)
     if result is None:
@@ -730,9 +736,19 @@ def deactivate_slot(page, list_id: int, slot_id) -> str:
     return "already" if result.get("already") else "closed"
 
 
+# Why the last deactivate_slot call failed, for the log.
+LAST_CLOSE_FAIL = ""
+
+
+def _close_fail(reason: str) -> None:
+    global LAST_CLOSE_FAIL
+    LAST_CLOSE_FAIL = reason
+
+
 def _deactivate_row(page, row) -> dict | None:
     slot_id = _slot_id(row)
     if not slot_id:
+        _close_fail("no_slot_id")
         return None
     if "disabled" in ((row.get_attribute("class") or "").split()):
         return {"slot_id": slot_id, "already": True}
@@ -740,26 +756,36 @@ def _deactivate_row(page, row) -> dict | None:
     _dismiss_context_menu(page)
     menu = row.locator("td.openContextMenu a")
     if menu.count() == 0:
+        _close_fail("no_menu")
         return None
     try:
         menu.first.scroll_into_view_if_needed(timeout=2_000)
         menu.first.click(timeout=WAIT_FOR_TIMEOUT_MS, force=True)
-    except Exception:
+    except Exception as error:
+        _close_fail(f"menu_click:{type(error).__name__}")
         return None
 
     button = page.locator(".contextMenuWrapper button.entry.deactivate")
     if button.count() == 0:
+        entries = page.locator(".contextMenuWrapper button.entry")
+        try:
+            names = ",".join((entries.nth(i).get_attribute("class") or "") for i in range(min(entries.count(), 6)))
+        except Exception:
+            names = "?"
+        _close_fail(f"no_deactivate_entry[{names}]")
         _dismiss_context_menu(page)
         return None
     try:
         button.first.click(timeout=WAIT_FOR_TIMEOUT_MS, force=True)
-    except Exception:
+    except Exception as error:
+        _close_fail(f"deactivate_click:{type(error).__name__}")
         return None
 
     disabled = page.locator(f'tr.slot.disabled:has(input[data-slot-id="{slot_id}"])')
     try:
         disabled.wait_for(timeout=WAIT_FOR_TIMEOUT_MS)
     except Exception:
+        _close_fail("not_disabled_after_click")
         return None
     return {"slot_id": slot_id}
 
@@ -1238,7 +1264,10 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         if not rows:
             return None
         # Oasis rows the game refused for lack of troops: plan again now, not at the next 20-minute plan.
-        refused_here = any(row_key(slot) in (state.get("refused_rows") or {}) for slot in rows)
+        marks_now = state.get("refused_rows") or {}
+        village_lists = {str(slot["list_id"]) for slot in rows}
+        list_marks = [marks_now[f"list:{lid}"] for lid in sorted(village_lists) if f"list:{lid}" in marks_now]
+        refused_here = any(row_key(slot) in marks_now for slot in rows) or bool(list_marks)
         if (
             not startup
             and not refused_here
@@ -1281,22 +1310,32 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             # estimate says so. Close as many rows as were refused, from the tail, all at once.
             kept = [slot for slot in rows if slot.get("active") and slot not in plan["close"]]
             marks = state.get("refused_rows") or {}
-            # Close as many rows as the game refused, taken from the tail of the village's oasis rows.
-            refused_open = sum(1 for slot in kept if row_key(slot) in marks)
-            extra = kept[len(kept) - refused_open:] if refused_open else []
+            # Rows the game refused one by one count as they are; a whole-list refusal only says the troops
+            # were short, so close from the tail until the closed rows' troops cover that shortfall.
+            partial = sum(1 for slot in kept if row_key(slot) in marks)
+            deficit = refused_deficit(list_marks, home)
+            count = refused_close_count(kept, partial, deficit, bool(list_marks))
+            extra = kept[len(kept) - count:] if count else []
+            plan["open"] = []
             if extra:
                 plan["close"] = list(plan["close"]) + extra
                 closed_keys = {row_key(slot) for slot in extra}
                 plan["keep"] = [slot for slot in plan["keep"] if row_key(slot) not in closed_keys]
-                plan["open"] = []
-                print(
-                    f"farm plan refused village={village_key} refused={sum(1 for slot in kept if row_key(slot) in marks)} "
-                    f"close_from_tail={len(extra)}",
-                    flush=True,
-                )
+                # No reopening right after the game said no: the next plan, 20 minutes on, may open a few.
+                state.setdefault("reopen_after", {})[village_key] = now + PLAN_INTERVAL_SECONDS
+            print(
+                f"farm plan refused village={village_key} rows={partial} lists={len(list_marks)} "
+                f"short={deficit} close_from_tail={len(extra)}",
+                flush=True,
+            )
             for slot in rows:
                 refused_handled.add(row_key(slot))
                 marks.pop(row_key(slot), None)
+            for lid in village_lists:
+                refused_handled.add(f"list:{lid}")
+                marks.pop(f"list:{lid}", None)
+        elif float((state.get("reopen_after") or {}).get(village_key) or 0) > now:
+            plan["open"] = []
         # Rows about to close leave the send lane now.
         hold(row_key(slot) for slot in plan["close"])
         plans[village_key] = plan
@@ -1308,6 +1347,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         lane.yield_to_send()
         open_farm_lists(page)
         outcome = deactivate_slot(page, int(slot["list_id"]), slot["slot_id"]) if slot.get("slot_id") is not None else ""
+        first_fail = LAST_CLOSE_FAIL if not outcome else ""
         if not outcome and slot.get("slot_id") is not None:
             # One more try on a freshly loaded page: a menu click can miss while the lists redraw.
             lane.yield_to_send()
@@ -1316,10 +1356,15 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             if outcome:
                 print(f"farm close retry ok {farm_list.get('name')} {slot.get('x')}|{slot.get('y')}", flush=True)
         text = _describe(farm_list, slot, color)
-        print(f"farm close {reason} {farm_list.get('name')} {slot.get('x')}|{slot.get('y')} -> {outcome or 'failed'}", flush=True)
+        detail = "" if outcome else f" why={first_fail or '-'}/{LAST_CLOSE_FAIL or '-'}"
+        print(f"farm close {reason} {farm_list.get('name')} {slot.get('x')}|{slot.get('y')} -> {outcome or 'failed'}{detail}", flush=True)
         if not outcome:
             alerts.every("close_failed", key, f"關不掉：{text}")
+            if reason == "plan":
+                # Troops are short for this row: keep it out of the send lane and try again next round.
+                state.setdefault("close_retry", {})[key] = now
             return False
+        state.get("close_retry", {}).pop(key, None)
         closed_now.add(key)
         stats["closed"] += 1
         state["closed"][key] = {"reason": reason, "at": now}
@@ -1402,6 +1447,16 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 close_row(farm_list, slot, "sword", "oasis_red", "red")
         # Troops short: every row over the limit closes now. Fewer open rows is fine; too many is not.
         plan_close = {row_key(slot) for slot in (plan or {}).get("close", []) if str(slot["list_id"]) == list_id}
+        # Plan closes that failed in an earlier round are tried again until they go through.
+        retry_close = state.get("close_retry") or {}
+        for slot in rows:
+            key = row_key(slot)
+            if key in retry_close:
+                if slot.get("active"):
+                    plan_close.add(key)
+                else:
+                    retry_close.pop(key, None)
+        hold(key for key in plan_close)
         for slot in rows:
             key = row_key(slot)
             if key in plan_close and key not in closed_now:
@@ -1532,6 +1587,17 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 )
                 continue
             follow_single(farm_list, slot, tribe)
+
+    if startup:
+        # Plan every village first and hold its excess rows, then the send lane starts; the closes follow.
+        planned: set[str] = set()
+        for list_id in page_order:
+            farm_list = info.get(list_id) or {}
+            village_id = farm_list.get("village_id")
+            if kinds.get(list_id) == "oasis" and in_use(list_id) and village_id and str(village_id) not in planned:
+                planned.add(str(village_id))
+                village_plan(village_id, str(village_id))
+    lane.plans_ready.set()
 
     send_due_follows()
 

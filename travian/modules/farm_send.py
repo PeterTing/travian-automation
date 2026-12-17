@@ -40,6 +40,8 @@ from travian.modules.farm_rules import (
 
 SEND_API = "**/api/v1/farm-list/send"
 INIT_WAIT_SECONDS = 240
+# The send lane waits for the start-up plans (not for the closes) at most this long.
+PLANS_WAIT_SECONDS = 90
 HEALTHY_SECONDS = 120
 # A list the game refused (no troops at home, start disabled) waits this long before the next try.
 RETRY_SECONDS = (90, 150)
@@ -63,6 +65,8 @@ class SendLane:
         self.heartbeat = 0.0
         self.running = False
         self.init_done = threading.Event()
+        # Set once the start-up round has planned every village and held its excess rows.
+        self.plans_ready = threading.Event()
         self.whole_list_only = False
         self.active_last_round: set[str] = set()
         self.backoff: dict[str, float] = {}
@@ -322,8 +326,13 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                 for slot in rows:
                     lane.row_retry[row_key(slot)] = sent_at + rng.uniform(*RETRY_SECONDS)
                 if classify_list(rows_by_list.get(list_id, []))[0] == "oasis" and "足夠" in str(result.get("reason") or ""):
+                    # A whole refusal does not say which rows are too many: note what this batch needed, and
+                    # the troop plan closes from the tail as many rows as the shortfall takes.
+                    need: dict = {}
                     for slot in rows:
-                        state.setdefault("refused_rows", {})[row_key(slot)] = sent_at
+                        for unit, value in (slot.get("troops") or {}).items():
+                            need[unit] = need.get(unit, 0) + int(value or 0)
+                    state.setdefault("refused_rows", {})[f"list:{list_id}"] = {"at": sent_at, "need": need, "rows": len(rows)}
                     refused_saved = True
             else:
                 wait = TIMEOUT_RETRY_SECONDS if result.get("not_sent") else RETRY_SECONDS
@@ -404,6 +413,19 @@ def drive(lane: SendLane, stopped, round_fn, *, clock=time.time, sleep=None, ena
             sleep(min(1.0, max(0.05, wake - clock())))
 
 
+def wait_for_plans(lane: SendLane, stopped, limit: float, sleep=None) -> bool:
+    """Wait until the start-up plans are ready (or start-up is over). True when they are."""
+    waited = 0.0
+    while not (lane.plans_ready.is_set() or lane.init_done.is_set()) and waited < limit and not stopped.is_set():
+        lane.beat()
+        if sleep is None:
+            lane.plans_ready.wait(1)
+        else:
+            sleep(1)
+        waited += 1
+    return lane.plans_ready.is_set() or lane.init_done.is_set()
+
+
 def send_loop(stopped, lane: SendLane = LANE, notify=print) -> None:
     """Thread body: its own Camoufox and login, then send rounds while the farm automation is on."""
     from travian.browser import browser_page
@@ -431,18 +453,14 @@ def send_loop(stopped, lane: SendLane = LANE, notify=print) -> None:
             lane.beat()
             stopped.wait(IDLE_POLL_SECONDS)
             continue
-        # The start-up troop check closes rows the troops cannot cover before anything is sent.
-        waited = 0
-        while not lane.init_done.is_set() and waited < INIT_WAIT_SECONDS and not stopped.is_set():
-            lane.beat()
-            lane.init_done.wait(1)
-            waited += 1
-        if not lane.init_done.is_set():
-            report("【執行錯誤】\n- 啟動兵力檢查 4 分鐘內沒完成，送單先開始", "init")
         try:
             with browser_page() as page:
                 login(page)
                 print("send lane logged in", flush=True)
+                # Start-up: wait only until every village is planned and its excess rows are held,
+                # not until those rows are switched off. Held rows are skipped; the rest keep their clock.
+                if not wait_for_plans(lane, stopped, PLANS_WAIT_SECONDS):
+                    report("【執行錯誤】\n- 啟動兵力規劃 90 秒內沒完成，送單先開始", "init")
 
                 def on_error(error: Exception) -> None:
                     message = str(error).lower()
