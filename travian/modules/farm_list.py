@@ -947,6 +947,9 @@ def _remember_gap(next_due: dict, key: str, sent_at: float) -> int:
     return gap
 
 
+refused_handled: set[str] = set()
+
+
 def _save_rules(state: dict) -> None:
     """Write the check lane's rules state without undoing what the send lane wrote meanwhile."""
 
@@ -966,6 +969,12 @@ def _save_rules(state: dict) -> None:
             if newer or (mine.get("pending") and not theirs.get("pending")):
                 grace[key] = theirs
         out["grace"] = grace
+        # Refused marks: keep ones the send lane wrote meanwhile, drop the ones this round handled.
+        marks = dict(current.get("refused_rows") or {})
+        marks.update({k: v for k, v in (state.get("refused_rows") or {}).items() if k not in marks})
+        for key in refused_handled:
+            marks.pop(key, None)
+        out["refused_rows"] = marks
         auto["rules"] = out
 
     update(mutate)
@@ -1062,6 +1071,7 @@ def start_due_farm_lists(
     now = time.time() if now is None else now
     state = normalize_rules(rules)
     prune_rules(state, now)
+    refused_handled.clear()
     alerts = Alerts(state, now)
     held: set[str] = set()
     try:
@@ -1215,8 +1225,6 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         if village_key in plans:
             return plans[village_key]
         plans[village_key] = None
-        if not startup and now - float(state["planned_at"].get(village_key) or 0) < PLAN_INTERVAL_SECONDS:
-            return None
         rows = []
         for list_id in page_order:
             farm_list = info.get(list_id) or {}
@@ -1228,6 +1236,14 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 if oasis_row_action(slot, state, now) in {"ok", "clear", "grace", "candidate"}:
                     rows.append(slot)
         if not rows:
+            return None
+        # Oasis rows the game refused for lack of troops: plan again now, not at the next 20-minute plan.
+        refused_here = any(row_key(slot) in (state.get("refused_rows") or {}) for slot in rows)
+        if (
+            not startup
+            and not refused_here
+            and now - float(state["planned_at"].get(village_key) or 0) < PLAN_INTERVAL_SECONDS
+        ):
             return None
         lane.yield_to_send()
         learned = learn_village(page, village_id)
@@ -1260,6 +1276,26 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             f"close={len(plan['close'])} open={len(plan['open'])} speed={factor} ts={level} last={last} total={plan['total']}",
             flush=True,
         )
+        if refused_here:
+            # The game itself refused some of these rows, so the troops do not cover them even if the
+            # estimate says so. Close from the first refused open row to the tail, all at once.
+            kept = [slot for slot in rows if slot.get("active") and slot not in plan["close"]]
+            marks = state.get("refused_rows") or {}
+            first = next((i for i, slot in enumerate(kept) if row_key(slot) in marks), None)
+            if first is not None:
+                extra = kept[first:]
+                plan["close"] = list(plan["close"]) + extra
+                closed_keys = {row_key(slot) for slot in extra}
+                plan["keep"] = [slot for slot in plan["keep"] if row_key(slot) not in closed_keys]
+                plan["open"] = []
+                print(
+                    f"farm plan refused village={village_key} refused={sum(1 for slot in kept if row_key(slot) in marks)} "
+                    f"close_from_tail={len(extra)}",
+                    flush=True,
+                )
+            for slot in rows:
+                refused_handled.add(row_key(slot))
+                marks.pop(row_key(slot), None)
         # Rows about to close leave the send lane now.
         hold(row_key(slot) for slot in plan["close"])
         plans[village_key] = plan

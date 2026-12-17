@@ -396,15 +396,15 @@ class SendRound(unittest.TestCase):
         lane_module.send_rows = partly
         lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
         self.assertIn(refused, lane.row_retry)
-        self.assertEqual(lane.row_retry[refused], NOW + 600)
+        self.assertEqual(lane.row_retry[refused], NOW + 5)
         saved = MEMORY["automations"]["farm_list"]["rules"]["row_sent"]
         self.assertNotIn(refused, saved)
-        # Ten minutes on: s1-1 is due again; the refused row is not yet, so it does not ride along.
+        # Soon after: the refused row is tried again on its own, well before 11 minutes.
         self.calls = []
-        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW + 599, rng=FixedRng(0.0))
+        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW + 4, rng=FixedRng(0.0))
         self.assertEqual(self.calls, [])
-        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW + 601, rng=FixedRng(0.0))
-        self.assertIn(("1", ["s1-1", "s1-2"]), self.calls)
+        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW + 6, rng=FixedRng(0.0))
+        self.assertIn(("1", ["s1-2"]), self.calls)
 
     def test_a_whole_refusal_holds_only_those_rows(self):
         lane = SendLane(clock=lambda: NOW)
@@ -423,7 +423,7 @@ class SendRound(unittest.TestCase):
 
         lane_module.send_rows = timeout
         lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
-        self.assertEqual(lane.backoff, {"1": NOW + 20, "2": NOW + 20})
+        self.assertEqual(lane.backoff, {"1": NOW + 3, "2": NOW + 3})
 
     def test_whole_refusal_for_lack_of_troops_reports_each_row_once_in_one_message(self):
         lane = SendLane(clock=lambda: NOW)
@@ -460,3 +460,48 @@ class SendRound(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RefusedAndTimeout(SendRound):
+    def test_refused_oasis_rows_are_handed_to_the_troop_plan(self):
+        lane = SendLane(clock=lambda: NOW)
+
+        def partly(page, list_id, slot_ids, **kwargs):
+            arrivals = [{"slot_id": "s1-2", "failed": True}] if "s1-2" in slot_ids else []
+            return {"ok": True, "raids_sent": len(slot_ids) - len(arrivals), "arrivals": arrivals}
+
+        lane_module.send_rows = partly
+        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
+        saved = MEMORY["automations"]["farm_list"]["rules"]
+        self.assertIn(rules.row_key(self.rows[1]), saved.get("refused_rows") or {})
+
+    def test_refused_rows_of_a_non_oasis_list_are_not_handed_to_the_plan(self):
+        for item in self.rows:
+            if item["list_id"] == 1:
+                item["target_name"] = "Some village"
+        lane = SendLane(clock=lambda: NOW)
+
+        def partly(page, list_id, slot_ids, **kwargs):
+            arrivals = [{"slot_id": "s1-2", "failed": True}] if "s1-2" in slot_ids else []
+            return {"ok": True, "raids_sent": len(slot_ids) - len(arrivals), "arrivals": arrivals}
+
+        lane_module.send_rows = partly
+        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
+        saved = MEMORY["automations"]["farm_list"]["rules"]
+        self.assertNotIn(rules.row_key(self.rows[1]), saved.get("refused_rows") or {})
+
+    def test_a_timeout_plus_its_retry_still_fits_before_11_minutes(self):
+        seen = []
+
+        def timeout(page, list_id, slot_ids, *, allow_whole_list=False, timeout_ms=20_000):
+            seen.append(timeout_ms)
+            raise TimeoutError("timed out")
+
+        lane = SendLane(clock=lambda: NOW)
+        lane_module.send_rows = timeout
+        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(1.0))
+        self.assertTrue(seen and all(ms == lane_module.SEND_REQUEST_TIMEOUT_MS for ms in seen))
+        worst = rules.SEND_HARD_SECONDS + lane_module.SEND_REQUEST_TIMEOUT_MS / 1000 + lane_module.TIMEOUT_RETRY_SECONDS[1]
+        self.assertLess(worst, rules.ROW_LIMIT_SECONDS)
+        # A refused row tried again soon also stays inside 11 minutes.
+        self.assertLess(rules.SEND_HARD_SECONDS + lane_module.ROW_REFUSED_RETRY_SECONDS[1], rules.ROW_LIMIT_SECONDS + 20)

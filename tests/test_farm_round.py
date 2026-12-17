@@ -299,3 +299,23 @@ class SpeedInPlan(RoundCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RefusedOasisRows(RoundCase):
+    home = {"t4": 5000, "t5": 5000, "t6": 5000}
+
+    def setUp(self):
+        self.slots = [row(2, 10 + index, index) for index in range(5)]
+        super().setUp()
+
+    def test_refused_oasis_rows_close_from_the_first_refused_row_to_the_tail_now(self):
+        marks = {rules.row_key(self.slots[3]): NOW - 30}
+        state = {"planned_at": {"500": NOW - 60}, "refused_rows": marks}
+        self.run_round(state=state)
+        # Plan ran although the last plan was a minute ago, and closed rows 3 and 4 (to the tail).
+        self.assertEqual(self.calls["close"], ["s23" and self.slots[3]["slot_id"], self.slots[4]["slot_id"]])
+
+    def test_without_refusals_the_plan_waits_its_20_minutes(self):
+        state = {"planned_at": {"500": NOW - 60}}
+        self.run_round(state=state)
+        self.assertEqual(self.calls["close"], [])

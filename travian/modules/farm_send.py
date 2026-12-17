@@ -21,6 +21,7 @@ import time
 
 from travian.modules.farm_rules import (
     SEND_EARLIEST_SECONDS,
+    classify_list,
     SEND_TARGET_LATEST_SECONDS,
     Alerts,
     body_shape,
@@ -43,7 +44,10 @@ HEALTHY_SECONDS = 120
 # A list the game refused (no troops at home, start disabled) waits this long before the next try.
 RETRY_SECONDS = (90, 150)
 # A send whose request never left the page (the click timed out) sent nothing, so it is tried again soon.
-TIMEOUT_RETRY_SECONDS = (20, 40)
+TIMEOUT_RETRY_SECONDS = (3, 5)
+# Rows the game refused one by one are tried again soon, not on their next 10-minute clock.
+ROW_REFUSED_RETRY_SECONDS = (5, 8)
+SEND_REQUEST_TIMEOUT_MS = 4_000
 IDLE_POLL_SECONDS = 5
 ERROR_COOLDOWN_SECONDS = 15 * 60
 
@@ -227,7 +231,7 @@ def arrivals_by_key(rows: list, arrivals: list) -> tuple[dict, set]:
     return times, refused
 
 
-def save_send_state(state: dict, notes: dict, stamped: set[str]) -> None:
+def save_send_state(state: dict, notes: dict, stamped: set[str], refused: bool = False) -> None:
     """Write this lane's part only: row clocks (the later send wins) and grace clocks it filled."""
     from travian.store import update
 
@@ -243,6 +247,10 @@ def save_send_state(state: dict, notes: dict, stamped: set[str]) -> None:
             if mine is not None and key in grace and grace[key].get("pending"):
                 grace[key] = mine
         current["grace"] = grace
+        if refused:
+            marks = dict(current.get("refused_rows") or {})
+            marks.update(state.get("refused_rows") or {})
+            current["refused_rows"] = marks
         auto["rules"] = current
         auto["send_notes"] = {name: notes[name] for name in ("notified", "alerted", "pending_alerts")}
 
@@ -268,6 +276,7 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     alerts = Alerts(notes, now)
     seed_row_clock(state, rows_by_list, auto.get("last_sent") or {}, now, rng)
     stamped: set[str] = set()
+    refused_saved = False
     # Rows whose follow-up waits for a slower clearing wave are held until the check lane sends them.
     waiting_follow = set(state.get("follow_after") or {}) - lane.blocked()
     lane.block(waiting_follow)
@@ -298,7 +307,10 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
             rows, whole_ok = every_open, True
         lane.begin_send()
         try:
-            result = send_rows(page, list_id, [slot["slot_id"] for slot in rows], allow_whole_list=whole_ok)
+            result = send_rows(
+                page, list_id, [slot["slot_id"] for slot in rows], allow_whole_list=whole_ok,
+                timeout_ms=SEND_REQUEST_TIMEOUT_MS,
+            )
         except Exception as error:
             result = {"ok": False, "reason": type(error).__name__, "not_sent": True}
         finally:
@@ -309,6 +321,10 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                 # The game answered and refused the whole request: these rows wait, the rest of the list does not.
                 for slot in rows:
                     lane.row_retry[row_key(slot)] = sent_at + rng.uniform(*RETRY_SECONDS)
+                if classify_list(rows_by_list.get(list_id, []))[0] == "oasis" and "足夠" in str(result.get("reason") or ""):
+                    for slot in rows:
+                        state.setdefault("refused_rows", {})[row_key(slot)] = sent_at
+                    refused_saved = True
             else:
                 wait = TIMEOUT_RETRY_SECONDS if result.get("not_sent") else RETRY_SECONDS
                 lane.backoff[list_id] = sent_at + rng.uniform(*wait)
@@ -325,20 +341,28 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                     alerts.every("skipped", row_key(slot), f"{farm._describe(farm_list, slot)}：兵不夠，這列被跳過")
             else:
                 alerts.every("skipped", f"{list_id}:send", f"{name}：送出失敗（{result.get('reason')}）")
+            if refused_saved:
+                save_send_state(state, notes, stamped, True)
+                refused_saved = False
             print(f"send {name} failed {result.get('reason')}", flush=True)
             continue
         times, refused = arrivals_by_key(rows, result.get("arrivals"))
         done = [row_key(slot) for slot in rows if row_key(slot) not in refused]
         for key in refused:
             # No troops for this row now; try it again on its own clock, like the next list click would.
-            lane.row_retry[key] = sent_at + rng.uniform(SEND_EARLIEST_SECONDS, SEND_TARGET_LATEST_SECONDS)
+            lane.row_retry[key] = sent_at + rng.uniform(*ROW_REFUSED_RETRY_SECONDS)
+        if refused and classify_list(rows_by_list.get(list_id, []))[0] == "oasis":
+            for key in refused:
+                state.setdefault("refused_rows", {})[key] = sent_at
+            refused_saved = True
         record_sent(state, done, sent_at, rng)
         stamp_grace_sends(state, done, sent_at, times)
         stamped.update(done)
         for slot in rows:
             if row_key(slot) in refused:
                 alerts.every("row_failed", row_key(slot), f"{farm._describe(farm_list, slot)}：遊戲沒有發出")
-        save_send_state(state, notes, stamped)
+        save_send_state(state, notes, stamped, refused_saved)
+        refused_saved = False
         print(f"send {name} rows={len(done)}/{len(rows)} raids={result.get('raids_sent', 0)}", flush=True)
         page.wait_for_timeout(rng.randint(300, 900))
     blocked = lane.blocked()
@@ -352,7 +376,7 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         farm_list = lists.get(str(slot.get("list_id"))) or {}
         alerts.every("overdue", key, f"{farm._describe(farm_list, slot)}：{int(age // 60)} 分 {int(age % 60)} 秒未發")
     lane.active_last_round = active_now
-    save_send_state(state, notes, stamped)
+    save_send_state(state, notes, stamped, refused_saved)
     text = alerts.render()
     if text:
         notify(text)

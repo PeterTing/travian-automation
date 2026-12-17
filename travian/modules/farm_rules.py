@@ -122,7 +122,7 @@ def normalize_rules(raw: dict | None) -> dict:
     state = {}
     for name in (
         "row_sent", "row_target", "grace", "closed", "ownership", "notified", "alerted", "planned_at", "speed",
-        "follow_after",
+        "follow_after", "refused_rows",
     ):
         value = raw.get(name)
         state[name] = dict(value) if isinstance(value, dict) else {}
