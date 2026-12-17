@@ -1,0 +1,891 @@
+"""One clearing wave for a red-sword farm target. The same square is not sent twice."""
+
+from travian.config import SERVER
+
+# New payloads use a number. The string forms are the older class names.
+LOST_ICONS = {"attack_lost", "attack_lost_small"}
+
+TRIBE_NAMES = {
+    1: "羅馬",
+    2: "條頓",
+    3: "高盧",
+    6: "埃及",
+    7: "匈奴",
+    8: "斯巴達",
+}
+
+# Troop field on the rally-point form, and the name shown in Telegram.
+# The same t4 is a different unit in each tribe. A Hun village has no 雷法.
+UNITS = {
+    1: {"t5": "禁衛騎", "t6": "將軍騎"},
+    2: {"t5": "聖騎士", "t6": "條頓騎"},
+    3: {"t4": "雷法", "t5": "德魯伊", "t6": "海頓"},
+    6: {"t5": "安胡爾", "t6": "雷謝夫"},
+    7: {"t4": "草原騎士", "t5": "馬弓手", "t6": "掠奪者"},
+    8: {"t5": "艾爾皮達", "t6": "科林斯"},
+}
+
+# Fast offensive cavalry for that tribe. Spartan t5 is defensive; t6 is the attacker.
+DEFAULT_UNIT = {1: "t5", 2: "t6", 3: "t4", 6: "t6", 7: "t4", 8: "t6"}
+# One farm wave stays home. These two tribes always clear with this cavalry.
+FORCED_UNIT = {3: "t4", 7: "t4"}
+DEFAULT_COUNT = 200
+TROOP_CHECK_SECONDS = 3600
+# Fields per hour on a 1x world. The slowest troop in a wave sets its arrival.
+UNIT_FIELDS_PER_HOUR = {
+    1: {"t1": 6, "t2": 5, "t3": 7, "t4": 16, "t5": 14, "t6": 10, "t7": 4, "t8": 3, "t9": 4, "t10": 5},
+    2: {"t1": 7, "t2": 7, "t3": 6, "t4": 9, "t5": 10, "t6": 9, "t7": 4, "t8": 3, "t9": 4, "t10": 5},
+    3: {"t1": 7, "t2": 6, "t3": 17, "t4": 19, "t5": 16, "t6": 13, "t7": 4, "t8": 3, "t9": 5, "t10": 5},
+    6: {"t1": 6, "t2": 6, "t3": 7, "t4": 16, "t5": 15, "t6": 9, "t7": 4, "t8": 3, "t9": 5, "t10": 5},
+    7: {"t1": 6, "t2": 6, "t3": 19, "t4": 16, "t5": 16, "t6": 19, "t7": 4, "t8": 3, "t9": 5, "t10": 5},
+    8: {"t1": 7, "t2": 6, "t3": 17, "t4": 19, "t5": 16, "t6": 13, "t7": 4, "t8": 3, "t9": 5, "t10": 5},
+}
+
+# First troop icon on the send form. u1 Roman, u21 Gaul, u51 Egyptian, u61 Hun, u71 Spartan.
+SPRITE_TRIBE = (
+    (1, 10, 1),
+    (11, 20, 2),
+    (21, 30, 3),
+    (51, 60, 6),
+    (61, 70, 7),
+    (71, 80, 8),
+)
+
+
+def target_key(list_id, x, y) -> str:
+    return f"{list_id}:{int(x)}:{int(y)}"
+
+
+def tribe_from_sprite(unit_class: int | None) -> int | None:
+    """Map the send-form troop icon to a tribe. This is the village on screen, not the account."""
+    try:
+        number = int(unit_class)
+    except (TypeError, ValueError):
+        return None
+    for low, high, tribe in SPRITE_TRIBE:
+        if low <= number <= high:
+            return tribe
+    return None
+
+
+def units_for(tribe: int | None) -> dict:
+    return UNITS.get(tribe) or {}
+
+
+def _as_int(value):
+    try:
+        return int(value) if value is not None and value != "" else None
+    except (TypeError, ValueError):
+        return None
+
+
+def normalize_patrol(raw: dict | None) -> dict:
+    patrol = raw or {}
+    count = patrol.get("count")
+    try:
+        count = int(count)
+    except (TypeError, ValueError):
+        count = DEFAULT_COUNT
+    if count < 1:
+        count = DEFAULT_COUNT
+    account = _as_int(patrol.get("account_tribe"))
+    if account is None:
+        account = _as_int(patrol.get("tribe"))
+    units = {}
+    for key, value in (patrol.get("units") or {}).items():
+        tribe_id = _as_int(key)
+        if tribe_id in UNITS and value in UNITS[tribe_id]:
+            units[str(tribe_id)] = value
+    legacy_unit = patrol.get("unit") or None
+    if legacy_unit and account in UNITS and legacy_unit in UNITS[account] and str(account) not in units:
+        units[str(account)] = legacy_unit
+    villages = {}
+    for key, value in (patrol.get("villages") or {}).items():
+        if isinstance(value, dict):
+            tribe_id = _as_int(value.get("tribe"))
+            name = str(value.get("name") or "")
+        else:
+            tribe_id = _as_int(value)
+            name = ""
+        if tribe_id not in UNITS:
+            tribe_id = None
+        villages[str(key)] = {"name": name, "tribe": tribe_id}
+    return {
+        "enabled": bool(patrol.get("enabled", True)),
+        "count": count,
+        "unit": None,
+        "tribe": account,
+        "account_tribe": account,
+        "units": units,
+        "villages": villages,
+        "sent": dict(patrol.get("sent") or {}),
+        "failed": dict(patrol.get("failed") or {}),
+        "checked_at": _as_float(patrol.get("checked_at")),
+        "allowance": _allowance(patrol.get("allowance")),
+        "paused": dict(patrol.get("paused") or {}),
+    }
+
+
+def _allowance(raw) -> dict:
+    out = {}
+    for key, value in (raw or {}).items():
+        if not isinstance(value, dict):
+            continue
+        try:
+            waves = int(value.get("waves") or 0)
+        except (TypeError, ValueError):
+            waves = 0
+        out[str(key)] = {"waves": max(0, waves)}
+    return out
+
+
+def _as_float(value) -> float:
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def clear_choice(patrol: dict, tribe: int | None = None) -> tuple[str, int, str, str]:
+    """Unit for one village's tribe. Gaul is always Thunder, Hun is always Steppe Rider."""
+    tribe = _as_int(tribe)
+    options = units_for(tribe)
+    if not options:
+        options = {"t4": "騎兵"}
+    forced = FORCED_UNIT.get(tribe)
+    field = forced if forced in options else None
+    if field is None:
+        field = (patrol.get("units") or {}).get(str(tribe)) if tribe is not None else None
+    default = DEFAULT_UNIT.get(tribe, "t4")
+    if field not in options:
+        field = default if default in options else next(iter(options))
+    tribe_name = TRIBE_NAMES.get(tribe, "這個村莊")
+    return field, int(patrol.get("count") or DEFAULT_COUNT), tribe_name, options[field]
+
+
+def troop_check_due(patrol: dict, now: float) -> bool:
+    """Home troops are counted once an hour, then the spare cavalry can clear."""
+    return now - _as_float(patrol.get("checked_at")) >= TROOP_CHECK_SECONDS
+
+
+def clearing_budget(home: dict, farm_need: dict, unit: str, count: int = DEFAULT_COUNT) -> dict:
+    """A clear leaves every active farm row's troops at home.
+
+    The clear unit itself must be more than one wave. After that wave leaves,
+    what remains still covers one farm send of every switched-on row.
+    """
+    have = int((home or {}).get(unit) or 0)
+    keep = int((farm_need or {}).get(unit) or 0)
+    spare = have - keep
+    waves = 0
+    left = have
+    # Only this cavalry is spent. A shortage of another farm unit must not block the clear.
+    if count > 0:
+        while left > count and (left - count) >= keep:
+            waves += 1
+            left -= count
+    return {"home": have, "farm": keep, "spare": spare, "waves": waves, "count": count}
+
+
+def can_resume_row(home: dict, active_need: dict, row_troops: dict, unit: str, count: int) -> bool:
+    """After one clear, home still covers the open rows plus this paused row."""
+    if not home or not row_troops or count <= 0:
+        return False
+    have = int(home.get(unit) or 0)
+    if have <= count:
+        return False
+    need: dict[str, int] = {}
+    for source in (active_need or {}, row_troops or {}):
+        for key, required in source.items():
+            try:
+                required = int(required)
+            except (TypeError, ValueError):
+                continue
+            if required > 0:
+                need[str(key)] = need.get(str(key), 0) + required
+    left = {str(key): int(value) for key, value in home.items()}
+    left[unit] = left.get(unit, 0) - count
+    return all(left.get(key, 0) >= required for key, required in need.items())
+
+
+def next_unit(patrol: dict, tribe: int) -> str | None:
+    """Cycle the saved unit for one tribe. Other tribes stay on their own default."""
+    options = list(units_for(tribe))
+    if not options:
+        return None
+    current = clear_choice(patrol, tribe)[0]
+    return options[(options.index(current) + 1) % len(options)] if current in options else options[0]
+
+
+def _unix_time(value) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number < 1_000_000_000:
+        return None
+    return number
+
+
+def travel_seconds(distance, fields_per_hour) -> int | None:
+    """One-way travel. A later departure arrives later by exactly that gap, at any speed."""
+    try:
+        fields = float(distance)
+        speed = float(fields_per_hour)
+    except (TypeError, ValueError):
+        return None
+    if fields <= 0 or speed <= 0:
+        return None
+    return int(fields / speed * 3600)
+
+
+def slowest_fields_per_hour(tribe: int | None, troops: dict) -> float | None:
+    table = UNIT_FIELDS_PER_HOUR.get(tribe) or {}
+    speeds = [table[unit] for unit, count in (troops or {}).items() if count and unit in table]
+    return min(speeds) if speeds else None
+
+
+def stamp_clear_arrival(record: dict, depart: float, distance, tribe: int | None, unit: str | None) -> None:
+    record["clear_at"] = depart
+    speed = (UNIT_FIELDS_PER_HOUR.get(tribe) or {}).get(unit or "")
+    seconds = travel_seconds(distance, speed)
+    if seconds:
+        record["clear_arrive"] = depart + seconds
+
+
+def stamp_farm_arrival(record: dict, depart: float, distance, tribe: int | None, troops: dict, exact: float | None = None) -> None:
+    record["farm_at"] = depart
+    if exact:
+        record["farm_arrive"] = exact
+    else:
+        seconds = travel_seconds(distance, slowest_fields_per_hour(tribe, troops))
+        if seconds:
+            record["farm_arrive"] = depart + seconds
+    if record.get("clear_arrive") or not record.get("clear_at") or not record.get("farm_at") or not record.get("farm_arrive"):
+        return
+    farm_speed = slowest_fields_per_hour(tribe, troops)
+    clear_speed = (UNIT_FIELDS_PER_HOUR.get(tribe) or {}).get(record.get("unit") or "")
+    if not farm_speed or not clear_speed:
+        return
+    farm_travel = float(record["farm_arrive"]) - float(record["farm_at"])
+    if farm_travel <= 0:
+        return
+    record["clear_arrive"] = float(record["clear_at"]) + farm_travel * (farm_speed / clear_speed)
+
+
+def target_kind(slot: dict) -> str:
+    """Oasis gets a clear. A named player or Natars is turned off.
+
+    A blank name is not proof of a player. Oasis lists and unnamed targets stay
+    on the clear path. The game often omits the oasis name while the report
+    still says Unoccupied oasis.
+    """
+    name = str(slot.get("target_name") or "").lower()
+    list_name = str(slot.get("list_name") or "").lower()
+    if any(word in name for word in ("natar", "納塔", "纳塔")):
+        return "other"
+    if any(word in name for word in ("oasis", "綠洲", "绿洲")):
+        return "oasis"
+    if any(word in list_name for word in ("oasis", "綠洲", "绿洲", "wood", "crop", "iron", "brick")):
+        return "oasis"
+    if name.strip():
+        return "other"
+    return "unknown"
+
+
+def patrol_action(slot: dict, patrol: dict, tribe: int | None = None, now: float | None = None) -> str:
+    """What to do with one red-sword target.
+
+    A red sword that returns before the farm wave sent after this clear could arrive
+    belongs to an older raid that was already on the road. Only the arrival of that
+    followed wave decides whether to clear again. Natars are turned off: one cavalry
+    wave does not leave them empty, so the 11-minute farm cycle keeps losing.
+    """
+    icon = str(slot.get("icon") or "")
+    if icon not in {"3", *LOST_ICONS} and "attack_lost" not in icon:
+        return "none"
+    if target_kind(slot) == "other":
+        return "stop"
+    key = target_key(slot["list_id"], slot["x"], slot["y"])
+    record = (patrol.get("sent") or {}).get(key)
+    if not record:
+        return "send"
+    slot_village = str(slot.get("village_id") or "")
+    record_village = str(record.get("village_id") or "")
+    if record_village and slot_village and record_village != slot_village:
+        return "send"
+    if slot_village and not record_village:
+        record["village_id"] = slot_village
+    arrive = _unix_time(record.get("farm_arrive"))
+    battle = _unix_time(slot.get("raid_at"))
+    if arrive is not None and now is not None and float(now) > arrive + 120 and (battle is None or battle + 120 >= arrive):
+        return "send"
+    if arrive is None or battle is None:
+        return "wait"
+    if battle + 120 < arrive:
+        return "wait"
+    return "send"
+
+
+def read_player(page) -> dict:
+    """Account tribe, plus each village.
+
+    On Rise of Governors the account tribe is only the hero. Conquered villages keep
+    their own tribe, and the first three settled villages are chosen one by one.
+    """
+    raw = page.evaluate(
+        """() => {
+            const script = [...document.scripts].map((node) => node.textContent || "")
+                .find((text) => text.includes("viewData: "));
+            if (!script) return null;
+            const marker = "viewData: ";
+            const start = script.indexOf(marker);
+            if (start < 0) return null;
+            let depth = 0;
+            let end = start + marker.length;
+            for (let index = end; index < script.length; index += 1) {
+                const char = script[index];
+                if (char === "{") depth += 1;
+                else if (char === "}") {
+                    depth -= 1;
+                    if (depth === 0) {
+                        end = index + 1;
+                        break;
+                    }
+                }
+            }
+            let data;
+            try {
+                data = JSON.parse(script.slice(start + marker.length, end));
+            } catch (error) {
+                return null;
+            }
+            const own = data.ownPlayer || (data.bootstrapData && data.bootstrapData.ownPlayer) || {};
+            const villages = [];
+            const push = (village, active) => {
+                if (!village || village.id == null) return;
+                villages.push({
+                    id: village.id,
+                    name: village.name || "",
+                    tribe: village.tribeId == null ? null : village.tribeId,
+                    active: Boolean(active),
+                });
+            };
+            for (const village of own.villages || []) push(village, false);
+            push(own.village, true);
+            for (const farmList of own.farmLists || []) push(farmList.ownerVillage, false);
+            const img = document.querySelector("img.unit");
+            let sprite = null;
+            if (img) {
+                const match = String(img.className || "").match(/\\bu(\\d+)\\b/);
+                if (match) sprite = Number(match[1]);
+            }
+            const sample = (own.villages || [])[0] || own.village || {};
+            return {
+                account: own.tribeId == null ? null : own.tribeId,
+                villages,
+                sprite,
+                sample_keys: Object.keys(sample).slice(0, 12),
+            };
+        }"""
+    ) or {}
+    account = _as_int(raw.get("account"))
+    sprite = tribe_from_sprite(raw.get("sprite"))
+    by_id = {}
+    active_id = None
+    for village in raw.get("villages") or []:
+        key = str(village.get("id"))
+        current = by_id.get(key) or {"name": "", "tribe": None}
+        if village.get("name"):
+            current["name"] = str(village["name"])
+        tribe = _as_int(village.get("tribe"))
+        if tribe in UNITS:
+            current["tribe"] = tribe
+        if village.get("active"):
+            active_id = key
+        by_id[key] = current
+    if active_id and sprite in UNITS:
+        by_id[active_id]["tribe"] = sprite
+    return {
+        "account": account,
+        "active_id": active_id,
+        "sprite": sprite,
+        "villages": by_id,
+        "sample_keys": list(raw.get("sample_keys") or []),
+    }
+
+
+def remember_villages(patrol: dict, player: dict) -> dict:
+    """Keep the last tribe read for each village. A later read replaces an older one."""
+    villages = dict(patrol.get("villages") or {})
+    for key, info in (player.get("villages") or {}).items():
+        previous = dict(villages.get(key) or {"name": "", "tribe": None})
+        if info.get("name"):
+            previous["name"] = info["name"]
+        if info.get("tribe") in UNITS:
+            previous["tribe"] = info["tribe"]
+        villages[key] = previous
+    patrol["villages"] = villages
+    if player.get("account") in UNITS:
+        patrol["account_tribe"] = player["account"]
+        patrol["tribe"] = player["account"]
+    return villages
+
+
+def list_is_off(slots: list) -> bool:
+    """Every target on the list is switched off. Missing data does not count as off."""
+    return bool(slots) and all(slot.get("active_state") == "off" for slot in slots)
+
+
+def list_has_active(slots: list) -> bool:
+    """A farm list is in use only when at least one target is switched on."""
+    return any(slot.get("active") for slot in slots)
+
+
+def wave_need(slots: list) -> dict:
+    """Troops one send of these active targets will take from home."""
+    need: dict[str, int] = {}
+    for slot in slots:
+        if not slot.get("active"):
+            continue
+        for unit, count in (slot.get("troops") or {}).items():
+            try:
+                count = int(count)
+            except (TypeError, ValueError):
+                continue
+            if count > 0:
+                need[str(unit)] = need.get(str(unit), 0) + count
+    return need
+
+
+def enough_for_farm(home: dict, need: dict, committed: dict, unit: str, count: int) -> str:
+    """Empty when this clear still leaves a full farm-list wave at home."""
+    if not home:
+        return "home troops unread"
+    left = {key: int(value) for key, value in home.items()}
+    for key, used in (committed or {}).items():
+        left[key] = left.get(key, 0) - int(used)
+    available = left.get(unit, 0)
+    if available <= int(count):
+        return f"{unit} home {available} needs more than {count} before a clear"
+    left[unit] = available - int(count)
+    if left.get(unit, 0) < 0:
+        have = int((home or {}).get(unit) or 0)
+        used = int((committed or {}).get(unit) or 0)
+        return f"{unit} home {have} already out {used} clear {count}"
+    short = []
+    for key, required in (need or {}).items():
+        try:
+            required = int(required)
+        except (TypeError, ValueError):
+            continue
+        if required > 0 and left.get(key, 0) < required:
+            short.append(f"{key} left {left.get(key, 0)} farm {required}")
+    return ", ".join(short)
+
+
+def red_sword_slots(page) -> list[dict]:
+    """Active farm-list rows whose latest raid icon is a loss."""
+    raw = page.evaluate(
+        """() => {
+            const script = [...document.scripts].map((node) => node.textContent || "")
+                .find((text) => text.includes('"farmLists"'));
+            if (!script) return [];
+            const marker = "viewData: ";
+            const start = script.indexOf(marker);
+            if (start < 0) return [];
+            let depth = 0;
+            let end = start + marker.length;
+            for (let index = end; index < script.length; index += 1) {
+                const char = script[index];
+                if (char === "{") depth += 1;
+                else if (char === "}") {
+                    depth -= 1;
+                    if (depth === 0) {
+                        end = index + 1;
+                        break;
+                    }
+                }
+            }
+            let data;
+            try {
+                data = JSON.parse(script.slice(start + marker.length, end));
+            } catch (error) {
+                return [];
+            }
+            const troopMap = (slot) => {
+                const raw = slot.troops || slot.units || slot.troopCounts || slot.unitCounts || slot.troop || {};
+                const out = {};
+                const put = (key, value) => {
+                    const match = String(key).match(/(\\d+)/);
+                    const count = Number(value && value.count != null ? value.count : value);
+                    if (!match || !Number.isFinite(count) || count <= 0) return;
+                    out["t" + match[1]] = (out["t" + match[1]] || 0) + count;
+                };
+                if (Array.isArray(raw)) {
+                    raw.forEach((item, index) => {
+                        if (item && typeof item === "object") put(item.id || item.unit || item.nr || index + 1, item.count ?? item.amount ?? item.number);
+                        else put(index + 1, item);
+                    });
+                } else if (raw && typeof raw === "object") {
+                    for (const [key, value] of Object.entries(raw)) put(key, value);
+                }
+                return out;
+            };
+            const found = [];
+            for (const farmList of (data.ownPlayer && data.ownPlayer.farmLists) || []) {
+                const slots = farmList.slots || farmList.targets || [];
+                for (const slot of slots) {
+                    const raid = slot.lastRaid || {};
+                    const target = slot.target || slot.coordinates || {};
+                    const icon = raid.icon || raid.state || raid.type || "";
+                    if (target.x === undefined || target.y === undefined) continue;
+                    found.push({
+                        list_id: farmList.id,
+                        village_id: farmList.ownerVillage ? farmList.ownerVillage.id : null,
+                        slot_id: slot.id,
+                        x: target.x,
+                        y: target.y,
+                        distance: Number(slot.distance || target.distance || 0) || null,
+                        icon: String(icon),
+                        raid_at: String(raid.time || raid.date || raid.id || ""),
+                        raid_fields: Object.fromEntries(
+                            Object.entries(raid).filter(([, value]) => (
+                                value == null || ["string", "number", "boolean"].includes(typeof value)
+                            ))
+                        ),
+                        target_name: [
+                            target.name, target.villageName, target.playerName,
+                            slot.name, slot.villageName, slot.playerName,
+                        ].filter(Boolean).join(" "),
+                        target_type: String(target.type || slot.targetType || slot.type || ""),
+                        is_oasis: /oasis|綠洲|绿洲/i.test([
+                            target.name, target.villageName, target.playerName,
+                            slot.name, slot.villageName,
+                        ].filter(Boolean).join(" ")) ? true : (
+                            [target.name, target.villageName, slot.name, slot.villageName].filter(Boolean).length
+                                ? false : null
+                        ),
+                        active: slot.isActive === true,
+                        active_state: slot.isActive === true ? "on" : (slot.isActive === false ? "off" : "missing"),
+                        troops: troopMap(slot),
+                        running: Array.isArray(slot.runningAttacks) ? slot.runningAttacks.length : Number(slot.runningAttacks || 0),
+                        is_running: slot.isRunning === true,
+                        keys: found.length === 0 ? Object.keys(slot).slice(0, 16) : undefined,
+                    });
+                }
+            }
+            return found;
+        }"""
+    )
+    return list(raw or [])
+
+
+def _set_input(box, value) -> None:
+    text = str(value)
+    box.fill(text)
+    box.evaluate(
+        """(el, next) => {
+            el.value = next;
+            el.dispatchEvent(new Event("input", {bubbles: true}));
+            el.dispatchEvent(new Event("change", {bubbles: true}));
+        }""",
+        text,
+    )
+
+
+def _click_locator(box) -> bool:
+    try:
+        box.click(timeout=4_000)
+        return True
+    except Exception:
+        try:
+            box.evaluate("el => el.click()")
+            return True
+        except Exception:
+            return False
+
+
+def _goto(page, url: str) -> None:
+    """One navigation. If the previous confirm is still loading, wait and try once more."""
+    last_error = None
+    for _ in range(2):
+        try:
+            page.goto(url, wait_until="domcontentloaded")
+            return
+        except Exception as error:
+            last_error = error
+            message = str(error)
+            if "NS_BINDING_ABORTED" not in message and "detached" not in message:
+                raise
+            page.wait_for_timeout(800)
+    raise last_error
+
+
+def _send_url(village_id) -> str:
+    url = f"{SERVER}/building?id=16&tt=2"
+    if village_id:
+        url += f"&newdid={int(village_id)}"
+    return url
+
+
+def village_on_form(page, village_id) -> dict:
+    """Tribe of the village whose send form is open. The troop icon wins over the account tribe."""
+    player = read_player(page)
+    key = str(int(village_id)) if village_id else ""
+    active_id = player.get("active_id")
+    if not active_id and player.get("sprite") in UNITS and key:
+        player["villages"].setdefault(key, {"name": "", "tribe": None})
+        player["villages"][key]["tribe"] = player["sprite"]
+        active_id = key
+    info = dict((player.get("villages") or {}).get(key) or {"name": "", "tribe": None})
+    mismatch = bool(active_id and key and active_id != key)
+    # newdid can leave the troop icon on the requested village while the JSON id lags.
+    if mismatch and key and f"newdid={int(key)}" in page.url and player.get("sprite") in UNITS:
+        mismatch = False
+        info["tribe"] = player["sprite"]
+    return {
+        "player": player,
+        "id": key,
+        "name": info.get("name") or "",
+        "tribe": None if mismatch else info.get("tribe"),
+        "mismatch": mismatch,
+        "active_id": active_id,
+    }
+
+
+def learn_village(page, village_id) -> dict:
+    """Open that village's send form and read its tribe. Does not fill or submit."""
+    if not village_id:
+        return {"tribe": None, "player": {}}
+    _goto(page, _send_url(village_id))
+    try:
+        page.locator('input[name="t1"], input[name$="[t1]"]').first.wait_for(timeout=8_000)
+    except Exception:
+        return {"tribe": None, "player": {}, "reason": "send form missing"}
+    village = village_on_form(page, village_id)
+    return {
+        "tribe": village["tribe"],
+        "name": village["name"],
+        "mismatch": village["mismatch"],
+        "player": village["player"],
+        "reason": "wrong village" if village["mismatch"] else "",
+    }
+
+
+def _home_troops(page) -> dict:
+    """Troops still in the village. The form shows them as the number after the slash."""
+    raw = page.evaluate(
+        r"""() => {
+            const inputs = [...document.querySelectorAll("input")].filter((el) => (
+                /t\d+/.test(el.name) && el.type !== "hidden"
+            ));
+            return inputs.map((el) => {
+                const unit = (el.name.match(/t\d+/) || [""])[0];
+                const cell = el.closest("td");
+                const link = cell && cell.querySelector("a");
+                let available = null;
+                if (link) {
+                    const click = link.getAttribute("onclick") || "";
+                    const fromClick = click.match(/\.val\((\d+)\)/);
+                    if (fromClick) available = Number(fromClick[1]);
+                    else {
+                        const digits = (link.textContent || "").replace(/\D/g, "");
+                        if (digits) available = Number(digits);
+                    }
+                }
+                return {unit, available};
+            }).filter((row) => row.unit);
+        }"""
+    )
+    home: dict[str, int] = {}
+    notes = []
+    for row in raw or []:
+        unit = str(row.get("unit") or "")
+        available = row.get("available")
+        if available is None:
+            notes.append(f"{unit}:{row.get('text')}")
+            continue
+        try:
+            home[unit] = max(home.get(unit, 0), int(available))
+        except (TypeError, ValueError):
+            notes.append(f"{unit}:{row.get('text')}")
+    if not home:
+        print(f"patrol home unread {' | '.join(notes[:4])}", flush=True)
+        try:
+            with open("/tmp/send-home.html", "w", encoding="utf-8") as handle:
+                handle.write(page.content())
+        except Exception:
+            pass
+    return home
+
+
+def outgoing_marks(page, village_id, wanted: list[tuple[int, int]] | None = None) -> set[tuple[int, int]]:
+    """Coordinates with an attack that is still going out, not one that is coming home."""
+    labels = [f"({x}|{y})" for x, y in (wanted or [])]
+    _goto(page, f"{SERVER}/building?id=16&tt=1&newdid={int(village_id)}")
+    try:
+        page.locator("#movements, table.movements, .troopMovements").first.wait_for(timeout=8_000)
+    except Exception:
+        page.wait_for_timeout(1_000)
+    raw = page.evaluate(
+        """(labels) => {
+            const root = document.querySelector("#movements")
+                || document.querySelector("table.movements")
+                || document.querySelector(".troopMovements");
+            const scope = root || document.body;
+            const blocks = [...scope.querySelectorAll("tbody")]
+                .map((el) => el.innerText.replace(/\\s+/g, " ").trim())
+                .filter((text) => labels.some((label) => text.includes(label)));
+            const left = [];
+            for (const row of blocks) {
+                if (row.includes("歸來") || row.includes("掠奪") || !row.includes("攻擊")) continue;
+                for (const label of labels) {
+                    if (row.includes(label)) left.push(label);
+                }
+            }
+            return {hits: blocks.slice(0, 24), left};
+        }""",
+        labels,
+    ) or {}
+    for row in raw.get("hits") or []:
+        print(f"patrol move {row[:220]}", flush=True)
+    found = set()
+    for label in raw.get("left") or []:
+        try:
+            x_text, y_text = str(label).strip("()").split("|", 1)
+            found.add((int(x_text), int(y_text)))
+        except ValueError:
+            continue
+    return found
+
+
+def send_clear(page, *, village_id, x: int, y: int, patrol: dict, need: dict | None = None, committed: dict | None = None) -> dict:
+    """Send one attack from this village. The unit is chosen after the form shows that village's troops."""
+    if not village_id:
+        return {"ok": False, "reason": "village missing"}
+    _goto(page, _send_url(village_id))
+    try:
+        page.locator('input[name="t1"], input[name$="[t1]"]').first.wait_for(timeout=8_000)
+    except Exception:
+        return {"ok": False, "reason": "send form missing"}
+    village = village_on_form(page, village_id)
+    if village["mismatch"]:
+        return {"ok": False, "reason": f"wrong village {village['active_id']}", "player": village["player"]}
+    tribe = village["tribe"]
+    if tribe not in UNITS:
+        return {"ok": False, "reason": "village tribe unknown", "player": village["player"]}
+    unit, count, tribe_name, unit_name = clear_choice(patrol, tribe)
+    home = _home_troops(page)
+    short = enough_for_farm(home, need or {}, committed or {}, unit, count)
+    if short:
+        return {
+            "ok": False,
+            "reason": short,
+            "held": True,
+            "home": home,
+            "tribe": tribe,
+            "unit": unit,
+            "unit_name": unit_name,
+            "player": village["player"],
+        }
+    field = page.locator(f'input[name="{unit}"], input[name$="[{unit}]"]')
+    if field.count() == 0:
+        return {
+            "ok": False,
+            "reason": "unit missing",
+            "tribe": tribe,
+            "unit": unit,
+            "player": village["player"],
+        }
+    _set_input(field.first, count)
+    form = field.first.locator("xpath=ancestor::form[1]")
+    x_box = form.locator('input[name="x"], input[name="xCoord"]')
+    y_box = form.locator('input[name="y"], input[name="yCoord"]')
+    if x_box.count() == 0 or y_box.count() == 0:
+        return {"ok": False, "reason": "coordinates missing", "tribe": tribe, "unit": unit}
+    _set_input(x_box.first, int(x))
+    _set_input(y_box.first, int(y))
+    attack = form.locator('input[name="eventType"][value="3"]')
+    if attack.count():
+        attack.first.check()
+    submit = form.locator("button#btn_ok, button.green, button[type=submit]")
+    if submit.count() == 0:
+        return {"ok": False, "reason": "send button missing", "tribe": tribe, "unit": unit}
+    if not _click_locator(submit.first):
+        return {"ok": False, "reason": "send click missed", "tribe": tribe, "unit": unit}
+    page.wait_for_timeout(800)
+    clear_arrive = page.evaluate(
+        """() => {
+            const now = Date.now() / 1000;
+            let best = null;
+            for (const node of document.querySelectorAll(".timer")) {
+                const raw = node.getAttribute("value") || node.getAttribute("data-end") || "";
+                const number = Number(raw);
+                if (!Number.isFinite(number) || number <= 30) continue;
+                const at = number > 1000000000 ? number : now + number;
+                if (best === null || at > best) best = at;
+            }
+            return best;
+        }"""
+    )
+    confirm = page.locator("button#confirmSendTroops")
+    if confirm.count() == 0:
+        confirm = page.locator("button.rallyPointConfirm")
+    if confirm.count():
+        shown = page.evaluate("() => (document.body && document.body.innerText) || ''") or ""
+        compact = (
+            str(shown)
+            .replace(" ", "")
+            .replace("−", "-")
+            .replace("–", "-")
+            .replace("—", "-")
+        )
+        wanted = f"{int(x)}|{int(y)}"
+        if wanted not in compact:
+            return {
+                "ok": False,
+                "reason": f"confirm target is not {wanted}",
+                "tribe": tribe,
+                "unit": unit,
+                "player": village["player"],
+            }
+        if not _click_locator(confirm.first):
+            return {"ok": False, "reason": "confirm missing", "tribe": tribe, "unit": unit}
+        for _ in range(8):
+            page.wait_for_timeout(500)
+            try:
+                if confirm.count() == 0 or not confirm.first.is_visible():
+                    break
+            except Exception:
+                break
+        else:
+            pass
+        try:
+            if confirm.count() and confirm.first.is_visible():
+                return {"ok": False, "reason": "still on confirm", "tribe": tribe, "unit": unit}
+        except Exception:
+            pass
+    elif page.locator('input[type="text"][name="t1"], input[type="text"][name$="[t1]"]').count():
+        return {"ok": False, "reason": "still on send form", "tribe": tribe, "unit": unit}
+    error = page.locator(".error, .errorMessage")
+    if error.count():
+        try:
+            visible = error.first.is_visible()
+        except Exception:
+            visible = False
+        if visible:
+            text = (error.first.inner_text() or "").strip()
+            if text:
+                return {"ok": False, "reason": text[:120], "tribe": tribe, "unit": unit}
+    return {
+        "ok": True,
+        "tribe": tribe,
+        "tribe_name": tribe_name,
+        "unit": unit,
+        "unit_name": unit_name,
+        "count": count,
+        "clear_arrive": clear_arrive,
+        "village_name": village["name"],
+        "player": village["player"],
+    }

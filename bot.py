@@ -183,6 +183,8 @@ def handle_result(sessions: dict, item: dict) -> None:
     requester = task.get("requester") or {}
     kind = requester.get("kind")
     print(f"finished {task.get('function')} for {kind or 'unknown'}")
+    if isinstance(result, dict) and result.get("error"):
+        print(f"result error: {str(result['error'])[:400]}")
     if kind == "user":
         deliver_user(sessions, task, result)
     elif kind == "automation":

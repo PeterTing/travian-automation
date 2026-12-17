@@ -19,8 +19,13 @@ def enqueue_due(tasks, inflight, now: float | None = None) -> None:
         if not inflight.try_acquire(key):
             continue
         auto = config["automations"][module.name]
-        low, high = sorted((int(auto["interval_min"]), int(auto["interval_max"])))
-        delay = random.randint(low, high)
+        if module.name == "farm_list":
+            # The pass writes the real wake time from each list's 9–11 minute clock.
+            # This 20s value only applies if that write does not happen.
+            delay = 20
+        else:
+            low, high = sorted((int(auto["interval_min"]), int(auto["interval_max"])))
+            delay = random.randint(low, high)
         when = time.time() + delay
 
         def mutate(data, clock=module.name, due=when):

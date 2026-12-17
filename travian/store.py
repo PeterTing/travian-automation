@@ -27,6 +27,15 @@ DEFAULTS = {
             "interval_min": 600,
             "interval_max": 900,
             "last_sent": {},
+            "next_due": {},
+            "patrol": {
+                "enabled": True,
+                "count": 200,
+                "unit": None,
+                "tribe": None,
+                "sent": {},
+                "failed": {},
+            },
         },
         "build": {
             "enabled": False,
@@ -86,6 +95,32 @@ def _merge(saved: dict) -> dict:
                 for key, value in raw.items()
                 if value is not None
             }
+        if "next_due" in defaults:
+            raw_due = current.get("next_due") or {}
+            current["next_due"] = {
+                str(key): float(value)
+                for key, value in raw_due.items()
+                if value is not None
+            }
+        if name == "farm_list":
+            base_patrol = {
+                "enabled": True,
+                "count": 200,
+                "unit": None,
+                "tribe": None,
+                "sent": {},
+                "failed": {},
+            }
+            saved_patrol = current.get("patrol") or {}
+            if isinstance(saved_patrol, dict):
+                base_patrol.update(saved_patrol)
+            try:
+                base_patrol["count"] = max(1, int(base_patrol.get("count") or 200))
+            except (TypeError, ValueError):
+                base_patrol["count"] = 200
+            base_patrol["sent"] = dict(base_patrol.get("sent") or {})
+            base_patrol["failed"] = dict(base_patrol.get("failed") or {})
+            current["patrol"] = base_patrol
         data["automations"][name] = current
     data["notifications"] = {
         str(chat_id): {**EMPTY_FLAGS, **(flags or {})}
