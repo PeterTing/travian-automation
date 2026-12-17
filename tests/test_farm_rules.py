@@ -1,0 +1,358 @@
+"""Farm-list rules on fake data. No browser, no game, no config file."""
+
+import sys
+import types
+import unittest
+
+# Keep the real bot_config.json untouched: travian.store writes it on import.
+_store = types.ModuleType("travian.store")
+_store.load = lambda: {"automations": {"farm_list": {}}}
+_store.update = lambda mutator: None
+sys.modules.setdefault("travian.store", _store)
+# The browser module pulls in Camoufox. Rules tests do not need it.
+_browser = types.ModuleType("travian.browser")
+_browser.WAIT_FOR_TIMEOUT_MS = 5000
+_browser.browser_page = None
+sys.modules.setdefault("travian.browser", _browser)
+
+from travian.modules import farm_rules as rules  # noqa: E402
+from travian.modules.patrol import UNIT_FIELDS_PER_HOUR, sword_color  # noqa: E402
+
+
+def slot(list_id=1, x=10, y=20, order=0, active=True, icon="1", name="", troops=None, distance=10.0, raid_at=None, **extra):
+    row = {
+        "list_id": list_id,
+        "slot_id": f"{list_id}-{x}-{y}",
+        "x": x,
+        "y": y,
+        "order": order,
+        "active": active,
+        "icon": icon,
+        "target_name": name,
+        "troops": troops if troops is not None else {"t4": 1, "t5": 1, "t6": 1},
+        "distance": distance,
+        "raid_at": raid_at,
+    }
+    row.update(extra)
+    return row
+
+
+def fresh_state():
+    return rules.normalize_rules({})
+
+
+class OasisDetection(unittest.TestCase):
+    def test_first_row_decides(self):
+        rows = [slot(order=1, name="PFirst's village"), slot(x=11, order=0, name="無人佔領的綠洲")]
+        self.assertEqual(rules.classify_list(rows)[0], "oasis")
+        rows = [slot(order=0, name="PFirst's village"), slot(x=11, order=1, name="Unoccupied oasis")]
+        self.assertEqual(rules.classify_list(rows)[0], "farm")
+
+    def test_flag_type_and_blank(self):
+        self.assertEqual(rules.is_oasis_row(slot(is_oasis=True, name="x")), (True, "flag"))
+        self.assertEqual(rules.is_oasis_row(slot(target_type="oasis")), (True, "type"))
+        self.assertEqual(rules.is_oasis_row(slot(name="Natars 21|74")), (False, "name"))
+        self.assertEqual(rules.is_oasis_row(slot(name="")), (True, "blank-name"))
+        self.assertEqual(rules.is_oasis_row(slot(name="", village_name="18. Susanoo")), (False, "name"))
+
+    def test_list_name_is_ignored(self):
+        rows = [slot(order=0, name="Natars 1|1", list_name="oasis-wood-crop")]
+        self.assertEqual(rules.classify_list(rows)[0], "farm")
+
+
+class Swords(unittest.TestCase):
+    def test_colours(self):
+        self.assertEqual(sword_color("1"), "green")
+        self.assertEqual(sword_color("2"), "yellow")
+        self.assertEqual(sword_color("3"), "red")
+        self.assertEqual(sword_color("lastRaidState attack_won_withoutLosses_small"), "green")
+        self.assertEqual(sword_color("lastRaidState attack_won_withLosses_small"), "yellow")
+        self.assertEqual(sword_color("lastRaidState attack_lost_small"), "red")
+        self.assertIsNone(sword_color(""))
+        self.assertIsNone(sword_color("-"))
+
+
+class NonOasis(unittest.TestCase):
+    def test_close_yellow_and_red_only_open_rows(self):
+        state = fresh_state()
+        self.assertEqual(rules.farm_row_action(slot(icon="2", name="v"), state), "close")
+        self.assertEqual(rules.farm_row_action(slot(icon="3", name="v"), state), "close")
+        self.assertEqual(rules.farm_row_action(slot(icon="1", name="v"), state), "ok")
+        self.assertEqual(rules.farm_row_action(slot(icon="3", name="v", active=False), state), "skip")
+
+    def test_alert_once_per_report(self):
+        state = fresh_state()
+        alerts = rules.Alerts(state, now=1000)
+        row = slot(icon="3", name="v", raid_at=1797500000)
+        key = f"{rules.row_key(row)}:{row['raid_at']}"
+        self.assertTrue(alerts.once("sword", key, "first"))
+        self.assertFalse(alerts.once("sword", key, "again"))
+        text = alerts.render()
+        self.assertIn("非綠洲羊單黃/紅劍", text)
+        self.assertEqual(text.count("- "), 1)
+        newer = f"{rules.row_key(row)}:1797500999"
+        self.assertTrue(rules.Alerts(state, now=2000).once("sword", newer, "new report"))
+
+    def test_link_uses_server(self):
+        self.assertEqual(
+            rules.position_link("https://example.test/", 5, -7),
+            "https://example.test/position_details.php?x=5&y=-7",
+        )
+
+
+class Ownership(unittest.TestCase):
+    NOTICE = "由於所有權變更，以下目標已被停用：\nNatars 22|46, 18. Susanoo, 已被佔領的綠洲 (173|103), Natars \u202d95\u202c|115, Natars -70|56 ×"
+
+    def test_parse_and_match(self):
+        entries = rules.parse_ownership_notice(self.NOTICE)
+        points = {(item["x"], item["y"]) for item in entries if item["x"] is not None}
+        self.assertEqual(points, {(22, 46), (173, 103), (95, 115), (-70, 56)})
+        self.assertTrue(rules.ownership_match(slot(x=-70, y=56, active=False), entries))
+        self.assertTrue(rules.ownership_match(slot(x=1, y=1, name="18. Susanoo"), entries))
+        self.assertIsNone(rules.ownership_match(slot(x=1, y=1, name="other"), entries))
+
+    def test_excluded_from_both_rules(self):
+        state = fresh_state()
+        row = slot(x=-70, y=56, active=False, icon="3")
+        state["ownership"][rules.row_key(row)] = {"at": 1}
+        self.assertEqual(rules.farm_row_action(row, state), "ownership")
+        self.assertEqual(rules.oasis_row_action(row, state, 10), "ownership")
+
+
+class OasisRows(unittest.TestCase):
+    def test_red_open_row_is_cleared(self):
+        self.assertEqual(rules.oasis_row_action(slot(icon="3"), fresh_state(), 100), "clear")
+
+    def test_off_rows_are_candidates_unless_closed_by_red(self):
+        state = fresh_state()
+        self.assertEqual(rules.oasis_row_action(slot(active=False, icon="1"), state, 100), "candidate")
+        row = slot(active=False, icon="3")
+        state["closed"][rules.row_key(row)] = {"reason": "sword"}
+        self.assertEqual(rules.oasis_row_action(row, state, 100), "closed")
+        state["closed"][rules.row_key(row)] = {"reason": "plan"}
+        self.assertEqual(rules.oasis_row_action(row, state, 100), "candidate")
+
+    def test_grace_keeps_reopened_row(self):
+        state = fresh_state()
+        sent = 1_797_500_000
+        old = slot(icon="3", raid_at=sent - 600)
+        rules.start_grace(state, old, sent, sent + 1800)
+        self.assertEqual(rules.oasis_row_action(old, state, sent + 60), "grace")
+        # An earlier raid landing before the follow-up wave is still ignored.
+        early = slot(icon="3", raid_at=sent + 900)
+        self.assertEqual(rules.oasis_row_action(early, state, sent + 1000), "grace")
+        landed_red = slot(icon="3", raid_at=sent + 1800)
+        self.assertEqual(rules.oasis_row_action(landed_red, state, sent + 1900), "close_red")
+        landed_green = slot(icon="1", raid_at=sent + 1800)
+        self.assertEqual(rules.oasis_row_action(landed_green, state, sent + 1900), "ok")
+
+    def test_grace_estimate_and_expiry(self):
+        state = fresh_state()
+        row = slot(icon="3", troops={"t4": 1, "t6": 1}, distance=14.0)
+        rules.start_grace(state, row, 1_797_500_000, None, tribe=7)
+        # Marauder 14 fields/h over 14 fields is one hour.
+        self.assertAlmostEqual(state["grace"][rules.row_key(row)]["arrive"], 1_797_503_600, places=3)
+        self.assertEqual(rules.oasis_row_action(row, state, 1_797_503_600 + rules.GRACE_MAX_SECONDS + 1), "clear")
+
+
+class ClearWave(unittest.TestCase):
+    def test_hun_rainbow_adds_one_marauder(self):
+        home = {"t4": 1000, "t5": 50, "t6": 40}
+        wave = rules.clear_wave(7, {"t4": 1, "t5": 1, "t6": 1}, home, ["t4", "t5", "t6"])
+        self.assertEqual(wave["units"], {"t4": 200, "t6": 1})
+        self.assertEqual(wave["slowest"], "t6")
+
+    def test_gaul_adds_haeduan(self):
+        wave = rules.clear_wave(3, {"t4": 1, "t6": 1}, {"t4": 500, "t6": 10}, ["t4", "t6"])
+        self.assertEqual(wave["units"], {"t4": 200, "t6": 1})
+
+    def test_slowest_is_clear_unit(self):
+        wave = rules.clear_wave(7, {"t4": 2}, {"t4": 500}, ["t4"])
+        self.assertEqual(wave["units"], {"t4": 200})
+        roman = rules.clear_wave(1, {"t5": 1, "t6": 1}, {"t5": 400, "t6": 5}, ["t5", "t6"])
+        self.assertEqual(roman["units"], {"t5": 200, "t6": 1})
+        teuton = rules.clear_wave(2, {"t6": 2}, {"t6": 300}, ["t6"])
+        self.assertEqual(teuton["units"], {"t6": 200})
+
+    def test_egyptian_and_spartan_do_not_clear(self):
+        self.assertEqual(rules.clear_wave(6, {"t6": 1}, {"t6": 999}, ["t6"])["skip"], "tribe_off")
+        self.assertEqual(rules.clear_wave(8, {"t6": 1}, {"t6": 999}, ["t6"])["skip"], "tribe_off")
+
+    def test_missing_slowest(self):
+        wave = rules.clear_wave(7, {"t4": 1, "t6": 1}, {"t4": 900, "t6": 0}, ["t4", "t6"])
+        self.assertEqual(wave["skip"], "missing_slowest")
+
+    def test_reserve_matches_smallest_other_rainbow_cavalry(self):
+        troops = {"t4": 1, "t5": 1, "t6": 1}
+        # 250 - 200 = 50 left; other rainbow cavalry at home: t5 60, t6 80-1 → reserve 60.
+        short = rules.clear_wave(7, troops, {"t4": 250, "t5": 60, "t6": 80}, ["t4", "t5", "t6"])
+        self.assertEqual(short["skip"], "reserve")
+        self.assertEqual(short["reserve"], 60)
+        enough = rules.clear_wave(7, troops, {"t4": 260, "t5": 60, "t6": 80}, ["t4", "t5", "t6"])
+        self.assertEqual(enough["units"], {"t4": 200, "t6": 1})
+        self.assertEqual(enough["reserve"], 60)
+
+    def test_follow_wave_must_fit(self):
+        wave = rules.clear_wave(7, {"t4": 5, "t6": 5}, {"t4": 205, "t6": 3}, ["t4", "t6"])
+        self.assertEqual(wave["skip"], "follow_short")
+        pending = rules.clear_wave(7, {"t4": 1}, {"t4": 202}, ["t4"], pending_need={"t4": 5})
+        self.assertEqual(pending["skip"], "follow_short")
+
+    def test_short_clear(self):
+        self.assertEqual(rules.clear_wave(7, {"t4": 1}, {"t4": 150}, ["t4"])["skip"], "short_clear")
+
+
+class TroopPlan(unittest.TestCase):
+    def rows(self, actives):
+        # Hun rainbow 1/1/1, 9.5 fields → slowest marauder 14 f/h → round trip 4886 s → 9 waves.
+        return [
+            slot(list_id=1 + index // 3, x=index, y=0, order=index % 3, active=active, troops={"t4": 1, "t5": 1, "t6": 1}, distance=9.5)
+            for index, active in enumerate(actives)
+        ]
+
+    def test_round_trip_formula(self):
+        plan = rules.row_plan_need(slot(troops={"t4": 1, "t5": 1, "t6": 1}, distance=9.5), 7)
+        self.assertAlmostEqual(plan["trip"], 2 * 9.5 / 14 * 3600)
+        self.assertEqual(plan["waves"], 9)
+        self.assertEqual(plan["need"], {"t4": 9, "t5": 9, "t6": 9})
+
+    def test_closes_from_the_end(self):
+        rows = self.rows([True] * 6)
+        # Home 3 each, 8 waves of every open row on the road: total 3 + 6*8 = 51 → 5 rows of 9.
+        plan = rules.plan_village(rows, 7, {"t4": 3, "t5": 3, "t6": 3})
+        self.assertEqual([item["x"] for item in plan["close"]], [5])
+        self.assertEqual(len(plan["keep"]), 5)
+        self.assertEqual(plan["open"], [])
+
+    def test_reopens_in_order_a_few_at_a_time(self):
+        rows = self.rows([True, True, False, False, False, False])
+        plan = rules.plan_village(rows, 7, {"t4": 200, "t5": 200, "t6": 200})
+        self.assertEqual([item["x"] for item in plan["open"]], [2, 3])
+        self.assertEqual(plan["close"], [])
+
+    def test_reopen_needs_margin(self):
+        rows = self.rows([True, False])
+        # Total = home + 8 on the road. Open row needs 9; adding the second needs 18.
+        tight = rules.plan_village(rows, 7, {"t4": 10, "t5": 10, "t6": 10})
+        self.assertEqual(tight["open"], [])
+        roomy = rules.plan_village(rows, 7, {"t4": 12, "t5": 12, "t6": 12})
+        self.assertEqual([item["x"] for item in roomy["open"]], [1])
+
+    def test_no_reopen_while_closing(self):
+        rows = self.rows([True, True, True, False])
+        plan = rules.plan_village(rows, 7, {"t4": 0, "t5": 0, "t6": 0})
+        self.assertTrue(plan["close"])
+        self.assertEqual(plan["open"], [])
+
+    def test_unread_rows_stop_the_plan(self):
+        rows = [slot(troops={}, distance=5)]
+        self.assertTrue(rules.plan_village(rows, 7, {"t4": 9})["unread"])
+
+
+class ElevenMinutes(unittest.TestCase):
+    def test_overdue_rows(self):
+        state = fresh_state()
+        fresh, late, off = slot(x=1), slot(x=2), slot(x=3, active=False)
+        state["row_sent"][rules.row_key(fresh)] = 1000
+        state["row_sent"][rules.row_key(late)] = 1000 - 700
+        state["row_sent"][rules.row_key(off)] = 0
+        found = rules.overdue_rows([fresh, late, off], state, 1000 + 30)
+        self.assertEqual([item[0]["x"] for item in found], [2])
+
+    def test_record_row_sends_and_refusals(self):
+        state = fresh_state()
+        rows = [slot(x=1), slot(x=2)]
+        arrivals = [
+            {"slot_id": rows[0]["slot_id"], "x": 1, "y": 20, "failed": False},
+            {"slot_id": None, "x": 2, "y": 20, "failed": True, "error": "not enough troops"},
+        ]
+        refused = rules.record_row_sends(state, 1, arrivals, 5000, rows)
+        self.assertEqual(state["row_sent"], {rules.row_key(rows[0]): 5000})
+        self.assertEqual(refused[0]["slot"]["x"], 2)
+
+
+class Alerting(unittest.TestCase):
+    def test_cooldown_and_grouping(self):
+        state = fresh_state()
+        first = rules.Alerts(state, now=1000)
+        self.assertTrue(first.every("overdue", "row", "late"))
+        self.assertFalse(first.every("overdue", "row", "late again"))
+        for index in range(15):
+            first.always("plan", f"row {index}")
+        text = first.render()
+        self.assertIn("【綠洲列超過 11 分鐘未發】", text)
+        self.assertIn("…另 3 筆", text)
+        later = rules.Alerts(state, now=1000 + rules.COOLDOWN_SECONDS["overdue"] + 1)
+        self.assertTrue(later.every("overdue", "row", "late"))
+
+    def test_stash_carries_to_next_round(self):
+        state = fresh_state()
+        broken = rules.Alerts(state, now=1)
+        broken.always("skipped", "list A")
+        broken.stash()
+        self.assertEqual(rules.Alerts(state, now=2).render().count("list A"), 1)
+        self.assertEqual(rules.Alerts(state, now=3).render(), "")
+
+
+class Speeds(unittest.TestCase):
+    OFFICIAL = {
+        1: (6, 5, 7, 16, 14, 10),
+        2: (7, 7, 6, 9, 10, 9),
+        3: (7, 6, 17, 19, 16, 13),
+        6: (7, 6, 7, 16, 15, 10),
+        7: (6, 6, 19, 16, 15, 14),
+        8: (6, 9, 8, 6, 16, 9),
+    }
+
+    def test_matches_official_table(self):
+        for tribe, speeds in self.OFFICIAL.items():
+            table = UNIT_FIELDS_PER_HOUR[tribe]
+            self.assertEqual(tuple(table[f"t{index}"] for index in range(1, 7)), speeds, tribe)
+
+    def test_rainbow_slowest(self):
+        self.assertEqual(rules.slowest_cavalry(7, {"t4": 1, "t5": 1, "t6": 1}), "t6")
+        self.assertEqual(rules.slowest_cavalry(7, {"t4": 1, "t5": 1}), "t5")
+        self.assertEqual(rules.slowest_cavalry(3, {"t4": 1, "t5": 1, "t6": 1}), "t6")
+
+
+class Messages(unittest.TestCase):
+    def test_regular_rounds_are_quiet_and_errors_deduped(self):
+        from travian.functions import farm_list as job
+
+        job._last_error.clear()
+        self.assertEqual(job.to_telegram_message({"started": True, "raids_sent": 30, "alert_text": ""}), "")
+        self.assertEqual(job.to_telegram_message({"alert_text": "【x】"}), "【x】")
+        first = job.to_telegram_message({"error": "Locator.click: Timeout 5000ms exceeded."}, now=100)
+        self.assertIn("執行錯誤", first)
+        self.assertEqual(job.to_telegram_message({"error": "Locator.click: Timeout 5000ms exceeded."}, now=200), "")
+        self.assertTrue(job.to_telegram_message({"error": "Locator.click: Timeout"}, now=100 + job.ERROR_COOLDOWN_SECONDS + 1))
+
+
+class FakeLocator:
+    def __init__(self, attrs=None, count=1):
+        self.attrs = attrs or {}
+        self._count = count
+        self.first = self
+
+    def count(self):
+        return self._count
+
+    def get_attribute(self, name):
+        return self.attrs.get(name)
+
+    def locator(self, selector):
+        if "selectOne" in selector:
+            return FakeLocator({"data-slot-id": "77"})
+        raise AssertionError("an already-off row must not open its menu")
+
+
+class Deactivate(unittest.TestCase):
+    def test_already_off_is_reported_as_such(self):
+        from travian.modules import farm_list as module
+
+        row = FakeLocator({"class": "slot disabled"})
+        self.assertEqual(module._deactivate_row(None, row), {"slot_id": "77", "already": True})
+
+
+if __name__ == "__main__":
+    unittest.main()
