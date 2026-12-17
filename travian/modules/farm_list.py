@@ -1278,12 +1278,13 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         )
         if refused_here:
             # The game itself refused some of these rows, so the troops do not cover them even if the
-            # estimate says so. Close from the first refused open row to the tail, all at once.
+            # estimate says so. Close as many rows as were refused, from the tail, all at once.
             kept = [slot for slot in rows if slot.get("active") and slot not in plan["close"]]
             marks = state.get("refused_rows") or {}
-            first = next((i for i, slot in enumerate(kept) if row_key(slot) in marks), None)
-            if first is not None:
-                extra = kept[first:]
+            # Close as many rows as the game refused, taken from the tail of the village's oasis rows.
+            refused_open = sum(1 for slot in kept if row_key(slot) in marks)
+            extra = kept[len(kept) - refused_open:] if refused_open else []
+            if extra:
                 plan["close"] = list(plan["close"]) + extra
                 closed_keys = {row_key(slot) for slot in extra}
                 plan["keep"] = [slot for slot in plan["keep"] if row_key(slot) not in closed_keys]

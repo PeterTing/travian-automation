@@ -312,8 +312,14 @@ class RefusedOasisRows(RoundCase):
         marks = {rules.row_key(self.slots[3]): NOW - 30}
         state = {"planned_at": {"500": NOW - 60}, "refused_rows": marks}
         self.run_round(state=state)
-        # Plan ran although the last plan was a minute ago, and closed rows 3 and 4 (to the tail).
-        self.assertEqual(self.calls["close"], ["s23" and self.slots[3]["slot_id"], self.slots[4]["slot_id"]])
+        # Plan ran although the last plan was a minute ago, and closed as many rows as were refused, from the tail.
+        self.assertEqual(self.calls["close"], [self.slots[4]["slot_id"]])
+
+    def test_an_early_refused_row_does_not_close_the_rows_before_the_tail(self):
+        state = {"planned_at": {"500": NOW - 60}, "refused_rows": {rules.row_key(self.slots[0]): NOW - 30,
+                                                                  rules.row_key(self.slots[1]): NOW - 30}}
+        self.run_round(state=state)
+        self.assertEqual(self.calls["close"], [self.slots[3]["slot_id"], self.slots[4]["slot_id"]])
 
     def test_without_refusals_the_plan_waits_its_20_minutes(self):
         state = {"planned_at": {"500": NOW - 60}}
