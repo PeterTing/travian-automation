@@ -1296,9 +1296,11 @@ def _farm_round(page, state, alerts, last_sent, next_due, patrol, now) -> dict:
                 clicked_ids.add(list_key)
                 return
             send = _click_and_count_raids(page, button, response_timeout=4_000 if disabled else 20_000)
-            if send.get("raids_sent", 0) <= 0 and disabled:
-                skipped.append({"farm_list": target_list, "reason": "disabled"})
-                alerts.every("skipped", f"{list_key}:disabled", f"{list_name}：開始按鈕停用，沒有送出")
+            if send.get("raids_sent", 0) <= 0:
+                skipped.append({"farm_list": target_list, "reason": "disabled" if disabled else "nothing sent"})
+                clicked_ids.add(list_key)
+                alerts.every("skipped", f"{list_key}:none", f"{list_name}：按了開始但沒有送出")
+                print(f"farm {list_name} id={list_key} click sent nothing", flush=True)
                 return
             sent_at = time.time()
             gap = _remember_gap(updated_next_due, list_key, sent_at)
