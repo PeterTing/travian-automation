@@ -1,5 +1,7 @@
 """One clearing wave for a red-sword farm target. The same square is not sent twice."""
 
+import re
+
 from travian.config import SERVER
 
 # New payloads use a number. The string forms are the older class names.
@@ -554,6 +556,12 @@ def red_sword_slots(page) -> list[dict]:
                 }
                 return out;
             };
+            const drawnClass = (id) => {
+                const box = document.querySelector('input[name="selectOne"][data-slot-id="' + id + '"]');
+                const row = box && box.closest("tr");
+                const mark = row && row.querySelector("i.lastRaidState");
+                return mark ? String(mark.className) : "";
+            };
             const found = [];
             for (const farmList of (data.ownPlayer && data.ownPlayer.farmLists) || []) {
                 const slots = farmList.slots || farmList.targets || [];
@@ -575,6 +583,7 @@ def red_sword_slots(page) -> list[dict]:
                         y: target.y,
                         distance: Number(slot.distance || target.distance || 0) || null,
                         icon: String(icon),
+                        raid_class: drawnClass(slot.id),
                         raid_at: String(raid.time || raid.date || raid.id || ""),
                         raid_fields: Object.fromEntries(
                             Object.entries(raid).filter(([, value]) => (
@@ -925,12 +934,39 @@ def send_clear(page, *, village_id, x: int, y: int, patrol: dict, need: dict | N
     }
 
 
-def send_clear_wave(page, *, village_id, x: int, y: int, decide) -> dict:
-    """Send one clearing attack from this village.
+def confirm_duration(page) -> float | None:
+    """One-way travel time shown on the send-confirm page, in seconds."""
+    try:
+        text = page.evaluate(
+            r"""() => {
+                for (const el of document.querySelectorAll(".in, .duration")) {
+                    const match = (el.innerText || "").match(/(\d+):(\d{2}):(\d{2})/);
+                    if (match) return match[0];
+                }
+                return "";
+            }"""
+        ) or ""
+    except Exception:
+        return None
+    return parse_duration(text)
+
+
+def parse_duration(text: str) -> float | None:
+    match = re.search(r"(\d+):(\d{2}):(\d{2})", str(text or ""))
+    if not match:
+        return None
+    hours, minutes, seconds = (int(part) for part in match.groups())
+    return float(hours * 3600 + minutes * 60 + seconds)
+
+
+def send_clear_wave(page, *, village_id, x: int, y: int, decide, dry_run: bool = False) -> dict:
+    """Send one clearing attack from this village to one row's target.
 
     decide(tribe, home) reads the open form's tribe and home troops and returns
     {"units": {field: count}} to send, or {"skip": reason}. Nothing is filled when
     it skips. The confirm page must show the target before the final click.
+    The travel time on the confirm page comes back as "duration". With dry_run the
+    form stops at the confirm page and nothing is sent (a travel-time probe).
     """
     if not village_id:
         return {"ok": False, "reason": "village missing"}
@@ -1003,6 +1039,9 @@ def send_clear_wave(page, *, village_id, x: int, y: int, decide) -> dict:
     wanted = f"{int(x)}|{int(y)}"
     if wanted not in compact:
         return {"ok": False, "reason": f"confirm target is not {wanted}", "tribe": tribe}
+    duration = confirm_duration(page)
+    if dry_run:
+        return {"ok": True, "dry": True, "duration": duration, "tribe": tribe, "units": units, "player": village["player"]}
     if not _click_locator(confirm.first):
         return {"ok": False, "reason": "confirm click missed", "tribe": tribe}
     for _ in range(8):
@@ -1034,4 +1073,5 @@ def send_clear_wave(page, *, village_id, x: int, y: int, decide) -> dict:
         "decision": decision,
         "village_name": village["name"],
         "player": village["player"],
+        "duration": duration,
     }
