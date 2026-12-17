@@ -5,8 +5,7 @@ import threading
 import time
 import unittest
 
-import tests  # noqa: F401  (in-memory store)
-from tests import MEMORY
+from tests import MEMORY  # in-memory store
 from travian.modules import farm_list as farm
 from travian.modules import farm_rules as rules
 from travian.modules import farm_send as lane_module
@@ -234,67 +233,98 @@ class LanePriority(unittest.TestCase):
         self.assertFalse(lane.healthy())
 
 
-class ScaledClock:
-    """1 real millisecond = 1 game second, so an hour runs in 3.6 s."""
+class VirtualClock:
+    """Game time that moves only when someone sleeps. Check-lane events fire at their time."""
 
-    def __init__(self, scale=1000.0):
-        self.scale = scale
-        self.start = time.monotonic()
+    def __init__(self, start=NOW):
+        self.now = start
+        self.events = []
 
     def __call__(self):
-        return NOW + (time.monotonic() - self.start) * self.scale
+        return self.now
+
+    def at(self, when, action):
+        self.events.append((when, action))
+        self.events.sort(key=lambda item: item[0])
 
     def sleep(self, seconds):
-        time.sleep(max(0.0, seconds) / self.scale)
+        target = self.now + max(0.0, seconds)
+        while self.events and self.events[0][0] <= target:
+            when, action = self.events.pop(0)
+            self.now = max(self.now, when)
+            action()
+        self.now = target
 
 
 class TimingGuarantee(unittest.TestCase):
-    def test_slow_check_lane_cannot_push_a_row_past_11_minutes(self):
-        clock = ScaledClock()
+    def test_every_row_goes_between_10_00_and_11_00_while_the_check_lane_is_slow(self):
+        clock = VirtualClock()
         lane = SendLane(clock=clock)
         lane.running = True
         rows = {"1": [slot(1, i) for i in range(4)], "2": [slot(2, i) for i in range(3)], "3": [slot(3, 0)]}
         state = rules.normalize_rules({})
-        sends: dict[str, list] = {}
+        sends: dict = {}
         stopped = threading.Event()
-        end = NOW + 3000
+        end = NOW + 4 * 3600
         rng = random.Random(3)
+        held = rules.row_key(rows["3"][0])
+
+        # The check lane: every step takes five minutes; during each step it holds one row for 20 seconds.
+        def schedule_check(start):
+            if start > end:
+                return
+            clock.at(start + 280, lambda: lane.block([held]))
+            clock.at(start + 300, lambda: (lane.unblock([held]), schedule_check(start + 300)))
+
+        schedule_check(NOW)
 
         def round_fn():
-            # One send round: reading the page and each list's send take game time.
-            clock.sleep(3)
+            clock.sleep(4)  # reading the farm-list page
             for batch in rules.schedule_sends(rows, state, clock(), blocked=lane.blocked()):
                 lane.begin_send()
-                clock.sleep(2)
-                at = clock()
+                clock.sleep(3)  # ticking rows and the send request
                 lane.end_send()
                 keys = [rules.row_key(item) for item in batch["slots"]]
                 for key in keys:
-                    sends.setdefault(key, []).append(at)
-                rules.record_sent(state, keys, at, rng)
+                    sends.setdefault(key, []).append(clock())
+                rules.record_sent(state, keys, clock(), rng)
             if clock() >= end:
                 stopped.set()
             return rules.next_send_at(rows, state, clock(), blocked=lane.blocked())
 
-        def slow_check():
-            # Every step takes five game minutes and holds a row of list 3 for one of them.
-            while not stopped.is_set():
-                lane.yield_to_send(timeout=1)
-                clock.sleep(300)
-                key = rules.row_key(rows["3"][0])
-                lane.block([key])
-                clock.sleep(5)
-                lane.unblock([key])
-
-        checker = threading.Thread(target=slow_check, daemon=True)
-        checker.start()
         drive(lane, stopped, round_fn, clock=clock, sleep=clock.sleep)
-        stopped.set()
-        checker.join(2)
         gaps = [b - a for times in sends.values() for a, b in zip(times, times[1:])]
-        self.assertGreater(len(gaps), 20)
-        self.assertGreaterEqual(min(gaps), 600 - 1)
+        self.assertGreater(len(gaps), 150)
+        self.assertGreaterEqual(min(gaps), 600)
         self.assertLess(max(gaps), 660)
+        # The random targets really spread the sends out.
+        self.assertGreater(max(gaps) - min(gaps), 20)
+
+    def test_send_lane_keeps_going_while_a_check_step_blocks(self):
+        lane = SendLane()
+        lane.running = True
+        rounds = []
+        stopped = threading.Event()
+        step = {}
+
+        def round_fn():
+            rounds.append(time.monotonic())
+            return time.time() + 0.01
+
+        def slow_check():
+            lane.yield_to_send(timeout=1)
+            step["start"] = time.monotonic()
+            time.sleep(0.5)  # one long check step (a clearing wave, a slow page)
+            step["end"] = time.monotonic()
+            stopped.set()
+
+        checker = threading.Thread(target=slow_check)
+        checker.start()
+        drive(lane, stopped, round_fn)
+        checker.join(2)
+        during = [stamp for stamp in rounds if step["start"] <= stamp <= step["end"]]
+        self.assertGreater(len(during), 5)
+        self.assertTrue(lane.healthy())
 
 
 class SendRound(unittest.TestCase):

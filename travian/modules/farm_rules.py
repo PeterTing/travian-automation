@@ -694,13 +694,22 @@ def schedule_sends(rows_by_list: dict, state: dict, now: float, *, blocked=()) -
     return batches
 
 
+HELD_POLL_SECONDS = 5
+
+
 def next_send_at(rows_by_list: dict, state: dict, now: float, *, blocked=(), refresh: float = 60.0) -> float:
-    """When the send lane must wake next; at most 'refresh' seconds away, so new rows are seen."""
+    """When the send lane must wake next; at most 'refresh' seconds away, so new rows are seen.
+
+    A held row that is due is looked at again every few seconds, so it goes as soon as the hold ends.
+    """
     soonest = now + refresh
     for rows in rows_by_list.values():
-        for slot in live_rows(rows, blocked):
+        for slot in live_rows(rows):
             sent, target = _row_times(state, row_key(slot))
-            soonest = min(soonest, now if sent is None else target)
+            when = now if sent is None else target
+            if row_key(slot) in blocked:
+                when = max(when, now + HELD_POLL_SECONDS)
+            soonest = min(soonest, when)
     return max(now, soonest)
 
 

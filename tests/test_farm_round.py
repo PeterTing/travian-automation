@@ -2,7 +2,7 @@
 
 import unittest
 
-import tests  # noqa: F401  (in-memory store)
+import tests  # noqa: F401  # in-memory store
 from travian.modules import farm_list as module
 from travian.modules import farm_rules as rules
 from travian.modules.farm_send import SendLane
