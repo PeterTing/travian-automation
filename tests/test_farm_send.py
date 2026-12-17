@@ -415,6 +415,16 @@ class SendRound(unittest.TestCase):
         self.assertEqual(lane.backoff, {})
         self.assertEqual(set(lane.row_retry), {rules.row_key(self.rows[0]), rules.row_key(self.rows[1])})
 
+    def test_a_click_that_timed_out_is_tried_again_soon(self):
+        lane = SendLane(clock=lambda: NOW)
+
+        def timeout(*a, **k):
+            raise TimeoutError("timed out")
+
+        lane_module.send_rows = timeout
+        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
+        self.assertEqual(lane.backoff, {"1": NOW + 20, "2": NOW + 20})
+
     def test_late_rows_are_reported(self):
         lane = SendLane(clock=lambda: NOW)
         lane.active_last_round = {rules.row_key(self.rows[0])}

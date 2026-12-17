@@ -42,6 +42,8 @@ INIT_WAIT_SECONDS = 240
 HEALTHY_SECONDS = 120
 # A list the game refused (no troops at home, start disabled) waits this long before the next try.
 RETRY_SECONDS = (90, 150)
+# A send whose request never left the page (the click timed out) sent nothing, so it is tried again soon.
+TIMEOUT_RETRY_SECONDS = (20, 40)
 IDLE_POLL_SECONDS = 5
 ERROR_COOLDOWN_SECONDS = 15 * 60
 
@@ -295,7 +297,7 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         try:
             result = send_rows(page, list_id, [slot["slot_id"] for slot in rows], allow_whole_list=whole_ok)
         except Exception as error:
-            result = {"ok": False, "reason": type(error).__name__}
+            result = {"ok": False, "reason": type(error).__name__, "not_sent": True}
         finally:
             lane.end_send()
         sent_at = clock()
@@ -305,7 +307,8 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                 for slot in rows:
                     lane.row_retry[row_key(slot)] = sent_at + rng.uniform(*RETRY_SECONDS)
             else:
-                lane.backoff[list_id] = sent_at + rng.uniform(*RETRY_SECONDS)
+                wait = TIMEOUT_RETRY_SECONDS if result.get("not_sent") else RETRY_SECONDS
+                lane.backoff[list_id] = sent_at + rng.uniform(*wait)
             if result.get("whole") and not lane.whole_list_only:
                 lane.whole_list_only = True
                 alerts.always(
