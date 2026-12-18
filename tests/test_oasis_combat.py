@@ -312,3 +312,45 @@ class OasisReadRetry(unittest.TestCase):
         snap["parts"] = [snap["parts"][0], '<html><body><div class="dialog">' + _RATS + "</div><h1>未佔領的綠洲 (3|4)</h1></body></html>"]
         page = _FakeOasisPage([snap])
         self.assertEqual(oc.read_oasis_animals(page, 3, 4)["animals"], {"rat": 7})
+
+
+class RealServerOasisDom(unittest.TestCase):
+    """DOM saved from the live server on 2026-12-18 (map dialog, empty oasis)."""
+
+    EMPTY = """
+    <div id="tileDetails" class="oasis oasis-7">
+      <h1 class="titleInHeader">未被佔領的綠州 ‭<span class="coordinates coordinatesWrapper"><span class="coordinateX">(‭162‬</span><span class="coordinatePipe">|</span><span class="coordinateY">‭89‬)</span></span>‬&nbsp;</h1>
+      <h4>軍隊：</h4>
+      <table cellpadding="1" cellspacing="1" id="troop_info" class="transparent">
+        <tbody>
+          <tr><td>無</td></tr>
+          <tr><td colspan="3"><a href="/building?id=16&amp;tt=3&amp;screen=combatSimulator&amp;kid=44874" class="a arrow">掠奪模擬</a></td></tr>
+        </tbody>
+      </table>
+      <table cellpadding="1" cellspacing="1" id="troop_info" class="rep transparent">
+        <tbody><tr><td><img src="/img/x.gif" class="iReport iReport1" alt="攻擊者獲得勝利且並無任何損失"></td></tr></tbody>
+      </table>
+    </div>
+    """
+
+    WITH_ANIMALS = """
+    <div id="tileDetails" class="oasis oasis-7">
+      <h1 class="titleInHeader">未被佔領的綠州 (‭-140‬|‭145‬)</h1>
+      <table id="troop_info" class="transparent"><tbody>
+        <tr><td class="ico"><img class="unit u31"></td><td class="val">15</td><td class="desc">老鼠</td></tr>
+        <tr><td class="ico"><img class="unit u32"></td><td class="val">7</td><td class="desc">蜘蛛</td></tr>
+        <tr><td class="ico"><img class="unit u34"></td><td class="val">13</td><td class="desc">蝙蝠</td></tr>
+        <tr><td colspan="3"><a>掠奪模擬</a></td></tr>
+      </tbody></table>
+      <table id="troop_info" class="rep transparent"><tbody><tr><td>報告</td></tr></tbody></table>
+    </div>
+    """
+
+    def test_empty_oasis_with_none_row_and_simulator_link_is_zero_animals(self):
+        self.assertEqual(oc.parse_oasis_details_html(self.EMPTY), {"status": "ok", "animals": {}})
+
+    def test_animals_table_parsed_and_reports_table_ignored(self):
+        self.assertEqual(
+            oc.parse_oasis_details_html(self.WITH_ANIMALS),
+            {"status": "ok", "animals": {"rat": 15, "spider": 7, "bat": 13}},
+        )

@@ -319,8 +319,8 @@ def solve_oasis_clear(
 # ---------------------------------------------------------------- HTML parsers
 
 
-_OCCUPIED_RE = re.compile(r"已佔領|已占领|occupied\s+oasis", re.IGNORECASE)
-_UNOCCUPIED_RE = re.compile(r"未佔領|未占领|無人綠洲|无人绿洲|unoccupied\s+oasis", re.IGNORECASE)
+_OCCUPIED_RE = re.compile(r"(?<![未被])已佔領|(?<![未被])已占领|(?<!un)occupied\s+oasis", re.IGNORECASE)
+_UNOCCUPIED_RE = re.compile(r"未[被]?佔領|未[被]?占领|無人綠[洲州]|无人绿[洲州]|unoccupied\s+oasis", re.IGNORECASE)
 _EMPTY_TROOPS_RE = re.compile(r"^\s*(?:無|无|none|沒有|没有|no\s+troops|kein(?:e)?)\s*$", re.IGNORECASE)
 _UNIT_SPRITE_RE = re.compile(r"\bu(\d+)\b")
 _FIRST_INT_RE = re.compile(r"\d+")
@@ -349,6 +349,9 @@ class _OasisHTMLParser(HTMLParser):
         self.all_text: list[str] = []
         self.animals: dict[str, int] = {}
         self.non_nature_unit_in_troops = False
+        self.troop_tables: list[dict] = []
+        self.cur_table: dict | None = None
+        self.tr_units: list[int] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         is_void = tag.lower() in _VOID_TAGS
@@ -363,6 +366,8 @@ class _OasisHTMLParser(HTMLParser):
             self.in_troop_info = True
             self.troop_info_depth = self.depth
             self.found_troop_info = True
+            self.cur_table = {"cls": cls, "rows": []}
+            self.troop_tables.append(self.cur_table)
         if not self.in_village_info and el_id == "village_info":
             self.in_village_info = True
             self.village_info_depth = self.depth
@@ -388,6 +393,7 @@ class _OasisHTMLParser(HTMLParser):
                     else:
                         self.non_nature_unit_in_troops = True
                     self.tr_any_unit = True
+                    self.tr_units.append(sprite_id)
 
     def handle_endtag(self, tag: str) -> None:
         if self.in_troop_info:
@@ -396,16 +402,20 @@ class _OasisHTMLParser(HTMLParser):
                 self.in_td = False
                 self.td_buf = []
             elif tag == "tr" and self.in_tr:
+                if self.cur_table is not None:
+                    self.cur_table["rows"].append({"units": list(self.tr_units), "cells": list(self.tr_cells)})
                 if self.tr_sprite is not None:
                     animal = SPRITE_TO_ANIMAL[self.tr_sprite]
                     count = _extract_row_count(self.tr_cells)
                     if count > 0:
                         self.animals[animal] = self.animals.get(animal, 0) + count
                 self.in_tr = False
+                self.tr_units = []
                 self.tr_sprite = None
                 self.tr_cells = []
             if self.depth == self.troop_info_depth:
                 self.in_troop_info = False
+                self.cur_table = None
         if self.in_village_info and self.depth == self.village_info_depth:
             self.in_village_info = False
         if tag.lower() not in _VOID_TAGS:
@@ -432,31 +442,61 @@ def _extract_row_count(cells: list[str]) -> int:
     return 0
 
 
+_EMPTY_CELL_RE = re.compile(r"^(?:無|无|none|沒有|没有|no\s*troops|kein(?:e)?)$", re.IGNORECASE)
+_BIDI_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def _row_count(cells: list[str]) -> int:
+    for cell in cells:
+        cleaned = re.sub(r"[\s,\u00a0\u200e\u200f\u202a-\u202e\u2066-\u2069]+", "", cell)
+        if cleaned.isdigit():
+            return int(cleaned)
+    return 0
+
+
 def parse_oasis_details_html(html: str) -> dict:
-    """Parse position_details.php HTML into status ('ok' | 'occupied' | 'unreadable') and animals."""
+    """Parse oasis details HTML into status ('ok' | 'occupied' | 'unreadable') and animals.
+
+    Uses the animals table (table#troop_info, not the reports table which shares that id).
+    This server writes an empty oasis as a row "無" plus a simulator link, and titles it
+    "未被佔領的綠州".
+    """
     if not html or not html.strip():
         return {"status": "unreadable", "reason": "empty html", "animals": {}}
-
     parser = _OasisHTMLParser()
     parser.feed(html)
-    full_text = " ".join(parser.all_text)
-
+    full_text = _BIDI_RE.sub("", " ".join(parser.all_text))
     is_unoccupied = bool(_UNOCCUPIED_RE.search(full_text))
     is_occupied = bool(_OCCUPIED_RE.search(full_text)) or parser.has_owner_link
-
     if is_occupied and not is_unoccupied:
         return {"status": "occupied", "animals": {}}
 
-    if parser.found_troop_info:
-        if parser.animals:
-            return {"status": "ok", "animals": dict(parser.animals)}
-        troop_body = " ".join(parser.troop_text).strip()
-        if not parser.non_nature_unit_in_troops and (not troop_body or _EMPTY_TROOPS_RE.match(troop_body) or is_unoccupied):
-            return {"status": "ok", "animals": {}}
-        if parser.non_nature_unit_in_troops:
-            return {"status": "occupied", "animals": {}}
-
-    return {"status": "unreadable", "reason": "troop_info missing", "animals": {}}
+    tables = [t for t in parser.troop_tables if "rep" not in str(t.get("cls") or "").split()]
+    if not tables:
+        return {"status": "unreadable", "reason": "troop_info missing", "animals": {}}
+    animals: dict[str, int] = {}
+    saw_empty = False
+    saw_other_units = False
+    for table in tables:
+        for row in table["rows"]:
+            units = row["units"]
+            nature = [u for u in units if u in SPRITE_TO_ANIMAL]
+            if any(u not in SPRITE_TO_ANIMAL for u in units):
+                saw_other_units = True
+            if nature:
+                count = _row_count(row["cells"])
+                if count > 0:
+                    name = SPRITE_TO_ANIMAL[nature[0]]
+                    animals[name] = animals.get(name, 0) + count
+            elif not units and any(_EMPTY_CELL_RE.match(_BIDI_RE.sub("", c).strip()) for c in row["cells"]):
+                saw_empty = True
+    if animals:
+        return {"status": "ok", "animals": animals}
+    if saw_other_units:
+        return {"status": "occupied", "animals": {}}
+    if saw_empty or is_unoccupied:
+        return {"status": "ok", "animals": {}}
+    return {"status": "unreadable", "reason": "troop_info unrecognised", "animals": {}}
 
 
 def _sprite_to_tribe_unit(sprite_id: int) -> tuple[int, str] | None:
