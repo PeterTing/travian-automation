@@ -21,6 +21,7 @@ class CombatSimulatorMath(unittest.TestCase):
 
     def test_normal_attack_min_n_matches_travian_tools_table(self):
         # Verified against travian-tools frontend combat.ts (normal attack, 100% wipe, no extra unit).
+        # The solver itself now uses the raid two-stage model, so this checks the simulator directly.
         cases = [
             # (tribe, unit, smithy_lvl, animals, expected_min_n)
             (1, "t5", 0,  {"rat": 20}, 4),
@@ -40,8 +41,12 @@ class CombatSimulatorMath(unittest.TestCase):
         ]
         for tribe, unit, lvl, animals, expected_min_n in cases:
             with self.subTest(tribe=tribe, unit=unit, lvl=lvl, animals=animals):
-                res = oc.solve_oasis_clear(tribe, animals, clear_unit=unit, smithy_level=lvl)
-                self.assertEqual(res["min_n"], expected_min_n)
+                n = 1
+                while not oc.simulate_oasis_clear(
+                    tribe, {unit: n}, animals, smithy_levels={unit: lvl}, kind="normal"
+                )["wiped"]:
+                    n += 1
+                self.assertEqual(n, expected_min_n)
 
     def test_zero_animals_uses_floor_of_5(self):
         res = oc.solve_oasis_clear(7, {}, smithy_level=15)
@@ -50,15 +55,16 @@ class CombatSimulatorMath(unittest.TestCase):
         self.assertFalse(res["over_cap"])
 
     def test_safety_margin_1_15_and_floor_5(self):
-        # 20 rats with Hun t4 L0 -> min_n=4, ceil(4*1.15)=5 -> floor 5
+        # Raid two-stage, no farm troops -> clearing wave must wipe under raid rules.
+        # 20 rats with Hun t4 L0 -> min_n=40, ceil(40*1.15)=46
         small = oc.solve_oasis_clear(7, {"rat": 20}, smithy_level=0)
-        self.assertEqual(small["min_n"], 4)
-        self.assertEqual(small["count"], 5)
+        self.assertEqual(small["min_n"], 40)
+        self.assertEqual(small["count"], 46)
 
-        # 10 bears with Hun t4 L0 -> min_n=17, ceil(17*1.15)=20
+        # 10 bears with Hun t4 L0 -> min_n=120, ceil(120*1.15)=138
         med = oc.solve_oasis_clear(7, {"bear": 10}, smithy_level=0)
-        self.assertEqual(med["min_n"], 17)
-        self.assertEqual(med["count"], 20)
+        self.assertEqual(med["min_n"], 120)
+        self.assertEqual(med["count"], 138)
         self.assertFalse(med["over_cap"])
 
     def test_extra_slowest_cavalry_included_in_simulation(self):
@@ -354,3 +360,97 @@ class RealServerOasisDom(unittest.TestCase):
             oc.parse_oasis_details_html(self.WITH_ANIMALS),
             {"status": "ok", "animals": {"rat": 15, "spider": 7, "bat": 13}},
         )
+
+
+class RaidTwoStage(unittest.TestCase):
+    LV20 = {f"t{i}": 20 for i in range(1, 9)}
+    OASIS_140_145 = {"rat": 15, "spider": 7, "bat": 13}
+    FARM = {"t4": 9, "t6": 1}
+
+    def test_peter_report_140_145_matches_raid_exactly(self):
+        r = oc.simulate_oasis_clear(7, {"t4": 9, "t6": 1}, self.OASIS_140_145, smithy_levels=self.LV20, kind="raid")
+        self.assertEqual(r["attacker_losses"], {"t4": 4, "t6": 0})
+        self.assertEqual(r["defender_losses"], {"rat": 9, "spider": 4, "bat": 8})
+        normal = oc.simulate_oasis_clear(7, {"t4": 9, "t6": 1}, self.OASIS_140_145, smithy_levels=self.LV20, kind="normal")
+        self.assertNotEqual(normal["attacker_losses"], {"t4": 4, "t6": 0})
+
+    def test_all_ten_beasts_take_and_deal_damage_under_canonical_keys(self):
+        names = ["rat", "spider", "snake", "bat", "boar", "wolf", "bear", "croc", "tiger", "elephant"]
+        self.assertEqual(sorted(oc.ANIMALS), sorted(names))
+        self.assertEqual([oc.ANIMALS[n]["sprite"] for n in names], list(range(31, 41)))
+        for name in names:
+            for key in (name, f"u{oc.ANIMALS[name]['sprite']}"):
+                with self.subTest(beast=key):
+                    r = oc.simulate_oasis_clear(7, {"t4": 60}, {key: 20}, smithy_levels=self.LV20, kind="raid")
+                    self.assertEqual(list(r["defender_losses"]), [name])
+                    self.assertGreater(r["defender_losses"][name], 0)
+                    self.assertGreater(r["attacker_losses"]["t4"], 0)
+
+    def test_crocodile_alias_is_not_dropped(self):
+        pack = {"rat": 21, "snake": 15, "crocodile": 6, "tiger": 9}
+        self.assertEqual(oc.normalize_animals(pack), {"rat": 21, "snake": 15, "croc": 6, "tiger": 9})
+        with_croc = oc.simulate_oasis_clear(7, {"t4": 40}, pack, smithy_levels=self.LV20, kind="raid")
+        self.assertGreater(with_croc["defender_losses"].get("croc", 0), 0)
+        without = oc.simulate_oasis_clear(7, {"t4": 40}, {"rat": 21, "snake": 15, "tiger": 9}, smithy_levels=self.LV20, kind="raid")
+        self.assertGreater(with_croc["attacker_losses"]["t4"], without["attacker_losses"]["t4"])
+
+    def _safe(self, n, animals, farm, extra="t6"):
+        wave = {"t4": n}
+        if extra:
+            wave[extra] = 1
+        r1 = oc.simulate_oasis_clear(7, wave, animals, smithy_levels=self.LV20, kind="raid")
+        surv = {k: v - r1["defender_losses"].get(k, 0) for k, v in animals.items() if v - r1["defender_losses"].get(k, 0) > 0}
+        if not surv:
+            return True
+        if not farm:
+            return False
+        r2 = oc.simulate_oasis_clear(7, farm, surv, smithy_levels=self.LV20, kind="raid")
+        return sum(r2["attacker_losses"].values()) == 0
+
+    def _check(self, animals, farm, expected_min=None):
+        res = oc.solve_oasis_clear(
+            7, animals, clear_unit="t4", extra_unit="t6", smithy_levels=self.LV20, farm_troops=farm
+        )
+        self.assertEqual(res["mode"], "raid_2stage")
+        n = res["min_n"]
+        self.assertTrue(self._safe(n, oc.normalize_animals(animals), farm), (animals, farm, n))
+        if n > 1:
+            self.assertFalse(self._safe(n - 1, oc.normalize_animals(animals), farm), (animals, farm, n))
+        import math
+        self.assertEqual(res["count"], max(5, math.ceil(n * 1.15)))
+        if expected_min is not None:
+            self.assertEqual(n, expected_min)
+        return res
+
+    def test_raid_two_stage_cases(self):
+        self._check(self.OASIS_140_145, self.FARM, 20)
+        self._check({"bear": 10}, self.FARM, 41)
+        self._check({"elephant": 5}, self.FARM, 74)
+        self._check({"rat": 20}, self.FARM, 1)
+        zero = oc.solve_oasis_clear(7, {}, clear_unit="t4", extra_unit="t6", smithy_levels=self.LV20, farm_troops=self.FARM)
+        self.assertEqual(zero["count"], 5)
+        self.assertFalse(zero["over_cap"])
+
+    def test_farm_troops_change_the_answer_and_use_their_smithy_levels(self):
+        strong = self._check(self.OASIS_140_145, {"t6": 30})
+        weak = self._check(self.OASIS_140_145, {"t1": 10})
+        self.assertLess(strong["min_n"], weak["min_n"])
+        low = oc.solve_oasis_clear(7, self.OASIS_140_145, clear_unit="t4", extra_unit="t6",
+                                   smithy_levels={**self.LV20, "t5": 0}, farm_troops={"t5": 20})
+        high = oc.solve_oasis_clear(7, self.OASIS_140_145, clear_unit="t4", extra_unit="t6",
+                                    smithy_levels=self.LV20, farm_troops={"t5": 20})
+        self.assertLessEqual(high["min_n"], low["min_n"])
+
+    def test_over_cap(self):
+        res = oc.solve_oasis_clear(7, {"elephant": 40, "croc": 40}, clear_unit="t4", extra_unit="t6",
+                                   smithy_levels=self.LV20, farm_troops=self.FARM, cap=200)
+        self.assertTrue(res["over_cap"])
+        self.assertGreater(res["count"], 200)
+
+    def test_empty_farm_troops_falls_back_to_raid_wipe(self):
+        for farm in (None, {}):
+            res = oc.solve_oasis_clear(7, self.OASIS_140_145, clear_unit="t4", extra_unit="t6",
+                                       smithy_levels=self.LV20, farm_troops=farm)
+            self.assertEqual(res["min_n"], 77)
+            self.assertEqual(res["surv_at_min"], {})
+            self.assertEqual(res["count"], 89)

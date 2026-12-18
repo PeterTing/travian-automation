@@ -37,6 +37,22 @@ ANIMALS: dict[str, dict] = {
 }
 
 SPRITE_TO_ANIMAL: dict[int, str] = {info["sprite"]: name for name, info in ANIMALS.items()}
+# Other spellings that callers or reports may use -> canonical key above.
+ANIMAL_ALIASES: dict[str, str] = {
+    "crocodile": "croc",
+    "crocodiles": "croc",
+    "wild_boar": "boar",
+    "wildboar": "boar",
+    "boars": "boar",
+    "rats": "rat",
+    "spiders": "spider",
+    "snakes": "snake",
+    "bats": "bat",
+    "wolves": "wolf",
+    "bears": "bear",
+    "tigers": "tiger",
+    "elephants": "elephant",
+}
 ANIMAL_ORDER: tuple[str, ...] = tuple(ANIMALS.keys())
 
 # Combat stats (attack, upkeep, category) for tribe units t1..t6 (from travian-tools troops.json).
@@ -136,6 +152,7 @@ def normalize_animals(animals: dict | None) -> dict[str, int]:
         name = str(key).strip().lower()
         if name.startswith("u") and name[1:].isdigit():
             name = SPRITE_TO_ANIMAL.get(int(name[1:]), "")
+        name = ANIMAL_ALIASES.get(name, name)
         if name in ANIMALS:
             out[name] = out.get(name, 0) + count
     return out
@@ -239,6 +256,16 @@ def simulate_oasis_clear(
     }
 
 
+def _clean_levels(levels: dict | None) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for unit, lvl in (levels or {}).items():
+        try:
+            out[str(unit)] = max(0, min(20, int(lvl or 0)))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
 def solve_oasis_clear(
     tribe: int,
     animals: dict[str, int] | None,
@@ -250,69 +277,89 @@ def solve_oasis_clear(
     cap: int = CLEAR_MAX_COUNT,
     floor: int = CLEAR_MIN_COUNT,
     margin: float = CLEAR_SAFETY_MARGIN,
+    farm_troops: dict[str, int] | None = None,
+    smithy_levels: dict[str, int] | None = None,
 ) -> dict:
-    """Compute minimum clearing troop count to 100%-wipe animals, with floor, margin, and cap."""
+    """Raid two-stage clearing count.
+
+    Unoccupied oases fight as raids. Stage 1: the clearing wave (clear_unit x n, plus
+    +1 slowest cavalry when different) raids the animals. Stage 2: the row's own farm
+    wave raids the survivors and must lose 0 troops. min_n is the smallest n that is
+    safe; count = max(floor, ceil(min_n * margin)); over_cap when count > cap.
+    With no farm_troops, stage 1 must wipe every animal under raid rules.
+    """
     unit = clear_unit or CLEAR_UNIT.get(tribe)
     norm_animals = normalize_animals(animals)
     total_animals = sum(norm_animals.values())
     cap = max(1, int(cap or CLEAR_MAX_COUNT))
     floor = max(1, int(floor or CLEAR_MIN_COUNT))
+    farm = {str(k): int(v or 0) for k, v in (farm_troops or {}).items() if int(v or 0) > 0}
+    base = {
+        "mode": "raid_2stage",
+        "cap": cap,
+        "total_animals": total_animals,
+        "animals": norm_animals,
+        "unit": unit,
+        "farm_troops": farm,
+    }
 
     if not unit or int(tribe or 0) not in UNIT_STATS or unit not in UNIT_STATS[int(tribe)]:
-        return {
-            "min_n": None,
-            "count": cap,
-            "over_cap": False,
-            "cap": cap,
-            "total_animals": total_animals,
-            "animals": norm_animals,
-            "unit": unit,
-        }
+        return {**base, "min_n": None, "count": cap, "over_cap": False, "surv_at_min": {}}
 
     if total_animals == 0:
-        return {
-            "min_n": 0,
-            "count": floor,
-            "over_cap": floor > cap,
-            "cap": cap,
-            "total_animals": 0,
-            "animals": {},
-            "unit": unit,
-        }
+        return {**base, "min_n": 0, "count": floor, "over_cap": floor > cap, "surv_at_min": {}}
 
+    levels = _clean_levels(smithy_levels)
+    levels.setdefault(unit, max(0, min(20, int(smithy_level or 0))))
     has_extra = bool(extra_unit and extra_unit != unit and extra_unit in UNIT_STATS[int(tribe)])
-    levels = {unit: max(0, min(20, int(smithy_level or 0)))}
     if has_extra:
-        levels[extra_unit] = max(0, min(20, int(extra_smithy_level or 0)))
+        levels.setdefault(extra_unit, max(0, min(20, int(extra_smithy_level or 0))))
+    tribe_units = UNIT_STATS[int(tribe)]
+    farm_known = {k: v for k, v in farm.items() if k in tribe_units}
 
-    def wipes(n: int) -> bool:
+    def stage(n: int) -> tuple[bool, dict[str, int]]:
         wave = {unit: n}
         if has_extra:
             wave[extra_unit] = 1
-        return simulate_oasis_clear(tribe, wave, norm_animals, smithy_levels=levels, kind="normal")["wiped"]
+        r1 = simulate_oasis_clear(tribe, wave, norm_animals, smithy_levels=levels, kind="raid")
+        surv = {
+            k: v - int(r1["defender_losses"].get(k, 0))
+            for k, v in norm_animals.items()
+            if v - int(r1["defender_losses"].get(k, 0)) > 0
+        }
+        if not surv:
+            return True, surv
+        if not farm_known:
+            return False, surv
+        r2 = simulate_oasis_clear(tribe, farm_known, surv, smithy_levels=levels, kind="raid")
+        return sum(int(v) for v in r2["attacker_losses"].values()) == 0, surv
 
     hi = 1
-    while hi < 100_000 and not wipes(hi):
+    while hi < 100_000 and not stage(hi)[0]:
         hi *= 2
     lo = max(1, hi // 2)
     ans = hi
     while lo <= hi:
         mid = (lo + hi) // 2
-        if wipes(mid):
+        if stage(mid)[0]:
             ans = mid
             hi = mid - 1
         else:
             lo = mid + 1
+    # Safety can be non-monotonic around rounding edges: make sure ans is safe and ans-1 is not.
+    while ans > 1 and ans < 100_000 and not stage(ans)[0]:
+        ans += 1
+    while ans > 1 and stage(ans - 1)[0]:
+        ans -= 1
 
     count = max(floor, math.ceil(ans * margin))
     return {
+        **base,
         "min_n": ans,
         "count": count,
         "over_cap": count > cap,
-        "cap": cap,
-        "total_animals": total_animals,
-        "animals": norm_animals,
-        "unit": unit,
+        "surv_at_min": stage(ans)[1],
+        "smithy_levels": levels,
     }
 
 

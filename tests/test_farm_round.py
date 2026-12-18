@@ -681,7 +681,8 @@ class DynamicOasisClearing(RoundCase):
         by_x = {x: dec["units"] for x, dec in self.calls["clear"]}
         self.assertIn(11, by_x)
         self.assertGreaterEqual(by_x[11]["t4"], 5)
-        self.assertLess(by_x[11]["t4"], 25)
+        # raid two-stage with row troops {t4:1, t5:1, t6:1}: min_n=30 -> ceil(30*1.15)=35
+        self.assertEqual(by_x[11]["t4"], 35)
         self.assertEqual(by_x[11]["t6"], 1)
         self.assertEqual(by_x[12], {"t4": 5, "t6": 1})
         self.assertEqual(by_x[13], {"t4": 5, "t6": 1})

@@ -1657,12 +1657,15 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                             extra_unit=slow_preview,
                             extra_smithy_level=ex_lvl,
                             cap=cap,
+                            farm_troops=slot.get("troops") or {},
+                            smithy_levels=smithy_levels,
                         )
                         action_tag = "over_cap" if sim["over_cap"] else "send"
                         print(
                             f"farm clear sim village={village_key} {farm_list.get('name')} {slot['x']}|{slot['y']} "
-                            f"animals={sim['animals']} smithy={sm_lvl} min_n={sim['min_n']} "
-                            f"count={sim['count']} cap={cap} action={action_tag}",
+                            f"mode={sim.get('mode')} animals={sim['animals']} smithy={smithy_levels} "
+                            f"farm_troops={sim.get('farm_troops')} min_n={sim['min_n']} "
+                            f"count={sim['count']} surv_at_min={sim.get('surv_at_min')} cap={cap} action={action_tag}",
                             flush=True,
                         )
                         if sim["over_cap"]:
@@ -1704,12 +1707,15 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                             extra_unit=s_prev,
                             extra_smithy_level=ex_l,
                             cap=cap,
+                            farm_troops=slot.get("troops") or {},
+                            smithy_levels=slevels,
                         )
                         action_tag2 = "over_cap" if sim2["over_cap"] else "send"
                         print(
                             f"farm clear sim village={village_key} {farm_list.get('name')} {slot['x']}|{slot['y']} "
-                            f"animals={sim2['animals']} smithy={sm_l} min_n={sim2['min_n']} "
-                            f"count={sim2['count']} cap={cap} action={action_tag2}",
+                            f"mode={sim2.get('mode')} animals={sim2['animals']} smithy={slevels} "
+                            f"farm_troops={sim2.get('farm_troops')} min_n={sim2['min_n']} "
+                            f"count={sim2['count']} surv_at_min={sim2.get('surv_at_min')} cap={cap} action={action_tag2}",
                             flush=True,
                         )
                         if sim2["over_cap"]:
