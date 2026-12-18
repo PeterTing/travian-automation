@@ -555,8 +555,12 @@ def merge_visible_rows(slots: list, visible: list) -> list:
                 "active": state == "on",
                 "active_state": state,
                 "troops": {},
-                "target_name": "oasis" if row.get("oasis") else "",
+                "target_name": "oasis" if row.get("oasis") else str(row.get("target_name") or ""),
             }
+            if row.get("natar") and "natars" not in slot["target_name"].lower():
+                slot["target_name"] = f"{slot['target_name']} Natars".strip()
+            if not row.get("oasis") and slot["target_name"]:
+                slot["is_oasis"] = False
             slots.append(slot)
             index[key] = slot
             continue

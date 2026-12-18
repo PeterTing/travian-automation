@@ -479,3 +479,15 @@ class ListsMissingRows(unittest.TestCase):
         self.assertEqual(len(module.lists_missing_rows(lists, slots)), 1)
         slots += [{"list_id": 7}, {"list_id": 7}]
         self.assertEqual(module.lists_missing_rows(lists, slots), [])
+
+
+class DrawnRowNames(unittest.TestCase):
+    def test_drawn_village_row_keeps_its_name_so_list_is_not_oasis(self):
+        rows = [
+            {"list_id": 2189, "x": 21, "y": 74, "slot_id": "1", "off": False, "target_name": "Natars 21|74", "natar": True},
+            {"list_id": 2189, "x": 4, "y": 8, "slot_id": "2", "off": False, "target_name": "Some village"},
+        ]
+        slots = module.merge_visible_rows([], rows)
+        self.assertEqual(rules.classify_list(slots)[0], "farm")
+        oasis = module.merge_visible_rows([], [{"list_id": 5, "x": 1, "y": 1, "slot_id": "3", "off": False, "oasis": True, "target_name": ""}])
+        self.assertEqual(rules.classify_list(oasis)[0], "oasis")
