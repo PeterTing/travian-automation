@@ -363,13 +363,11 @@ def clear_demand(
     for slot in farm_rows:
         troops = {key: int(value or 0) for key, value in (slot.get("troops") or {}).items()}
         trip = round_trip_seconds(slot.get("distance"), tribe, troops, world_speed, artifact, ts_level)
-        if trip is None:
-            add(steady, troops, 1)
-            sends = 1
-        else:
-            waves = math.floor(trip / gap) + 1
-            add(steady, troops, waves)
-            sends = max(1, math.ceil(span / CLEAR_SEND_ROUND_SECONDS))
+        # Steady capacity compares against the plan total, which is home + the oasis
+        # waves on the road. Troops of non-oasis rows that are on the road are not in
+        # that total, so only the wave a non-oasis row needs at home (one round) counts.
+        add(steady, troops, 1)
+        sends = 1 if trip is None else max(1, math.ceil(span / CLEAR_SEND_ROUND_SECONDS))
         add(window, troops, sends)
     return {"steady": steady, "window": window}
 

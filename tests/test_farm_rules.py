@@ -421,6 +421,24 @@ class ClearDemandReserve(unittest.TestCase):
         wave = rules.clear_wave(7, {"t4": 10}, {"t4": 1400, "t5": 900, "t6": 900}, ["t4"], demand=demand)
         self.assertEqual(wave["skip"], "steady_cap")
 
+    def test_non_oasis_rows_count_one_home_wave_in_steady_capacity(self):
+        # 08: the plan total is home + oasis waves on the road, not the non-oasis waves
+        # on the road, so a far non-oasis row must not add every wave to the steady need.
+        oasis = self.oasis(9)
+        near = rules.clear_demand(7, oasis, [{"list_id": 2, "x": 1, "y": 1, "active": True, "troops": {"t4": 300}, "distance": 3.0}], 600)
+        far = rules.clear_demand(7, oasis, [{"list_id": 2, "x": 1, "y": 1, "active": True, "troops": {"t4": 300}, "distance": 60.0}], 600)
+        self.assertEqual(near["steady"].get("t4"), far["steady"].get("t4"))
+        self.assertEqual(far["steady"].get("t4", 0) - rules.clear_demand(7, oasis, [], 600)["steady"].get("t4", 0), 300)
+
+    def test_village_08_steady_cap_does_not_block_when_plan_keeps_every_row(self):
+        # Live 17:17: plan kept all 86 rows with total t4 ~2068, but steady_cap asked 6497.
+        oasis_open = self.oasis(9)
+        farm = [{"list_id": 1691, "x": i, "y": 1, "active": True, "troops": {"t4": 50, "t1": 300}, "distance": 40.0} for i in range(15)]
+        demand = rules.clear_demand(7, oasis_open + self.oasis(1), farm, 600)
+        demand["total"] = {"t4": 2068, "t5": 1674, "t6": 1635}
+        wave = rules.clear_wave(7, {"t4": 1, "t5": 1, "t6": 1}, {"t4": 1900, "t5": 1674, "t6": 1635}, ["t4", "t5", "t6"], demand=demand)
+        self.assertNotEqual(wave.get("skip"), "steady_cap")
+
     def test_teuton_clubswinger_wave_still_200(self):
         demand = rules.clear_demand(2, self.oasis(3, {"t1": 1, "t6": 1}), [], 900)
         wave = rules.clear_wave(2, {"t1": 1, "t6": 1}, {"t1": 900, "t6": 300}, ["t6"], demand=demand)
