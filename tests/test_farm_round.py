@@ -464,3 +464,18 @@ class ClosedRowsAndSwordNotices(RoundCase):
         self.slots[1]["raid_at"] = "07:32:23"
         second = self.run_round(state=state, now=NOW + 60)
         self.assertNotIn("黃/紅劍", second.get("alert_text") or "")
+
+
+class ListsMissingRows(unittest.TestCase):
+    def test_list_left_out_of_page_data_is_missing(self):
+        lists = [{"id": 1, "name": "a", "slots": 3}, {"id": 2056, "name": "dead-tt", "slots": 56}, {"id": 3, "name": "empty", "slots": 0}]
+        slots = [{"list_id": 1}, {"list_id": "1"}, {"list_id": 1}]
+        missing = module.lists_missing_rows(lists, slots)
+        self.assertEqual([item["id"] for item in missing], [2056])
+
+    def test_partially_read_list_is_missing(self):
+        lists = [{"id": 7, "name": "b", "slots": 4}]
+        slots = [{"list_id": 7}, {"list_id": 7}]
+        self.assertEqual(len(module.lists_missing_rows(lists, slots)), 1)
+        slots += [{"list_id": 7}, {"list_id": 7}]
+        self.assertEqual(module.lists_missing_rows(lists, slots), [])

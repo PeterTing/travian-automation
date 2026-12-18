@@ -494,6 +494,44 @@ def _visible_list_rows(page, farm_list: dict) -> list:
     return rows
 
 
+def lists_missing_rows(lists: list, slots: list) -> list:
+    """Lists whose page data holds fewer rows than the list says it has (slotsAmount).
+
+    A list the page data leaves out entirely reads as 0 rows, and nothing ever sends it.
+    """
+    have: dict[str, int] = {}
+    for slot in slots:
+        key = str(slot.get("list_id"))
+        have[key] = have.get(key, 0) + 1
+    missing = []
+    for item in lists:
+        want = int(item.get("slots") or 0)
+        if want > have.get(str(item["id"]), 0):
+            missing.append(item)
+    return missing
+
+
+def fill_missing_rows(page, lists: list, slots: list) -> list:
+    """Read the drawn rows of lists the page data did not fully include, and add them."""
+    for item in lists_missing_rows(lists, slots):
+        lid = str(item["id"])
+        have = sum(1 for slot in slots if str(slot.get("list_id")) == lid)
+        try:
+            visible = _visible_list_rows(page, item)
+        except Exception as error:
+            print(f"farm list {item.get('name')} id={lid} rows unread ({type(error).__name__})", flush=True)
+            continue
+        slots = merge_visible_rows(slots, visible)
+        now = sum(1 for slot in slots if str(slot.get("list_id")) == lid)
+        active = sum(1 for slot in slots if str(slot.get("list_id")) == lid and slot.get("active"))
+        print(
+            f"farm list filled {item.get('name')} id={lid} data={have} of {item.get('slots')} "
+            f"drawn={len(visible)} rows={now} active={active}",
+            flush=True,
+        )
+    return slots
+
+
 def merge_visible_rows(slots: list, visible: list) -> list:
     """Overlay on-screen rows onto the page data. A visible loss becomes a red sword."""
     index = {}
@@ -1149,6 +1187,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     player = read_player(page)
     remember_villages(patrol_state, player)
     slots = red_sword_slots(page)
+    slots = fill_missing_rows(page, lists, slots)
     _log_sample(slots)
     world_speed = _world_speed()
 
@@ -1632,7 +1671,13 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     _save_patrol(patrol_state)
     print(
         f"farm check startup={startup} closed={stats['closed']} cleared={stats['cleared']} "
-        f"opened={stats['opened']} single={stats['single']} parked={len(skipped)}",
+        f"opened={stats['opened']} single={stats['single']} parked={len(skipped)}"
+        + (
+            " parked_lists=" + ",".join(
+                f"{item['farm_list'].get('id')}:{item['farm_list'].get('name')}" for item in skipped
+            )
+            if skipped else ""
+        ),
         flush=True,
     )
     return {

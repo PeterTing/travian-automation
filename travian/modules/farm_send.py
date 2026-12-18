@@ -270,6 +270,7 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     farm.open_farm_lists(page, fresh=True)
     lists = {str(item["id"]): item for item in farm.list_farm_lists(page)}
     slots = red_sword_slots(page)
+    slots = farm.fill_missing_rows(page, list(lists.values()), slots)
     rows_by_list: dict[str, list] = {}
     for slot in slots:
         rows_by_list.setdefault(str(slot.get("list_id")), []).append(slot)
