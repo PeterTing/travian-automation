@@ -12,7 +12,6 @@ from travian.modules.farm_rules import (
     CLEAR_COUNT,
     CLEAR_UNIT,
     COLOR_LABEL,
-    OPEN_PER_ROUND,
     PLAN_INTERVAL_SECONDS,
     SPEED_MAX_AGE_SECONDS,
     TOURNAMENT_FREE_FIELDS,
@@ -1339,7 +1338,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             world_speed=world_speed,
             artifact=factor,
             ts_level=level,
-            open_limit=0 if startup else OPEN_PER_ROUND,
+            open_limit=0 if startup else None,
         )
         if plan.get("unread"):
             alerts.every("plan_unread", village_key, f"{village_name(village_key)}：有列讀不到兵數或距離，暫不規劃")
@@ -1542,7 +1541,13 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         ]
         opened, blocked_open = [], []
         left_page = False
+        plan_open_ids = {row_key(item) for item in plan_open}
+        reopen_stopped = False
         for slot in to_clear:
+            if reopen_stopped and row_key(slot) in plan_open_ids:
+                # An earlier reopen could not send its clearing wave: no further row of this list reopens now.
+                print(f"farm reopen stopped {farm_list.get('name')} {slot['x']}|{slot['y']}", flush=True)
+                continue
             key = row_key(slot)
             # Out of the send lane from the clearing wave until its own single send is stamped.
             hold([key])
@@ -1593,6 +1598,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             print(f"farm clear skipped {farm_list.get('name')} {slot['x']}|{slot['y']} {reason}", flush=True)
             if slot.get("active"):
                 blocked_open.append(slot)
+            elif key in plan_open_ids:
+                reopen_stopped = True
         if left_page:
             open_farm_lists(page, fresh=True)
         for slot in blocked_open:

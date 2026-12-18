@@ -376,7 +376,7 @@ class RefusedShortfall(RoundCase):
         self.run_round(state=dict(state), now=NOW + 600)
         self.assertEqual(self.calls["open"], [])
         self.assertEqual(self.calls["clear"], [])
-        # After it: at most OPEN_PER_ROUND rows, each one cleared before it is switched on.
+        # After it: every row that fits, each one cleared before it is switched on.
         order = []
         module.send_clear_wave = lambda page, *, village_id, x, y, decide, dry_run=False: (
             order.append(("clear", x)) or self.calls["clear"].append((x, {})) or
@@ -388,7 +388,7 @@ class RefusedShortfall(RoundCase):
         state["planned_at"] = {"500": NOW - 2000}
         self.calls = {key: ([] if isinstance(value, list) else 0) for key, value in self.calls.items()}
         self.run_round(state=dict(state), now=NOW + 1300)
-        self.assertTrue(0 < len(self.calls["open"]) <= rules.OPEN_PER_ROUND)
+        self.assertGreater(len(self.calls["open"]), 2)
         cleared = [x for x, _ in self.calls["clear"]]
         for slot_id in self.calls["open"]:
             x = next(slot["x"] for slot in self.slots if slot["slot_id"] == slot_id)
@@ -491,3 +491,44 @@ class DrawnRowNames(unittest.TestCase):
         self.assertEqual(rules.classify_list(slots)[0], "farm")
         oasis = module.merge_visible_rows([], [{"list_id": 5, "x": 1, "y": 1, "slot_id": "3", "off": False, "oasis": True, "target_name": ""}])
         self.assertEqual(rules.classify_list(oasis)[0], "oasis")
+
+
+class ReopenByTroops(RoundCase):
+    """Reopening is limited by the troop plan and by the clearing waves, not by a per-round count."""
+
+    def setUp(self):
+        self.slots = [row(2, 10 + index, index) for index in range(2)]
+        self.slots += [row(2, 20 + index, 2 + index, active=False) for index in range(5)]
+        super().setUp()
+
+    def state_with_off_rows(self):
+        return {
+            "planned_at": {"500": NOW - 2000},
+            "closed": {rules.row_key(slot): {"reason": "plan", "at": NOW - 100} for slot in self.slots[2:]},
+        }
+
+    def clear_with(self, home_at):
+        def clear(page, *, village_id, x, y, decide, dry_run=False):
+            if dry_run:
+                self.calls["probe"].append(x)
+                return {"ok": True, "dry": True, "duration": self.probe_seconds, "tribe": 7}
+            decision = decide(7, home_at(len([c for c in self.calls["clear"] if not c[1].get("skip")])))
+            self.calls["clear"].append((x, decision))
+            if decision.get("skip"):
+                return {"ok": False, "reason": decision["skip"], "decision": decision, "tribe": 7}
+            return {"ok": True, "tribe": 7, "units": decision["units"], "decision": decision, "player": {"villages": {}}}
+        module.send_clear_wave = clear
+
+    def test_troops_allow_five_and_five_clearing_waves_open_five(self):
+        self.home = {"t4": 5000, "t5": 300, "t6": 300}
+        self.clear_with(lambda sent: {"t4": 5000 - 200 * sent, "t5": 300, "t6": 300})
+        self.run_round(state=self.state_with_off_rows())
+        self.assertEqual(len(self.calls["open"]), 5)
+
+    def test_clearing_reserve_allows_only_three_waves_so_three_open(self):
+        self.home = {"t4": 5000, "t5": 300, "t6": 300}
+        # After three waves the clearing cavalry left at home would fall under the reserve.
+        self.clear_with(lambda sent: {"t4": 5000 - 200 * sent if sent < 3 else 450, "t5": 300, "t6": 300})
+        self.run_round(state=self.state_with_off_rows())
+        self.assertEqual(len(self.calls["open"]), 3)
+        self.assertTrue(any(decision.get("skip") == "reserve" for _, decision in self.calls["clear"]))

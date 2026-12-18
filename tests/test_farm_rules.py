@@ -267,10 +267,10 @@ class TroopPlan(unittest.TestCase):
         self.assertEqual(len(plan["keep"]), 5)
         self.assertEqual(plan["open"], [])
 
-    def test_reopens_in_order_a_few_at_a_time(self):
+    def test_reopens_in_order_as_many_as_the_troops_allow(self):
         rows = self.rows([True, True, False, False, False, False])
         plan = rules.plan_village(rows, 7, {"t4": 200, "t5": 200, "t6": 200})
-        self.assertEqual([item["x"] for item in plan["open"]], [2, 3])
+        self.assertEqual([item["x"] for item in plan["open"]], [2, 3, 4, 5])
         self.assertEqual(plan["close"], [])
 
     def test_reopen_needs_margin(self):

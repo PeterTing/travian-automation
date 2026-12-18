@@ -38,7 +38,6 @@ GRACE_SLACK_SECONDS = 90
 # The follow-up wave must land at least this long after the clearing wave.
 FOLLOW_MARGIN_SECONDS = 30
 GRACE_MAX_SECONDS = 3 * 3600
-OPEN_PER_ROUND = 2
 REOPEN_HEADROOM = 0.05
 PLAN_INTERVAL_SECONDS = 20 * 60
 NOTE_KEEP_SECONDS = 7 * 24 * 3600
@@ -578,7 +577,7 @@ def plan_village(
     *,
     gap: float = PLAN_GAP_SECONDS,
     world_speed: float = 1.0,
-    open_limit: int = OPEN_PER_ROUND,
+    open_limit: int | None = None,
     artifact: float = 1.0,
     ts_level=0,
 ) -> dict:
@@ -589,6 +588,7 @@ def plan_village(
     Rows are added in order until one does not fit; that row and every row after it
     are over the limit and all of them close at once. Candidate rows need a 5% margin
     so a row is not opened and closed again on small changes; open_limit=0 opens none.
+    There is no per-round cap: every off row that fits the troops with the margin opens (open_limit=None).
     """
     plans = []
     for slot in rows:
@@ -622,10 +622,10 @@ def plan_village(
         else:
             over = True
             close.append(slot)
-    # Then off rows, in order, with a margin, a few per round. Stop at the first that does not fit.
+    # Then off rows, in order, with a margin, as many as fit. Stop at the first that does not fit.
     if not close:
         for slot, plan in plans:
-            if slot.get("active") or len(opened) >= open_limit:
+            if slot.get("active") or (open_limit is not None and len(opened) >= open_limit):
                 continue
             trial = add(used, plan)
             if not all(value <= total.get(key, 0) * (1.0 - REOPEN_HEADROOM) for key, value in trial.items()):

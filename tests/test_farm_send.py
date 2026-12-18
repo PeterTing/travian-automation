@@ -97,7 +97,14 @@ class PlanClosesEverything(unittest.TestCase):
         rows = [{"list_id": 1, "x": i, "y": 0, "order": i, "active": False, "troops": {"t5": 1}, "distance": 1.0}
                 for i in range(3)]
         self.assertEqual(rules.plan_village(rows, 7, {"t5": 50}, open_limit=0)["open"], [])
-        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 50})["open"]), 2)
+        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 50})["open"]), 3)
+
+    def test_plenty_of_troops_opens_more_than_two_rows_in_one_plan(self):
+        rows = [{"list_id": 1, "x": i, "y": 0, "order": i, "active": False, "troops": {"t5": 1}, "distance": 1.0}
+                for i in range(6)]
+        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 50})["open"]), 6)
+        # Only as many as the troops cover, with the 5% margin.
+        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 3})["open"]), 2)
 
 
 class SendClock(unittest.TestCase):
