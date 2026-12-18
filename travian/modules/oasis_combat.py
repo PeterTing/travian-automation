@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from html.parser import HTMLParser
 
 from travian.config import SERVER
@@ -547,24 +548,168 @@ def parse_smithy_html(html: str, tribe: int | None = None) -> dict:
 # ---------------------------------------------------------------- Playwright readers
 
 
-def read_oasis_animals(page, x: int, y: int) -> dict:
-    """Open position_details.php?x=&y= and read unoccupied oasis animals."""
-    url = position_link(SERVER, int(x), int(y))
+OASIS_READ_GAP_SECONDS = 1.0
+OASIS_RETRY_WAIT_MS = 1500
+OASIS_FAIL_DUMP = "/private/tmp/oasis-parse-fail.html"
+_last_oasis_read_at = 0.0
+
+_OASIS_WAIT_SELECTOR = (
+    "#troop_info, table.troop_info, #tileDetails #troop_info, .tileDetails #troop_info, "
+    "#content.positionDetails table#troop_info, #village_info"
+)
+_OASIS_SNAPSHOT_JS = r'''() => {
+    const roots = [];
+    for (const sel of ['#tileDetails', '.tileDetails', '#content.positionDetails', '#content']) {
+        for (const node of document.querySelectorAll(sel)) {
+            if (!roots.some((r) => r.contains(node))) roots.push(node);
+        }
+    }
+    const parts = roots.map((n) => n.outerHTML);
+    parts.push(document.documentElement ? document.documentElement.outerHTML : '');
+    const heads = [...document.querySelectorAll('h1, .titleInHeader, #dialogContent h1, .dialog h1')]
+        .map((n) => (n.textContent || '').trim()).filter(Boolean).slice(0, 8);
+    const cx = document.querySelector('.coordinateX');
+    const cy = document.querySelector('.coordinateY');
+    return {
+        url: location.href,
+        title: document.title || '',
+        headings: heads,
+        cx: cx ? (cx.textContent || '') : '',
+        cy: cy ? (cy.textContent || '') : '',
+        parts: parts,
+        html: parts.join('\n'),
+    };
+}'''
+
+_COORD_PAIR_RE = re.compile(
+    r"[\(（]\s*([\-−–—]?\s*\d+)\s*[|｜]\s*([\-−–—]?\s*\d+)\s*[\)）]"
+)
+
+
+def _coord_int(text: str) -> int | None:
+    cleaned = re.sub(r"[\s\u200e\u200f\u202a-\u202e\u2066-\u2069]", "", str(text or ""))
+    cleaned = cleaned.replace("−", "-").replace("–", "-").replace("—", "-")
     try:
-        _goto(page, url)
-        try:
-            page.locator("#tileDetails, #troop_info").first.wait_for(timeout=6_000)
-        except Exception:
-            pass
-        html = page.evaluate(
-            """() => {
-                const node = document.querySelector('#tileDetails') || document.body;
-                return node ? node.outerHTML : '';
-            }"""
-        ) or ""
-        return parse_oasis_details_html(str(html))
+        return int(cleaned)
+    except ValueError:
+        return None
+
+
+def oasis_page_coords(snapshot: dict) -> tuple[int, int] | None:
+    """Coordinates the oasis page shows, from .coordinateX/.coordinateY or a heading '(x|y)'."""
+    cx = _coord_int(snapshot.get("cx"))
+    cy = _coord_int(snapshot.get("cy"))
+    if cx is not None and cy is not None and (snapshot.get("cx") or "").strip() and (snapshot.get("cy") or "").strip():
+        return cx, cy
+    for heading in snapshot.get("headings") or []:
+        match = _COORD_PAIR_RE.search(str(heading))
+        if match:
+            hx, hy = _coord_int(match.group(1)), _coord_int(match.group(2))
+            if hx is not None and hy is not None:
+                return hx, hy
+    return None
+
+
+def _safe_url(url: str) -> str:
+    """Drop the host and anything but the path and x/y query, so logs carry no host."""
+    try:
+        from urllib.parse import urlsplit, parse_qsl, urlencode
+        parts = urlsplit(str(url or ""))
+        query = [(k, v) for k, v in parse_qsl(parts.query) if k in ("x", "y", "d", "gid", "id")]
+        return parts.path + ("?" + urlencode(query) if query else "")
+    except Exception:
+        return ""
+
+
+def _save_oasis_fail(snapshot: dict, x: int, y: int, reason: str) -> None:
+    try:
+        html = str(snapshot.get("html") or "")
+        html = re.sub(r"<script\b[^>]*>.*?<\/script>", "", html, flags=re.I | re.S)
+        html = re.sub(r"<input\b[^>]*type=[\"']?hidden[^>]*>", "", html, flags=re.I)
+        html = re.sub(r"(checksum|token|csrf|password|cookie)[^\"'\s>]*[\"']?\s*[:=]\s*[\"']?[^\"'\s>&]+", r"\1=<redacted>", html, flags=re.I)
+        header = (
+            f"<!-- oasis parse fail {time.strftime('%Y-%m-%d %H:%M:%S')} target={int(x)}|{int(y)} "
+            f"reason={reason} url={_safe_url(snapshot.get('url'))} title={str(snapshot.get('title') or '')[:120]} "
+            f"headings={[str(h)[:80] for h in (snapshot.get('headings') or [])]} -->\n"
+        )
+        budget = 20_000 - len(header.encode("utf-8"))
+        body = html.encode("utf-8")[:max(0, budget)].decode("utf-8", errors="ignore")
+        with open(OASIS_FAIL_DUMP, "w", encoding="utf-8") as handle:
+            handle.write(header + body)
     except Exception as error:
-        return {"status": "unreadable", "reason": f"{type(error).__name__}: {error}"[:120], "animals": {}}
+        print(f"farm clear oasis dump failed: {type(error).__name__}", flush=True)
+
+
+def _read_oasis_once(page, url: str, x: int, y: int, wait_until: str) -> tuple[dict, dict]:
+    page.goto(url, wait_until=wait_until)
+    try:
+        page.wait_for_selector(_OASIS_WAIT_SELECTOR, timeout=8_000)
+    except Exception:
+        pass
+    snapshot = page.evaluate(_OASIS_SNAPSHOT_JS) or {}
+    parsed = {"status": "unreadable", "reason": "empty html", "animals": {}}
+    candidates = snapshot.get("parts")
+    if not isinstance(candidates, list):
+        candidates = [str(snapshot.get("html") or "")]
+    for candidate in candidates:
+        attempt = parse_oasis_details_html(str(candidate or ""))
+        if attempt.get("status") in ("ok", "occupied"):
+            parsed = attempt
+            break
+        if parsed.get("reason") == "empty html":
+            parsed = attempt
+    shown = oasis_page_coords(snapshot)
+    parsed["shown"] = shown
+    if shown is not None and shown != (int(x), int(y)):
+        return {"status": "unreadable", "reason": f"stale page shows {shown[0]}|{shown[1]}", "animals": {}, "shown": shown}, snapshot
+    return parsed, snapshot
+
+
+def read_oasis_animals(page, x: int, y: int) -> dict:
+    """Open position_details.php?x=&y= and read unoccupied oasis animals.
+
+    Waits for the troop table, checks the page shows the target coordinates, and
+    retries once with a fresh load. A failure after the retry saves a scrubbed
+    HTML snippet to OASIS_FAIL_DUMP.
+    """
+    global _last_oasis_read_at
+    x, y = int(x), int(y)
+    url = f"{SERVER.rstrip('/')}/position_details.php?x={x}&y={y}"
+    gap = OASIS_READ_GAP_SECONDS - (time.monotonic() - _last_oasis_read_at)
+    if _last_oasis_read_at and gap > 0:
+        try:
+            page.wait_for_timeout(int(gap * 1000))
+        except Exception:
+            time.sleep(gap)
+    attempts = []
+    snapshot: dict = {}
+    parsed: dict = {"status": "unreadable", "reason": "not read", "animals": {}}
+    try:
+        for index, wait_until in enumerate(("domcontentloaded", "load")):
+            if index:
+                try:
+                    page.wait_for_timeout(OASIS_RETRY_WAIT_MS)
+                except Exception:
+                    time.sleep(OASIS_RETRY_WAIT_MS / 1000)
+            try:
+                parsed, snapshot = _read_oasis_once(page, url, x, y, wait_until)
+            except Exception as error:
+                parsed, snapshot = {"status": "unreadable", "reason": f"{type(error).__name__}: {error}"[:120], "animals": {}}, snapshot
+            attempts.append(str(parsed.get("reason") or parsed.get("status")))
+            if parsed.get("status") in ("ok", "occupied"):
+                if index:
+                    print(f"farm clear oasis read retry ok {x}|{y} first={attempts[0]}", flush=True)
+                return parsed
+    finally:
+        _last_oasis_read_at = time.monotonic()
+    reason = str(parsed.get("reason") or "unreadable")
+    print(
+        f"farm clear oasis read failed {x}|{y} attempts={attempts} url={_safe_url(snapshot.get('url'))} "
+        f"title={str(snapshot.get('title') or '')[:80]!r} headings={[str(h)[:60] for h in (snapshot.get('headings') or [])]}",
+        flush=True,
+    )
+    _save_oasis_fail(snapshot, x, y, reason)
+    return {"status": "unreadable", "reason": reason, "animals": {}}
 
 
 def read_smithy_levels(page, village_id, tribe: int | None = None) -> dict:

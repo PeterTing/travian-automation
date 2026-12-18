@@ -201,3 +201,114 @@ class SmithyHTMLParserAndCacheTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _FakeOasisPage:
+    """Serves one snapshot per goto; records waits and navigations."""
+
+    def __init__(self, snapshots):
+        self.snapshots = list(snapshots)
+        self.gotos = []
+        self.waits = []
+        self.current = {}
+
+    def goto(self, url, wait_until=None):
+        self.gotos.append((url, wait_until))
+        self.current = self.snapshots.pop(0) if self.snapshots else {}
+
+    def wait_for_selector(self, selector, timeout=None):
+        if not self.current.get("has_troops", True):
+            raise TimeoutError("missing")
+
+    def wait_for_timeout(self, ms):
+        self.waits.append(ms)
+
+    def evaluate(self, js):
+        return dict(self.current)
+
+
+def _snap(x, y, animals_html, has_troops=True):
+    html = (
+        f'<div id="tileDetails" class="oasis"><h1>未佔領的綠洲 ({x}|{y})</h1>{animals_html}</div>'
+    )
+    return {
+        "url": f"https://example.test/position_details.php?x={x}&y={y}",
+        "title": "Travian",
+        "headings": [f"未佔領的綠洲 ({x}|{y})"],
+        "cx": "",
+        "cy": "",
+        "parts": [html],
+        "html": html,
+        "has_troops": has_troops,
+    }
+
+
+_RATS = '<table id="troop_info"><tr><td><img class="unit u31"></td><td class="val">7</td><td>老鼠</td></tr></table>'
+_BLANK = "<div>farm list</div>"
+
+
+class OasisReadRetry(unittest.TestCase):
+    def setUp(self):
+        oc._last_oasis_read_at = 0.0
+        import tempfile, os
+        self.dump = os.path.join(tempfile.gettempdir(), "oasis-fix-test-fail.html")
+        self.saved_dump = oc.OASIS_FAIL_DUMP
+        oc.OASIS_FAIL_DUMP = self.dump
+
+    def tearDown(self):
+        oc.OASIS_FAIL_DUMP = self.saved_dump
+
+    def test_second_read_retries_after_blank_page_and_succeeds(self):
+        page = _FakeOasisPage([
+            _snap(-140, 145, _RATS),
+            _snap(-146, 156, _BLANK, has_troops=False),
+            _snap(-146, 156, _RATS),
+        ])
+        first = oc.read_oasis_animals(page, -140, 145)
+        second = oc.read_oasis_animals(page, -146, 156)
+        self.assertEqual(first["animals"], {"rat": 7})
+        self.assertEqual(second["status"], "ok")
+        self.assertEqual(second["animals"], {"rat": 7})
+        self.assertEqual([w for _, w in page.gotos], ["domcontentloaded", "domcontentloaded", "load"])
+        self.assertTrue(all("position_details.php?x=" in url for url, _ in page.gotos))
+        self.assertIn("x=-146&y=156", page.gotos[-1][0])
+        # Polite gap before the second oasis read.
+        self.assertTrue(any(ms > 0 for ms in page.waits))
+
+    def test_stale_previous_oasis_is_rejected_then_retried(self):
+        page = _FakeOasisPage([
+            _snap(-140, 145, _RATS),  # stale: previous oasis still shown
+            _snap(-146, 156, _RATS),
+        ])
+        result = oc.read_oasis_animals(page, -146, 156)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(len(page.gotos), 2)
+
+    def test_failure_after_retry_saves_scrubbed_dump(self):
+        import os
+        if os.path.exists(self.dump):
+            os.remove(self.dump)
+        bad = _snap(-146, 156, _BLANK + '<script>var token="abc"</script><input type="hidden" name="checksum" value="zzz">', has_troops=False)
+        page = _FakeOasisPage([bad, dict(bad)])
+        result = oc.read_oasis_animals(page, -146, 156)
+        self.assertEqual(result["status"], "unreadable")
+        self.assertEqual(len(page.gotos), 2)
+        with open(self.dump, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("target=-146|156", text)
+        self.assertIn("url=/position_details.php?x=-146&y=156", text)
+        self.assertNotIn("example.test", text)
+        self.assertNotIn("abc", text)
+        self.assertNotIn("zzz", text)
+        self.assertLessEqual(len(text.encode("utf-8")), 20_000)
+
+    def test_coordinate_sources(self):
+        self.assertEqual(oc.oasis_page_coords({"headings": ["未佔領的綠洲 (\u2212140|145)"]}), (-140, 145))
+        self.assertEqual(oc.oasis_page_coords({"cx": "\u200e-5\u200e", "cy": "12"}), (-5, 12))
+        self.assertIsNone(oc.oasis_page_coords({"headings": ["羊單"]}))
+
+    def test_troop_table_outside_tile_details_is_found_in_full_page(self):
+        snap = _snap(3, 4, _BLANK)
+        snap["parts"] = [snap["parts"][0], '<html><body><div class="dialog">' + _RATS + "</div><h1>未佔領的綠洲 (3|4)</h1></body></html>"]
+        page = _FakeOasisPage([snap])
+        self.assertEqual(oc.read_oasis_animals(page, 3, 4)["animals"], {"rat": 7})
