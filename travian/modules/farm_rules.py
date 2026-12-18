@@ -121,7 +121,7 @@ def normalize_rules(raw: dict | None) -> dict:
     state = {}
     for name in (
         "row_sent", "row_target", "grace", "closed", "ownership", "notified", "alerted", "planned_at", "speed",
-        "follow_after", "refused_rows", "close_retry", "reopen_after",
+        "follow_after", "refused_rows", "close_retry", "reopen_after", "plan_total", "open_pending",
     ):
         value = raw.get(name)
         state[name] = dict(value) if isinstance(value, dict) else {}
@@ -318,6 +318,62 @@ def rainbow_units(tribe, rows: list) -> list[str]:
     return found
 
 
+CLEAR_DEMAND_BUFFER = 1.10
+CLEAR_STEADY_MARGIN = 0.05
+CLEAR_SEND_ROUND_SECONDS = 600.0
+REOPEN_RETRY_SECONDS = 5 * 60
+
+
+def clear_demand(
+    tribe,
+    oasis_rows: list,
+    farm_rows: list,
+    clear_round_trip: float | None,
+    *,
+    gap: float = PLAN_GAP_SECONDS,
+    world_speed: float = 1.0,
+    artifact: float = 1.0,
+    ts_level=0,
+) -> dict:
+    """What the open rows of one village need, for the clearing-wave reserve.
+
+    steady: troops tied up to keep every open row (and rows reopened this round) sending.
+    window: troops the open rows send while the clearing wave is away, at least one full send round.
+    """
+    steady: dict[str, int] = {}
+    window: dict[str, int] = {}
+    span = max(float(clear_round_trip or 0.0), CLEAR_SEND_ROUND_SECONDS)
+
+    def add(target: dict, troops: dict, times: int) -> None:
+        for key, value in (troops or {}).items():
+            value = int(value or 0)
+            if value > 0:
+                target[key] = target.get(key, 0) + value * times
+
+    for slot in oasis_rows:
+        plan = row_plan_need(slot, tribe, gap, world_speed, artifact, ts_level)
+        troops = {key: int(value or 0) for key, value in (slot.get("troops") or {}).items()}
+        if plan is not None:
+            add(steady, plan["need"], 1)
+            sends = max(1, min(math.ceil(span / CLEAR_SEND_ROUND_SECONDS), math.ceil(plan["trip"] / CLEAR_SEND_ROUND_SECONDS)))
+        else:
+            add(steady, troops, 1)
+            sends = max(1, math.ceil(span / CLEAR_SEND_ROUND_SECONDS))
+        add(window, troops, sends)
+    for slot in farm_rows:
+        troops = {key: int(value or 0) for key, value in (slot.get("troops") or {}).items()}
+        trip = round_trip_seconds(slot.get("distance"), tribe, troops, world_speed, artifact, ts_level)
+        if trip is None:
+            add(steady, troops, 1)
+            sends = 1
+        else:
+            waves = math.floor(trip / gap) + 1
+            add(steady, troops, waves)
+            sends = max(1, math.ceil(span / CLEAR_SEND_ROUND_SECONDS))
+        add(window, troops, sends)
+    return {"steady": steady, "window": window}
+
+
 def clear_wave(
     tribe,
     row_troops: dict,
@@ -325,13 +381,17 @@ def clear_wave(
     rainbow: list[str],
     pending_need: dict | None = None,
     count: int = CLEAR_COUNT,
+    demand: dict | None = None,
 ) -> dict:
     """What to send to clear one row, or why not.
 
     Returns {"units": {...}, "reserve": n, "slowest": unit} or {"skip": reason, ...}.
-    The clearing cavalry left at home after the wave must be at least the smallest
-    home count among the other cavalry the rainbow uses, and home must still hold
-    the follow-up wave for this row plus rows already queued this round.
+    The reserve comes from the real farm demand, not from idle troops of other types:
+    after the wave, home must still cover what the open rows send while the wave is away
+    (demand_reserve), and the village total minus the clearing waves out must cover the
+    steady need of every open row (steady_cap). Home must also hold the follow-up wave
+    for this row plus rows already queued this round.
+    Without demand (unknown village), only the follow-up check applies.
     """
     unit = CLEAR_UNIT.get(tribe)
     if not unit:
@@ -348,15 +408,29 @@ def clear_wave(
     after = dict(home)
     for key, value in units.items():
         after[key] = after.get(key, 0) - value
-    others = [key for key in rainbow if key != unit]
-    reserve = min((after.get(key, 0) for key in others), default=0)
-    if after.get(unit, 0) < reserve:
-        return {
-            "skip": "reserve",
-            "unit": unit,
-            "left": after.get(unit, 0),
-            "reserve": reserve,
-        }
+    checked = [key for key in units]
+    reserve = 0
+    if demand:
+        window = demand.get("window") or {}
+        pending = pending_need or {}
+        needs = {}
+        for key in checked:
+            base = int(window.get(key, 0)) + int(pending.get(key, 0)) + int((row_troops or {}).get(key, 0) or 0)
+            needs[key] = math.ceil(base * CLEAR_DEMAND_BUFFER)
+        reserve = needs.get(unit, 0)
+        short = [key for key in checked if after.get(key, 0) < needs[key]]
+        if short:
+            key = short[0]
+            return {"skip": "demand_reserve", "unit": key, "left": after.get(key, 0), "need": needs[key], "reserve": needs[key]}
+        total = demand.get("total")
+        if total:
+            steady = demand.get("steady") or {}
+            out = demand.get("clearing_out") or {}
+            for key in checked:
+                have = int(total.get(key, 0)) - int(out.get(key, 0)) - units.get(key, 0)
+                need = math.ceil(int(steady.get(key, 0)) * (1.0 + CLEAR_STEADY_MARGIN))
+                if have < need:
+                    return {"skip": "steady_cap", "unit": key, "left": have, "need": need, "reserve": reserve}
     need = dict(pending_need or {})
     for key, value in (row_troops or {}).items():
         need[key] = need.get(key, 0) + int(value or 0)

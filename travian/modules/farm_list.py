@@ -13,6 +13,8 @@ from travian.modules.farm_rules import (
     CLEAR_UNIT,
     COLOR_LABEL,
     PLAN_INTERVAL_SECONDS,
+    REOPEN_RETRY_SECONDS,
+    clear_demand,
     SPEED_MAX_AGE_SECONDS,
     TOURNAMENT_FREE_FIELDS,
     TOURNAMENT_LEVEL_MAX_AGE_SECONDS,
@@ -20,6 +22,7 @@ from travian.modules.farm_rules import (
     classify_list,
     clear_wave,
     clear_wave_speed,
+    slowest_cavalry,
     follow_delay_until,
     farm_row_action,
     measured_speed_factor,
@@ -1228,6 +1231,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
 
     plans: dict[str, dict | None] = {}
     pending_need: dict[str, dict] = {}
+    pending_clear: dict[str, dict] = {}
     clear_legs: dict[str, tuple[float, float | None]] = {}
     skipped = []
     closed_now: set[str] = set()
@@ -1312,11 +1316,15 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         village_lists = {str(slot["list_id"]) for slot in rows}
         list_marks = [marks_now[f"list:{lid}"] for lid in sorted(village_lists) if f"list:{lid}" in marks_now]
         refused_here = any(row_key(slot) in marks_now for slot in rows) or bool(list_marks)
-        if (
-            not startup
-            and not refused_here
-            and now - float(state["planned_at"].get(village_key) or 0) < PLAN_INTERVAL_SECONDS
-        ):
+        since_plan = now - float(state["planned_at"].get(village_key) or 0)
+        cooling = float((state.get("reopen_after") or {}).get(village_key) or 0) > now
+        # Not cooling, and closable oasis rows are still waiting to reopen: look again every 5 minutes.
+        retry_soon = (
+            not cooling
+            and bool((state.get("open_pending") or {}).get(village_key))
+            and since_plan >= REOPEN_RETRY_SECONDS
+        )
+        if not startup and not refused_here and since_plan < PLAN_INTERVAL_SECONDS and not retry_soon:
             return None
         lane.yield_to_send()
         learned = learn_village(page, village_id)
@@ -1343,6 +1351,13 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         if plan.get("unread"):
             alerts.every("plan_unread", village_key, f"{village_name(village_key)}：有列讀不到兵數或距離，暫不規劃")
             return None
+        state.setdefault("plan_total", {})[village_key] = dict(plan.get("total") or {})
+        state.setdefault("open_pending", {})[village_key] = len(plan.get("open") or [])
+        if plan.get("close"):
+            # Troops were short: no reopening for 20 minutes.
+            state.setdefault("reopen_after", {})[village_key] = max(
+                float((state.get("reopen_after") or {}).get(village_key) or 0), now + PLAN_INTERVAL_SECONDS
+            )
         last = plan.get("last") or {}
         print(
             f"farm plan village={village_key} startup={startup} rows={len(rows)} keep={len(plan['keep'])} "
@@ -1542,6 +1557,15 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         opened, blocked_open = [], []
         left_page = False
         plan_open_ids = {row_key(item) for item in plan_open}
+        farm_rows_here = [
+            slot
+            for other_id in page_order
+            if kinds.get(other_id) == "farm" and str((info.get(other_id) or {}).get("village_id") or "") == village_key
+            for slot in by_list.get(other_id, [])
+            if slot.get("active")
+        ]
+        speed_factor, speed_level = speed_inputs(state, village_key, now)
+        clearing_out: dict[str, int] = pending_clear.setdefault(village_key, {})
         reopen_stopped = False
         for slot in to_clear:
             if reopen_stopped and row_key(slot) in plan_open_ids:
@@ -1558,7 +1582,27 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
 
                 def decide(form_tribe, home, slot=slot, bag=bag):
                     rainbow = rainbow_units(form_tribe, village_rows or [slot])
-                    return clear_wave(form_tribe, slot.get("troops") or {}, home, rainbow, bag, int(patrol_state.get("count") or CLEAR_COUNT))
+                    count = int(patrol_state.get("count") or CLEAR_COUNT)
+                    units_guess = {CLEAR_UNIT.get(form_tribe) or "t4": count}
+                    slow = slowest_cavalry(form_tribe, slot.get("troops") or {})
+                    if slow and slow != CLEAR_UNIT.get(form_tribe):
+                        units_guess[slow] = 1
+                    leg = one_way_seconds(
+                        slot.get("distance"), clear_wave_speed(form_tribe, units_guess), world_speed, speed_factor, speed_level
+                    )
+                    open_oasis = [item for item in village_rows if item.get("active")]
+                    seen = {row_key(item) for item in open_oasis}
+                    # Rows reopened earlier in this round count too.
+                    open_oasis += [item for item in opened if not item.get("active") and row_key(item) not in seen]
+                    if not slot.get("active"):
+                        open_oasis = open_oasis + [slot]
+                    demand = clear_demand(
+                        form_tribe, open_oasis, farm_rows_here, None if leg is None else 2 * leg,
+                        world_speed=world_speed, artifact=speed_factor, ts_level=speed_level,
+                    )
+                    demand["total"] = (state.get("plan_total") or {}).get(village_key) or None
+                    demand["clearing_out"] = dict(clearing_out)
+                    return clear_wave(form_tribe, slot.get("troops") or {}, home, rainbow, bag, count, demand)
 
                 lane.yield_to_send()
                 result = send_clear_wave(page, village_id=village_id, x=int(slot["x"]), y=int(slot["y"]), decide=decide)
@@ -1571,6 +1615,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     bag[unit] = bag.get(unit, 0) + int(value or 0)
                 opened.append(slot)
                 stats["cleared"] += 1
+                for unit_key, unit_value in (result.get("units") or {}).items():
+                    clearing_out[unit_key] = clearing_out.get(unit_key, 0) + int(unit_value or 0)
                 units = result.get("units") or {}
                 tribe = result.get("tribe") or tribe
                 departed = time.time()
@@ -1595,7 +1641,14 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             if decision.get("slowest"):
                 text += f"（{unit_label(result.get('tribe') or tribe, decision['slowest'])}）"
             alerts.every("clear_blocked", f"{key}:{reason}", f"{_describe(farm_list, slot)}：{text}")
-            print(f"farm clear skipped {farm_list.get('name')} {slot['x']}|{slot['y']} {reason}", flush=True)
+            detail = ""
+            if decision.get("left") is not None:
+                detail = f" left={decision.get('left')} need={decision.get('need')}"
+            print(
+                f"farm clear skipped {farm_list.get('name')} {slot['x']}|{slot['y']} {reason}{detail}"
+                f" reserve={decision.get('reserve')}",
+                flush=True,
+            )
             if slot.get("active"):
                 blocked_open.append(slot)
             elif key in plan_open_ids:
@@ -1606,6 +1659,10 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             # An open red row that cannot be cleared would lose the next wave. Switch it off for now.
             close_row(farm_list, slot, "no_clear", None)
         plan_open_keys = {row_key(item) for item in plan_open}
+        reopened_here = {row_key(slot) for slot in opened if not slot.get("active")}
+        if plan_open:
+            left = len([slot for slot in plan_open if row_key(slot) not in reopened_here])
+            state.setdefault("open_pending", {})[village_key] = left
         for slot in opened:
             key = row_key(slot)
             if not slot.get("active"):

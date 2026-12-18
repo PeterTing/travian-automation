@@ -528,7 +528,28 @@ class ReopenByTroops(RoundCase):
     def test_clearing_reserve_allows_only_three_waves_so_three_open(self):
         self.home = {"t4": 5000, "t5": 300, "t6": 300}
         # After three waves the clearing cavalry left at home would fall under the reserve.
-        self.clear_with(lambda sent: {"t4": 5000 - 200 * sent if sent < 3 else 450, "t5": 300, "t6": 300})
+        self.clear_with(lambda sent: {"t4": 5000 - 200 * sent if sent < 3 else 150, "t5": 300, "t6": 300})
         self.run_round(state=self.state_with_off_rows())
         self.assertEqual(len(self.calls["open"]), 3)
-        self.assertTrue(any(decision.get("skip") == "reserve" for _, decision in self.calls["clear"]))
+        self.assertTrue(any(decision.get("skip") in {"reserve", "short_clear", "demand_reserve"} for _, decision in self.calls["clear"]))
+
+class ReopenCadence(ReopenByTroops):
+    def waiting(self, **extra):
+        state = self.state_with_off_rows()
+        state["planned_at"] = {"500": NOW - 400}
+        state["open_pending"] = {"500": 3}
+        state.update(extra)
+        return state
+
+    def test_pending_reopen_is_planned_again_after_five_minutes(self):
+        self.run_round(state=self.waiting(), now=NOW)
+        self.assertEqual(float(self.saved_state["planned_at"]["500"]), NOW)
+
+    def test_without_pending_reopen_the_plan_waits_twenty_minutes(self):
+        self.run_round(state=self.waiting(open_pending={"500": 0}), now=NOW)
+        self.assertEqual(float(self.saved_state["planned_at"]["500"]), NOW - 400)
+
+    def test_cooldown_after_refusal_still_holds_twenty_minutes(self):
+        self.run_round(state=self.waiting(reopen_after={"500": NOW + 600}), now=NOW)
+        self.assertEqual(float(self.saved_state["planned_at"]["500"]), NOW - 400)
+        self.assertEqual(self.calls["open"], [])

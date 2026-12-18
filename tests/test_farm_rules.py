@@ -194,21 +194,10 @@ class ClearWave(unittest.TestCase):
         self.assertEqual(wave["slowest"], "t1")
         wave = rules.clear_wave(2, {"t1": 1, "t5": 1, "t6": 1}, home, ["t5", "t6"])
         self.assertEqual(wave["units"], {"t1": 200})
-        # Reserve still counts the Clubswingers left against the other rainbow cavalry.
-        self.assertEqual(wave["reserve"], 50)
         # A row without Clubswingers keeps 200 Clubswingers plus one slowest cavalry.
         self.assertEqual(rules.clear_wave(2, {"t5": 1, "t6": 1}, home, ["t5", "t6"])["units"], {"t1": 200, "t6": 1})
         # Other tribes unchanged.
         self.assertEqual(rules.clear_wave(7, {"t4": 1, "t6": 1}, {"t4": 900, "t6": 40}, ["t4", "t6"])["units"], {"t4": 200, "t6": 1})
-
-    def test_teuton_reserve_counts_clubswingers_left_at_home(self):
-        row = {"t5": 1, "t6": 1}
-        # 260 - 200 = 60 clubswingers left; other rainbow cavalry at home t5 50, t6 50 - 1 = 49: ok.
-        ok = rules.clear_wave(2, row, {"t1": 260, "t5": 50, "t6": 50}, ["t5", "t6"])
-        self.assertEqual(ok["units"], {"t1": 200, "t6": 1})
-        # 240 - 200 = 40 left, below 49: skipped.
-        short = rules.clear_wave(2, row, {"t1": 240, "t5": 50, "t6": 50}, ["t5", "t6"])
-        self.assertEqual(short["skip"], "reserve")
 
     def test_follow_up_waits_when_it_would_land_before_the_clearing_wave(self):
         # Teuton row of cavalry (9-10 fields/h) follows a Clubswinger wave (7): faster, so it waits.
@@ -224,16 +213,6 @@ class ClearWave(unittest.TestCase):
     def test_missing_slowest(self):
         wave = rules.clear_wave(7, {"t4": 1, "t6": 1}, {"t4": 900, "t6": 0}, ["t4", "t6"])
         self.assertEqual(wave["skip"], "missing_slowest")
-
-    def test_reserve_matches_smallest_other_rainbow_cavalry(self):
-        troops = {"t4": 1, "t5": 1, "t6": 1}
-        # 250 - 200 = 50 left; other rainbow cavalry at home: t5 60, t6 80-1 → reserve 60.
-        short = rules.clear_wave(7, troops, {"t4": 250, "t5": 60, "t6": 80}, ["t4", "t5", "t6"])
-        self.assertEqual(short["skip"], "reserve")
-        self.assertEqual(short["reserve"], 60)
-        enough = rules.clear_wave(7, troops, {"t4": 260, "t5": 60, "t6": 80}, ["t4", "t5", "t6"])
-        self.assertEqual(enough["units"], {"t4": 200, "t6": 1})
-        self.assertEqual(enough["reserve"], 60)
 
     def test_follow_wave_must_fit(self):
         wave = rules.clear_wave(7, {"t4": 5, "t6": 5}, {"t4": 205, "t6": 3}, ["t4", "t6"])
@@ -399,3 +378,50 @@ class Deactivate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClearDemandReserve(unittest.TestCase):
+    """The clearing reserve follows the real farm demand, not idle troops of other types."""
+
+    def oasis(self, n, troops=None):
+        return [{"list_id": 1, "x": i, "y": 0, "active": True, "troops": troops or {"t4": 1, "t5": 1, "t6": 1}, "distance": 3.0}
+                for i in range(n)]
+
+    def test_village_08_idle_t5_t6_do_not_lock_clearing_waves(self):
+        # 08: only a few oasis rows open, t5 ~1684 and t6 ~1640 idle at home, t4 ~1900.
+        rows = self.oasis(8)
+        demand = rules.clear_demand(7, rows, [], 2 * 1100)
+        demand["total"] = {"t4": 1900, "t5": 1684, "t6": 1640}
+        home = {"t4": 1900, "t5": 1684, "t6": 1640}
+        sent = 0
+        for _ in range(6):
+            wave = rules.clear_wave(7, {"t4": 1, "t5": 1, "t6": 1}, home, ["t4", "t5", "t6"], demand=demand)
+            if wave.get("skip"):
+                break
+            sent += 1
+            home = dict(home, t4=home["t4"] - 200, t6=home["t6"] - 1)
+        self.assertGreaterEqual(sent, 5)
+        self.assertLess(wave.get("reserve", 0), 1617)
+
+    def test_high_load_stops_before_open_rows_run_short(self):
+        rows = self.oasis(40, {"t4": 20, "t5": 1, "t6": 1})
+        farm = [{"list_id": 2, "x": 1, "y": 1, "active": True, "troops": {"t4": 300}, "distance": 5.0}]
+        demand = rules.clear_demand(7, rows, farm, 1200)
+        wave = rules.clear_wave(7, {"t4": 20}, {"t4": 900, "t5": 900, "t6": 900}, ["t4"], demand=demand)
+        self.assertEqual(wave["skip"], "demand_reserve")
+        self.assertIn("left", wave)
+        self.assertIn("need", wave)
+
+    def test_steady_cap_stops_even_when_home_has_troops_now(self):
+        rows = self.oasis(30, {"t4": 10, "t5": 1, "t6": 1})
+        demand = rules.clear_demand(7, rows, [], 600)
+        demand["window"] = {"t4": 0}
+        demand["total"] = {"t4": 1500}
+        demand["clearing_out"] = {"t4": 400}
+        wave = rules.clear_wave(7, {"t4": 10}, {"t4": 1400, "t5": 900, "t6": 900}, ["t4"], demand=demand)
+        self.assertEqual(wave["skip"], "steady_cap")
+
+    def test_teuton_clubswinger_wave_still_200(self):
+        demand = rules.clear_demand(2, self.oasis(3, {"t1": 1, "t6": 1}), [], 900)
+        wave = rules.clear_wave(2, {"t1": 1, "t6": 1}, {"t1": 900, "t6": 300}, ["t6"], demand=demand)
+        self.assertEqual(wave["units"], {"t1": 200})
