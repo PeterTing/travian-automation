@@ -428,3 +428,39 @@ class StartupDoesNotHoldSends(StartupCheck):
         module.deactivate_slot = close
         self.run_round(startup=True)
         self.assertTrue(seen and all(seen))
+
+
+class ClosedRowsAndSwordNotices(RoundCase):
+    def test_closed_rows_are_not_reported_overdue(self):
+        late = row(1, 5, 0, name="v")
+        state = rules.normalize_rules({})
+        key = rules.row_key(late)
+        state["row_sent"][key] = NOW - 900
+        self.assertEqual([rules.row_key(s) for s, _ in rules.overdue_rows([late], state, NOW)], [key])
+        state["closed"][key] = {"reason": "sword", "at": NOW - 100}
+        self.assertEqual(rules.overdue_rows([late], state, NOW), [])
+
+    def test_same_sword_report_in_clock_form_is_not_notified_again(self):
+        state = rules.normalize_rules({})
+        rules.sword_event_mark(state, "sword", "1:2:0", 1797500000, NOW)
+        self.assertTrue(rules.sword_event_seen(state, "sword", "1:2:0", "07:32:23"))
+        self.assertTrue(rules.sword_event_seen(state, "sword", "1:2:0", 1797500000))
+        self.assertTrue(rules.sword_event_seen(state, "sword", "1:2:0", ""))
+        # A different unix report time on the same row is a new event.
+        self.assertFalse(rules.sword_event_seen(state, "sword", "1:2:0", 1797503600))
+        self.assertFalse(rules.sword_event_seen(state, "sword", "1:9:0", 1797500000))
+
+    def test_yellow_row_notifies_once_across_rounds(self):
+        self.slots = [
+            row(1, 1, 0, name="PFirst's village"),
+            dict(row(1, 2, 1, icon="1", name="WoodWarrior's village", raid_at=NOW - 300),
+                 raid_class="lastRaidState attack_won_withLosses_small"),
+        ]
+        self.lists = [{"id": 1, "name": "dead", "village_id": 500, "village": "09-3C"}]
+        first = self.run_round()
+        self.assertIn("黃/紅劍", first.get("alert_text") or "")
+        state = dict(self.saved_state)
+        # Next round the same report is read as a clock time from the drawn row.
+        self.slots[1]["raid_at"] = "07:32:23"
+        second = self.run_round(state=state, now=NOW + 60)
+        self.assertNotIn("黃/紅劍", second.get("alert_text") or "")

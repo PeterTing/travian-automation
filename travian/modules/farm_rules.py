@@ -650,6 +650,9 @@ def overdue_rows(rows: list, state: dict, now: float) -> list[tuple[dict, float]
     for slot in rows:
         if not slot.get("active"):
             continue
+        # A row the bot closed (sword, plan) is not due, even if the page still shows it on.
+        if row_key(slot) in (state.get("closed") or {}):
+            continue
         sent = state["row_sent"].get(row_key(slot))
         if sent is None:
             continue
@@ -657,6 +660,45 @@ def overdue_rows(rows: list, state: dict, now: float) -> list[tuple[dict, float]
         if age > ROW_LIMIT_SECONDS:
             late.append((slot, age))
     return late
+
+
+def sword_event_seen(state: dict, kind: str, key: str, raid_at) -> bool:
+    """Has this sword event been notified? One notice per row and report.
+
+    The report time is read as a unix time from the page data, or as HH:MM:SS from the drawn
+    row when the list is expanded. The same report can therefore show up in both forms, which
+    used to look like a new event and notify again. Either form matching counts as seen.
+    """
+    prefix = f"{kind}:{key}:"
+    stamp = _stamp_text(raid_at)
+    seen = [mark[len(prefix):] for mark in state["notified"] if mark.startswith(prefix)]
+    if not seen:
+        return False
+    if stamp in seen:
+        return True
+    # Mixed forms (unix vs clock) for the same row: treat as the same report unless both are
+    # unix times and differ.
+    if stamp.isdigit():
+        # A unix time not seen before is a new report.
+        return not any(item.isdigit() for item in seen)
+    if stamp and all(not item.isdigit() for item in seen):
+        # Clock times only: a different clock is a different report.
+        return False
+    # One side is a clock and the other unix: the same report read two ways.
+    return True
+
+
+def sword_event_mark(state: dict, kind: str, key: str, raid_at, now: float) -> None:
+    state["notified"][f"{kind}:{key}:{_stamp_text(raid_at)}"] = now
+
+
+def _stamp_text(raid_at) -> str:
+    text = str(raid_at or "").strip()
+    try:
+        number = float(text)
+    except ValueError:
+        return text
+    return str(int(number)) if number > 1_000_000_000 else text
 
 
 def record_row_sends(state: dict, list_id, arrivals: list, sent_at: float, rows: list) -> list[dict]:

@@ -41,6 +41,8 @@ from travian.modules.farm_rules import (
     remember_speed,
     row_key,
     slot_color,
+    sword_event_mark,
+    sword_event_seen,
     slowest_speed,
     speed_inputs,
     start_grace,
@@ -1380,7 +1382,9 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         state["grace"].pop(key, None)
         if kind:
             note = "（本來就關著）" if outcome == "already" else ""
-            alerts.once(kind, f"{key}:{slot.get('raid_at') or ''}", text + note)
+            if not sword_event_seen(state, kind, key, slot.get("raid_at")):
+                alerts.once(kind, f"{key}:{slot.get('raid_at') or ''}", text + note)
+                sword_event_mark(state, kind, key, slot.get("raid_at"), now)
         return True
 
     # Rows whose follow-up waits for the clearing wave stay out of the send lane.
@@ -1449,7 +1453,10 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         actions = {row_key(slot): oasis_row_action(slot, state, now) for slot in rows}
         for slot in rows:
             if slot.get("active") and slot_color(slot) == "yellow":
-                alerts.once("oasis_yellow", f"{row_key(slot)}:{slot.get('raid_at') or ''}", _describe(farm_list, slot, "yellow"))
+                ykey = row_key(slot)
+                if not sword_event_seen(state, "oasis_yellow", ykey, slot.get("raid_at")):
+                    alerts.once("oasis_yellow", f"{ykey}:{slot.get('raid_at') or ''}", _describe(farm_list, slot, "yellow"))
+                    sword_event_mark(state, "oasis_yellow", ykey, slot.get("raid_at"), now)
         plan = village_plan(village_id, village_key) if village_id else None
         for slot in rows:
             if actions[row_key(slot)] == "close_red":
