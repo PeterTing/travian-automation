@@ -293,9 +293,14 @@ def oasis_row_action(slot: dict, state: dict, now: float) -> str:
 def slowest_cavalry(tribe, troops: dict) -> str | None:
     table = UNIT_FIELDS_PER_HOUR.get(tribe) or {}
     clear = CLEAR_UNIT.get(tribe)
+    # The clearing unit counts too when the row uses it (Teuton Clubswinger is part of the
+    # Teuton rainbow and is its slowest unit), so no faster trooper is added on top.
+    pool = list(CAVALRY.get(tribe, ()))
+    if clear and clear not in pool:
+        pool.append(clear)
     cavalry = [
         unit
-        for unit in CAVALRY.get(tribe, ())
+        for unit in pool
         if int((troops or {}).get(unit) or 0) > 0 and unit in table
     ]
     if not cavalry:

@@ -186,6 +186,21 @@ class ClearWave(unittest.TestCase):
         self.assertEqual(rules.CLEAR_UNIT[7], "t4")
         self.assertEqual(rules.CLEAR_UNIT[1], "t5")
 
+    def test_teuton_row_with_clubswingers_sends_200_clubswingers_only(self):
+        home = {"t1": 900, "t5": 50, "t6": 300}
+        # The row's rainbow includes Clubswingers, the slowest unit: no extra cavalry.
+        wave = rules.clear_wave(2, {"t1": 1, "t6": 1}, home, ["t6"])
+        self.assertEqual(wave["units"], {"t1": 200})
+        self.assertEqual(wave["slowest"], "t1")
+        wave = rules.clear_wave(2, {"t1": 1, "t5": 1, "t6": 1}, home, ["t5", "t6"])
+        self.assertEqual(wave["units"], {"t1": 200})
+        # Reserve still counts the Clubswingers left against the other rainbow cavalry.
+        self.assertEqual(wave["reserve"], 50)
+        # A row without Clubswingers keeps 200 Clubswingers plus one slowest cavalry.
+        self.assertEqual(rules.clear_wave(2, {"t5": 1, "t6": 1}, home, ["t5", "t6"])["units"], {"t1": 200, "t6": 1})
+        # Other tribes unchanged.
+        self.assertEqual(rules.clear_wave(7, {"t4": 1, "t6": 1}, {"t4": 900, "t6": 40}, ["t4", "t6"])["units"], {"t4": 200, "t6": 1})
+
     def test_teuton_reserve_counts_clubswingers_left_at_home(self):
         row = {"t5": 1, "t6": 1}
         # 260 - 200 = 60 clubswingers left; other rainbow cavalry at home t5 50, t6 50 - 1 = 49: ok.
