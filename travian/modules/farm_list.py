@@ -25,6 +25,7 @@ from travian.modules.farm_rules import (
     slowest_cavalry,
     follow_delay_until,
     farm_row_action,
+    note_manual_reopens,
     measured_speed_factor,
     merge_clocks,
     normalize_rules,
@@ -1203,6 +1204,11 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     for rows in by_list.values():
         rows.sort(key=lambda slot: (slot.get("order") is None, slot.get("order") or 0))
 
+    # Non-oasis rows closed for a sword and now on again were reopened by hand.
+    # (The loop below drops active rows from "closed", so this must run first.)
+    for key in note_manual_reopens(slots, state, now):
+        print(f"farm manual reopen {key}", flush=True)
+
     # Ownership changes: never touched, reported once.
     entries = parse_ownership_notice(read_ownership_notice(page))
     for slot in slots:
@@ -1436,6 +1442,12 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         closed_now.add(key)
         stats["closed"] += 1
         state["closed"][key] = {"reason": reason, "at": now}
+        if reason == "sword":
+            state["closed"][key]["color"] = color or slot_color(slot)
+            state["closed"][key]["raid_at"] = slot.get("raid_at")
+            # A new sword close ends an earlier manual reopen.
+            state.setdefault("allow_yellow", {}).pop(key, None)
+            state.setdefault("reopened_red", {}).pop(key, None)
         state["grace"].pop(key, None)
         if kind:
             note = "（本來就關著）" if outcome == "already" else ""

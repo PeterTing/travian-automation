@@ -553,3 +553,90 @@ class ReopenCadence(ReopenByTroops):
         self.run_round(state=self.waiting(reopen_after={"500": NOW + 600}), now=NOW)
         self.assertEqual(float(self.saved_state["planned_at"]["500"]), NOW - 400)
         self.assertEqual(self.calls["open"], [])
+
+
+class ManualReopen(RoundCase):
+    """A non-oasis row the bot closed for a sword and that Peter switched on again stays on."""
+
+    def setUp(self):
+        self.slots = [
+            row(1, 1, 0, name="PFirst's village"),
+            dict(row(1, 2, 1, icon="1", name="WoodWarrior's village", raid_at=NOW - 300),
+                 raid_class="lastRaidState attack_won_withLosses_small"),
+            row(2, 10, 0),
+        ]
+        super().setUp()
+
+    def yellow(self, raid_at):
+        self.slots[1] = dict(row(1, 2, 1, icon="1", name="WoodWarrior's village", raid_at=raid_at),
+                             raid_class="lastRaidState attack_won_withLosses_small")
+
+    def red(self, raid_at):
+        self.slots[1] = dict(row(1, 2, 1, icon="3", name="WoodWarrior's village", raid_at=raid_at))
+
+    def key(self):
+        return rules.row_key(self.slots[1])
+
+    def test_plain_yellow_row_is_still_closed(self):
+        self.run_round()
+        self.assertIn("s12", self.calls["close"])
+        self.assertEqual(self.saved_state["closed"][self.key()]["color"], "yellow")
+
+    def reopen_after_yellow(self):
+        self.run_round()
+        state = dict(self.saved_state)
+        self.assertIn(self.key(), state["closed"])
+        self.slots[1]["active"] = False  # the game shows it off
+        self.run_round(state=state, now=NOW + 30)
+        state = dict(self.saved_state)
+        self.yellow(NOW - 300)  # Peter switches it on again; the old yellow sword is still shown.
+        self.calls["close"].clear()
+        self.run_round(state=state, now=NOW + 60)
+        return dict(self.saved_state)
+
+    def test_yellow_closed_then_reopened_by_hand_stays_open(self):
+        state = self.reopen_after_yellow()
+        self.assertEqual(self.calls["close"], [])
+        self.assertNotIn(self.key(), state["closed"])
+        self.assertIn(self.key(), state["allow_yellow"])
+        self.run_round(state=state, now=NOW + 120)
+        self.assertEqual(self.calls["close"], [])
+
+    def test_reopened_yellow_row_with_a_new_yellow_sword_stays_open(self):
+        state = self.reopen_after_yellow()
+        self.yellow(NOW + 200)
+        self.run_round(state=state, now=NOW + 300)
+        self.assertEqual(self.calls["close"], [])
+
+    def test_reopened_yellow_row_with_a_new_red_sword_is_closed(self):
+        state = self.reopen_after_yellow()
+        self.red(NOW + 200)
+        result = self.run_round(state=state, now=NOW + 300)
+        self.assertIn("s12", self.calls["close"])
+        self.assertEqual(self.saved_state["closed"][self.key()]["color"], "red")
+
+    def test_old_record_without_colour_reopened_yellow_stays_open(self):
+        key = self.key()
+        state = {"closed": {key: {"reason": "sword", "at": NOW - 100}}}
+        self.run_round(state=state, now=NOW)
+        self.assertEqual(self.calls["close"], [])
+        self.assertIn(key, self.saved_state["allow_yellow"])
+
+    def test_red_closed_then_reopened_waits_for_a_new_report(self):
+        self.red(NOW - 300)
+        self.run_round()
+        state = dict(self.saved_state)
+        key = self.key()
+        self.assertEqual(state["closed"][key]["color"], "red")
+        self.calls["close"].clear()
+        self.slots[1]["active"] = False
+        self.run_round(state=state, now=NOW + 30)
+        state = dict(self.saved_state)
+        self.red(NOW - 300)
+        self.run_round(state=state, now=NOW + 60)  # reopened by hand, same old red report
+        self.assertEqual(self.calls["close"], [])
+        state = dict(self.saved_state)
+        self.assertIn(key, state["reopened_red"])
+        self.red(NOW + 200)
+        self.run_round(state=state, now=NOW + 300)
+        self.assertIn("s12", self.calls["close"])

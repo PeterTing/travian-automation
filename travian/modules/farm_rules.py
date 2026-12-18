@@ -122,6 +122,7 @@ def normalize_rules(raw: dict | None) -> dict:
     for name in (
         "row_sent", "row_target", "grace", "closed", "ownership", "notified", "alerted", "planned_at", "speed",
         "follow_after", "refused_rows", "close_retry", "reopen_after", "plan_total", "open_pending",
+        "allow_yellow", "reopened_red",
     ):
         value = raw.get(name)
         state[name] = dict(value) if isinstance(value, dict) else {}
@@ -225,6 +226,54 @@ def ownership_match(slot: dict, entries: list[dict]) -> dict | None:
 # ---------------------------------------------------------------- per row
 
 
+def _same_report(a, b) -> bool:
+    """Same last-raid report. Unknown times count as the same (old) report."""
+    ta, tb = _stamp_text(a), _stamp_text(b)
+    if not ta or not tb:
+        return True
+    if ta == tb:
+        return True
+    ua, ub = unix_time(a), unix_time(b)
+    if ua is None or ub is None:
+        # One side is a clock time (HH:MM:SS) and the other unix: cannot compare, treat as old.
+        return True
+    return ua == ub
+
+
+def note_manual_reopens(rows: list, state: dict, now: float) -> list[str]:
+    """Non-oasis rows the bot closed for a sword and that are on again: someone reopened them.
+
+    They leave "closed". A yellow-sword close (or an old record without a colour that
+    shows yellow now) goes to allow_yellow: yellow swords no longer close it.
+    A red-sword close goes to reopened_red: the same old red report does not close it again.
+    """
+    noted = []
+    closed = state.setdefault("closed", {})
+    for slot in rows:
+        key = row_key(slot)
+        record = closed.get(key)
+        if not isinstance(record, dict) or record.get("reason") != "sword":
+            continue
+        if not slot.get("active"):
+            # Seen off after the bot closed it: a later "on" is a manual reopen.
+            record["seen_off"] = True
+            continue
+        if "color" in record and not record.get("seen_off"):
+            # Closed this round (or the page has not shown it off yet): not a reopen.
+            continue
+        closed.pop(key, None)
+        colour = record.get("color")
+        current = slot_color(slot)
+        raid_at = record.get("raid_at", slot.get("raid_at"))
+        if colour == "yellow" or (not colour and current == "yellow") or (colour != "red" and current == "yellow"):
+            state.setdefault("allow_yellow", {})[key] = {"at": now, "raid_at": raid_at}
+            state.setdefault("reopened_red", {}).pop(key, None)
+        else:
+            state.setdefault("reopened_red", {})[key] = {"at": now, "raid_at": raid_at}
+        noted.append(key)
+    return noted
+
+
 def farm_row_action(slot: dict, state: dict) -> str:
     """Non-oasis row: "ownership", "skip", "close", or "ok"."""
     key = row_key(slot)
@@ -232,7 +281,18 @@ def farm_row_action(slot: dict, state: dict) -> str:
         return "ownership"
     if not slot.get("active"):
         return "skip"
-    if slot_color(slot) in {"yellow", "red"}:
+    colour = slot_color(slot)
+    allowed = (state.get("allow_yellow") or {}).get(key)
+    if allowed is not None:
+        # Reopened by hand after a yellow sword: yellow never closes it again.
+        if colour == "red" and not _same_report(slot.get("raid_at"), allowed.get("raid_at")):
+            return "close"
+        return "ok"
+    held = (state.get("reopened_red") or {}).get(key)
+    if held is not None and colour in {"yellow", "red"} and _same_report(slot.get("raid_at"), held.get("raid_at")):
+        # Reopened by hand after a red sword: wait for a new report before judging.
+        return "ok"
+    if colour in {"yellow", "red"}:
         return "close"
     return "ok"
 
