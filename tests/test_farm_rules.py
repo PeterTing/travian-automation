@@ -2,6 +2,7 @@
 
 import sys
 import types
+import math
 import unittest
 
 # Keep the real bot_config.json untouched: travian.store writes it on import.
@@ -438,6 +439,47 @@ class ClearDemandReserve(unittest.TestCase):
         demand["total"] = {"t4": 2068, "t5": 1674, "t6": 1635}
         wave = rules.clear_wave(7, {"t4": 1, "t5": 1, "t6": 1}, {"t4": 1900, "t5": 1674, "t6": 1635}, ["t4", "t5", "t6"], demand=demand)
         self.assertNotEqual(wave.get("skip"), "steady_cap")
+
+    def test_reserve_is_one_burst_not_every_send_while_the_wave_is_away(self):
+        rows = self.oasis(40, {"t4": 2, "t5": 1, "t6": 1})
+        farm = [{"list_id": 2, "x": 1, "y": 1, "active": True, "troops": {"t4": 100}, "distance": 30.0}]
+        demand = rules.clear_demand(7, rows, farm, 4400)
+        self.assertEqual(demand["burst"]["t4"], 40 * 2 + 100)
+        self.assertGreater(demand["window"]["t4"], demand["burst"]["t4"])
+
+    def test_village_08_live_numbers_allow_the_small_clearing_wave(self):
+        # Live 23:2x: 08 total t4 ~2020, home after a 5 wave ~1795, old reserve 1874 blocked -145|160.
+        # 43 open oasis rows of t4 1 plus the candidate; farm rows of 08 send mostly t1.
+        rows = self.oasis(44, {"t4": 1, "t5": 1, "t6": 1})
+        demand = rules.clear_demand(7, rows, [], 2 * 2200)
+        demand["total"] = {"t4": 2020, "t5": 1640, "t6": 1627}
+        wave = rules.clear_wave(7, {"t4": 1, "t5": 1, "t6": 1}, {"t4": 1800, "t5": 1640, "t6": 1627}, ["t4", "t5", "t6"], count=5, demand=demand)
+        self.assertNotIn("skip", wave)
+        self.assertEqual(wave["units"], {"t4": 5, "t6": 1})
+        self.assertLessEqual(wave["reserve"], 60)
+
+    def test_village_09_heavy_row_may_wait_but_floor_row_behind_goes(self):
+        # Live: 09 home after clearing ~750-935 of t4 while ~144 oasis rows are open.
+        rows = self.oasis(145, {"t4": 1, "t5": 1, "t6": 1})
+        demand = rules.clear_demand(7, rows, [], 2 * 1500)
+        demand["total"] = {"t4": 8700, "t5": 1840, "t6": 2192}
+        home = {"t4": 935, "t5": 1840, "t6": 2192}
+        heavy = rules.clear_wave(7, {"t4": 1, "t5": 1, "t6": 1}, home, ["t4", "t5", "t6"], count=189, demand=demand)
+        floor = rules.clear_wave(7, {"t4": 1, "t5": 1, "t6": 1}, home, ["t4", "t5", "t6"], count=5, demand=demand)
+        self.assertNotIn("skip", floor)
+        self.assertLess(floor["reserve"], 250)
+        # Whatever the heavy row decides, it is not blocked by an inflated multi-round window.
+        self.assertNotEqual(heavy.get("skip"), "steady_cap")
+
+    def test_burst_reserve_still_stops_when_home_cannot_cover_the_next_send(self):
+        rows = self.oasis(40, {"t4": 20, "t5": 1, "t6": 1})
+        farm = [{"list_id": 2, "x": 1, "y": 1, "active": True, "troops": {"t4": 300}, "distance": 5.0}]
+        demand = rules.clear_demand(7, rows, farm, 4400)
+        wave = rules.clear_wave(7, {"t4": 20}, {"t4": 1100, "t5": 900, "t6": 900}, ["t4"], demand=demand)
+        self.assertEqual(wave["skip"], "demand_reserve")
+        self.assertEqual(wave["need"], math.ceil((40 * 20 + 300 + 20) * 1.10))
+        ok = rules.clear_wave(7, {"t4": 20}, {"t4": 1450, "t5": 900, "t6": 900}, ["t4"], demand=demand)
+        self.assertNotIn("skip", ok)
 
     def test_teuton_clubswinger_wave_still_200(self):
         demand = rules.clear_demand(2, self.oasis(3, {"t1": 1, "t6": 1}), [], 900)

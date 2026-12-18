@@ -736,6 +736,55 @@ class DynamicOasisClearing(RoundCase):
         self.assertIn(rules.row_key(self.slots[1]), self.saved_state["ownership"])
         self.assertIn("綠洲已被佔領", res["alert_text"])
 
+    def honest_clear(self):
+        def clear(page, *, village_id, x, y, decide, dry_run=False):
+            if dry_run:
+                return {"ok": True, "dry": True, "duration": None, "tribe": 7}
+            decision = decide(7, dict(self.home))
+            self.calls["clear"].append((x, decision))
+            if decision.get("skip"):
+                return {"ok": False, "reason": decision["skip"], "decision": decision, "tribe": 7}
+            return {"ok": True, "tribe": 7, "units": decision["units"], "decision": decision, "player": {"villages": {}}}
+        module.send_clear_wave = clear
+
+    def test_heavy_pending_row_does_not_block_cheap_pending_rows_behind_it(self):
+        # x=12 needs a big wave that home cannot give; x=13 and x=14 are empty oases (floor 5).
+        self.slots = [row(2, 10, 0), row(2, 12, 1, active=False), row(2, 13, 2, active=False), row(2, 14, 3, active=False)]
+        self.oasis_by_xy = {
+            (12, 0): {"status": "ok", "animals": {"bear": 10}},
+            (13, 0): {"status": "ok", "animals": {}},
+            (14, 0): {"status": "ok", "animals": {}},
+        }
+        self.home = {"t4": 25, "t5": 300, "t6": 300}
+        self.honest_clear()
+        self.run_round(state={"planned_at": {"500": NOW - 2000}})
+        decided = {x: dec for x, dec in self.calls["clear"]}
+        self.assertEqual(decided[12].get("skip"), "short_clear")
+        self.assertNotIn("s212", self.calls["open"])
+        self.assertIn("s213", self.calls["open"])
+        self.assertIn("s214", self.calls["open"])
+
+    def test_demand_reserve_on_heavy_pending_row_does_not_block_rows_behind_it(self):
+        # The first pending row is refused by the reserve; later pending rows are still tried.
+        self.slots = [row(2, 10, 0), row(2, 12, 1, active=False), row(2, 13, 2, active=False)]
+        self.oasis_by_xy = {(12, 0): {"status": "ok", "animals": {}}, (13, 0): {"status": "ok", "animals": {}}}
+        seen = []
+        def clear(page, *, village_id, x, y, decide, dry_run=False):
+            if dry_run:
+                return {"ok": True, "dry": True, "duration": None, "tribe": 7}
+            decision = decide(7, dict(self.home))
+            if x == 12:
+                decision = {"skip": "demand_reserve", "unit": "t4", "left": 1, "need": 9, "reserve": 9}
+            seen.append(x)
+            self.calls["clear"].append((x, decision))
+            if decision.get("skip"):
+                return {"ok": False, "reason": decision["skip"], "decision": decision, "tribe": 7}
+            return {"ok": True, "tribe": 7, "units": decision["units"], "decision": decision, "player": {"villages": {}}}
+        module.send_clear_wave = clear
+        self.run_round(state={"planned_at": {"500": NOW - 2000}})
+        self.assertEqual(seen, [12, 13])
+        self.assertEqual(self.calls["open"], ["s213"])
+
     def test_unreadable_oasis_falls_back_to_200(self):
         self.oasis_by_xy = {
             (11, 0): {"status": "unreadable", "reason": "dom changed", "animals": {}},

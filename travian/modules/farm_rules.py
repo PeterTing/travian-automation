@@ -399,9 +399,13 @@ def clear_demand(
 
     steady: troops tied up to keep every open row (and rows reopened this round) sending.
     window: troops the open rows send while the clearing wave is away, at least one full send round.
+    burst: one send of every open row. In steady state the waves sent a round trip ago come back
+    at the same rate as new sends leave, so while the clearing wave is away home only has to cover
+    the next send of each open row, not every send until the clearing wave returns.
     """
     steady: dict[str, int] = {}
     window: dict[str, int] = {}
+    burst: dict[str, int] = {}
     span = max(float(clear_round_trip or 0.0), CLEAR_SEND_ROUND_SECONDS)
 
     def add(target: dict, troops: dict, times: int) -> None:
@@ -420,6 +424,7 @@ def clear_demand(
             add(steady, troops, 1)
             sends = max(1, math.ceil(span / CLEAR_SEND_ROUND_SECONDS))
         add(window, troops, sends)
+        add(burst, troops, 1)
     for slot in farm_rows:
         troops = {key: int(value or 0) for key, value in (slot.get("troops") or {}).items()}
         trip = round_trip_seconds(slot.get("distance"), tribe, troops, world_speed, artifact, ts_level)
@@ -429,7 +434,8 @@ def clear_demand(
         add(steady, troops, 1)
         sends = 1 if trip is None else max(1, math.ceil(span / CLEAR_SEND_ROUND_SECONDS))
         add(window, troops, sends)
-    return {"steady": steady, "window": window}
+        add(burst, troops, 1)
+    return {"steady": steady, "window": window, "burst": burst}
 
 
 def clear_wave(
@@ -445,8 +451,8 @@ def clear_wave(
 
     Returns {"units": {...}, "reserve": n, "slowest": unit} or {"skip": reason, ...}.
     The reserve comes from the real farm demand, not from idle troops of other types:
-    after the wave, home must still cover what the open rows send while the wave is away
-    (demand_reserve), and the village total minus the clearing waves out must cover the
+    after the wave, home must still cover the next send of every open row
+    (demand_reserve: one burst, because returning waves refill home at the send rate), and the village total minus the clearing waves out must cover the
     steady need of every open row (steady_cap). Home must also hold the follow-up wave
     for this row plus rows already queued this round.
     Without demand (unknown village), only the follow-up check applies.
@@ -469,11 +475,12 @@ def clear_wave(
     checked = [key for key in units]
     reserve = 0
     if demand:
-        window = demand.get("window") or {}
+        # One burst (the next send of every open row). Older callers without burst fall back to window.
+        burst = demand["burst"] if demand.get("burst") is not None else (demand.get("window") or {})
         pending = pending_need or {}
         needs = {}
         for key in checked:
-            base = int(window.get(key, 0)) + int(pending.get(key, 0)) + int((row_troops or {}).get(key, 0) or 0)
+            base = int(burst.get(key, 0)) + int(pending.get(key, 0)) + int((row_troops or {}).get(key, 0) or 0)
             needs[key] = math.ceil(base * CLEAR_DEMAND_BUFFER)
         reserve = needs.get(unit, 0)
         short = [key for key in checked if after.get(key, 0) < needs[key]]

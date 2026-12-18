@@ -57,6 +57,7 @@ from travian.modules.farm_rules import (
 from travian.modules.farm_send import LANE, SendLane, arrivals_by_key, send_round, send_rows
 from travian.modules.oasis_combat import (
     CLEAR_MAX_COUNT,
+    CLEAR_MIN_COUNT,
     animals_signature,
     format_animals_zh,
     read_oasis_animals,
@@ -1609,11 +1610,13 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         ]
         speed_factor, speed_level = speed_inputs(state, village_key, now)
         clearing_out: dict[str, int] = pending_clear.setdefault(village_key, {})
-        reopen_stopped = False
+        # A pending row whose clearing wave cannot go now (many animals, reserve) does not hold back
+        # the pending rows behind it: a later row may need a much smaller wave. Later pending rows are
+        # skipped only when home cannot hold the smallest clearing wave (floor) any more.
+        reopen_floor_short = False
         for slot in to_clear:
-            if reopen_stopped and row_key(slot) in plan_open_ids:
-                # An earlier reopen could not send its clearing wave: no further row of this list reopens now.
-                print(f"farm reopen stopped {farm_list.get('name')} {slot['x']}|{slot['y']}", flush=True)
+            if reopen_floor_short and row_key(slot) in plan_open_ids:
+                print(f"farm reopen stopped {farm_list.get('name')} {slot['x']}|{slot['y']} floor_short", flush=True)
                 continue
             key = row_key(slot)
             # Out of the send lane from the clearing wave until its own single send is stamped.
@@ -1808,8 +1811,11 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             )
             if slot.get("active"):
                 blocked_open.append((slot, "no_clear"))
-            elif key in plan_open_ids:
-                reopen_stopped = True
+            elif key in plan_open_ids and reason == "short_clear":
+                # short_clear: home has fewer clearing troops than this row's wave. If home is under the
+                # floor, no pending row can be cleared; otherwise a cheaper row behind may still go.
+                if decision.get("have") is not None and int(decision["have"]) < CLEAR_MIN_COUNT:
+                    reopen_floor_short = True
         if left_page:
             open_farm_lists(page, fresh=True)
         for slot, close_reason in blocked_open:
