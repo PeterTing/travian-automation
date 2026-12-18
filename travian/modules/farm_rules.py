@@ -121,7 +121,7 @@ def normalize_rules(raw: dict | None) -> dict:
     state = {}
     for name in (
         "row_sent", "row_target", "grace", "closed", "ownership", "notified", "alerted", "planned_at", "speed",
-        "follow_after", "refused_rows", "close_retry", "reopen_after", "plan_total", "open_pending",
+        "smithy", "follow_after", "refused_rows", "close_retry", "reopen_after", "plan_total", "open_pending",
         "allow_yellow", "reopened_red",
     ):
         value = raw.get(name)
@@ -462,7 +462,7 @@ def clear_wave(
     if slowest and slowest != unit and home.get(slowest, 0) < 1:
         return {"skip": "missing_slowest", "slowest": slowest}
     if home.get(unit, 0) < units[unit]:
-        return {"skip": "short_clear", "have": home.get(unit, 0), "unit": unit}
+        return {"skip": "short_clear", "have": home.get(unit, 0), "need": units[unit], "unit": unit}
     after = dict(home)
     for key, value in units.items():
         after[key] = after.get(key, 0) - value
@@ -537,6 +537,7 @@ KNOWN_SPEED_FACTORS = (0.5, 1 / 1.5, 1.0, 1.5, 2.0)
 SPEED_SNAP = 0.08
 SPEED_MAX_AGE_SECONDS = 3 * 3600
 TOURNAMENT_LEVEL_MAX_AGE_SECONDS = 6 * 3600
+SMITHY_LEVEL_MAX_AGE_SECONDS = 6 * 3600
 # Tournament Square: +20% speed per level, only for the part of the trip beyond 20 fields.
 TOURNAMENT_FREE_FIELDS = 20
 TOURNAMENT_STEP = 0.20
@@ -631,6 +632,37 @@ def remember_speed(state: dict, village_key: str, now: float, *, factor=None, ts
     if ts_level is not None:
         info["ts"] = int(ts_level)
         info["ts_at"] = now
+
+
+def smithy_inputs(state: dict, village_key: str, now: float) -> dict[str, int]:
+    """Cached per-unit Smithy upgrade levels for one village. Unknown or stale -> {}."""
+    info = (state.get("smithy") or {}).get(str(village_key)) or {}
+    if now - float(info.get("at") or 0) > SMITHY_LEVEL_MAX_AGE_SECONDS:
+        return {}
+    levels = info.get("levels")
+    if not isinstance(levels, dict):
+        return {}
+    out: dict[str, int] = {}
+    for unit, lvl in levels.items():
+        try:
+            out[str(unit)] = max(0, min(20, int(lvl or 0)))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def remember_smithy(state: dict, village_key: str, now: float, *, levels: dict[str, int], status: str = "ok") -> None:
+    clean: dict[str, int] = {}
+    for unit, lvl in (levels or {}).items():
+        try:
+            clean[str(unit)] = max(0, min(20, int(lvl or 0)))
+        except (TypeError, ValueError):
+            continue
+    state.setdefault("smithy", {})[str(village_key)] = {
+        "levels": clean,
+        "status": str(status),
+        "at": float(now),
+    }
 
 
 def round_trip_seconds(
@@ -1074,6 +1106,7 @@ ALERT_TITLES = {
     "skipped": "羊單或列被跳過",
     "row_failed": "羊單送出時有列沒發出",
     "clear_blocked": "清兵波未派",
+    "clear_over_cap": "綠洲野獸過多，超過清兵上限（未派清兵）",
     "close_failed": "關列失敗",
     "plan": "兵力規劃調整",
     "unknown_list": "無法判斷羊單類型",

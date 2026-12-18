@@ -15,6 +15,7 @@ from travian.modules.farm_rules import (
     PLAN_INTERVAL_SECONDS,
     REOPEN_RETRY_SECONDS,
     clear_demand,
+    SMITHY_LEVEL_MAX_AGE_SECONDS,
     SPEED_MAX_AGE_SECONDS,
     TOURNAMENT_FREE_FIELDS,
     TOURNAMENT_LEVEL_MAX_AGE_SECONDS,
@@ -41,17 +42,27 @@ from travian.modules.farm_rules import (
     prune_rules,
     rainbow_units,
     record_sent,
+    remember_smithy,
     remember_speed,
     row_key,
     slot_color,
     sword_event_mark,
     sword_event_seen,
     slowest_speed,
+    smithy_inputs,
     speed_inputs,
     start_grace,
     unit_label,
 )
 from travian.modules.farm_send import LANE, SendLane, arrivals_by_key, send_round, send_rows
+from travian.modules.oasis_combat import (
+    CLEAR_MAX_COUNT,
+    animals_signature,
+    format_animals_zh,
+    read_oasis_animals,
+    read_smithy_levels,
+    solve_oasis_clear,
+)
 from travian.modules.patrol import (
     UNITS,
     _goto,
@@ -1115,8 +1126,10 @@ def _describe(farm_list: dict, slot: dict, color: str | None = None) -> str:
 CLEAR_SKIP_TEXT = {
     "tribe_off": "這個種族不清兵",
     "missing_slowest": "家裡沒有彩虹最慢的騎兵",
-    "short_clear": "清兵騎兵不足 200",
+    "short_clear": "清兵兵力不足",
     "reserve": "派完後清兵騎兵少於彩虹其他騎兵的最少量",
+    "demand_reserve": "派完後低於農田波次保留量",
+    "steady_cap": "派完後低於穩態兵力上限",
     "follow_short": "派完後不夠發該列接著的那一波",
     "patrol_off": "清兵開關是關的",
 }
@@ -1300,6 +1313,24 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             if measured is not None:
                 remember_speed(state, village_key, now, factor=measured)
         return speed_inputs(state, village_key, now)
+
+    def smithy_for(village_id, village_key: str, tribe) -> tuple[dict[str, int], bool]:
+        """Cached per-unit Smithy upgrade levels (6-hour TTL). Returns (levels, navigated)."""
+        saved = (state.get("smithy") or {}).get(village_key) or {}
+        navigated = False
+        if now - float(saved.get("at") or 0) > SMITHY_LEVEL_MAX_AGE_SECONDS:
+            navigated = True
+            try:
+                lane.yield_to_send()
+                res = read_smithy_levels(page, village_id, tribe=tribe)
+                levels = dict((res or {}).get("levels") or {})
+                status = str((res or {}).get("status") or "missing")
+                remember_smithy(state, village_key, now, levels=levels, status=status)
+                print(f"farm smithy village={village_key} status={status} levels={levels}", flush=True)
+            except Exception as error:
+                remember_smithy(state, village_key, now, levels={}, status="error")
+                print(f"farm smithy unread village={village_key}: {type(error).__name__}", flush=True)
+        return smithy_inputs(state, village_key, now), navigated
 
     def village_plan(village_id, village_key: str) -> dict | None:
         if village_key in plans:
@@ -1587,14 +1618,103 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             key = row_key(slot)
             # Out of the send lane from the clearing wave until its own single send is stamped.
             hold([key])
+            cap = int(patrol_state.get("count") or CLEAR_MAX_COUNT)
+            dynamic_count = cap
             if not patrol_state.get("enabled"):
                 reason, result = "patrol_off", {}
+            elif tribe is not None and tribe not in CLEAR_UNIT:
+                reason, result = "tribe_off", {}
             else:
+                smithy_levels, smithy_nav = smithy_for(village_id, village_key, tribe)
+                if smithy_nav:
+                    left_page = True
+                lane.yield_to_send()
+                try:
+                    oasis_info = read_oasis_animals(page, int(slot["x"]), int(slot["y"])) or {}
+                except Exception as error:
+                    oasis_info = {"status": "unreadable", "reason": type(error).__name__, "animals": {}}
+                left_page = True
+                oasis_status = oasis_info.get("status") or "unreadable"
+                if oasis_status == "occupied":
+                    print(f"farm clear occupied {farm_list.get('name')} {slot['x']}|{slot['y']}", flush=True)
+                    state["ownership"][key] = now
+                    alerts.once("ownership", key, f"{_describe(farm_list, slot)}（綠洲已被佔領，未派清兵）")
+                    if slot.get("active"):
+                        blocked_open.append((slot, "ownership"))
+                    continue
+                pre_over_cap = None
+                if oasis_status == "ok":
+                    if tribe is not None:
+                        clear_unit = CLEAR_UNIT.get(tribe)
+                        slow_preview = slowest_cavalry(tribe, slot.get("troops") or {})
+                        sm_lvl = int(smithy_levels.get(clear_unit, 0)) if clear_unit else 0
+                        ex_lvl = int(smithy_levels.get(slow_preview, 0)) if slow_preview else 0
+                        sim = solve_oasis_clear(
+                            tribe,
+                            oasis_info.get("animals"),
+                            clear_unit=clear_unit,
+                            smithy_level=sm_lvl,
+                            extra_unit=slow_preview,
+                            extra_smithy_level=ex_lvl,
+                            cap=cap,
+                        )
+                        action_tag = "over_cap" if sim["over_cap"] else "send"
+                        print(
+                            f"farm clear sim village={village_key} {farm_list.get('name')} {slot['x']}|{slot['y']} "
+                            f"animals={sim['animals']} smithy={sm_lvl} min_n={sim['min_n']} "
+                            f"count={sim['count']} cap={cap} action={action_tag}",
+                            flush=True,
+                        )
+                        if sim["over_cap"]:
+                            pre_over_cap = sim
+                        else:
+                            dynamic_count = sim["count"]
+                else:
+                    print(
+                        f"farm clear oasis unread {farm_list.get('name')} {slot['x']}|{slot['y']} "
+                        f"reason={oasis_info.get('reason')}; fallback count={cap}",
+                        flush=True,
+                    )
+                if pre_over_cap is not None:
+                    animals_text = format_animals_zh(pre_over_cap["animals"])
+                    sig = animals_signature(pre_over_cap["animals"])
+                    alerts.once(
+                        "clear_over_cap",
+                        f"{key}:{sig}",
+                        f"{_describe(farm_list, slot)}：{animals_text}，需 {pre_over_cap['count']} 隻，超過上限 {cap}",
+                    )
+                    if slot.get("active"):
+                        blocked_open.append((slot, "over_cap"))
+                    continue
                 bag = pending_need.setdefault(village_key, {})
 
-                def decide(form_tribe, home, slot=slot, bag=bag):
+                def decide(form_tribe, home, slot=slot, bag=bag, dyn=dynamic_count, oinfo=oasis_info, slevels=smithy_levels):
                     rainbow = rainbow_units(form_tribe, village_rows or [slot])
-                    count = int(patrol_state.get("count") or CLEAR_COUNT)
+                    count = dyn
+                    if tribe is None and oinfo.get("status") == "ok" and form_tribe in CLEAR_UNIT:
+                        c_unit = CLEAR_UNIT[form_tribe]
+                        s_prev = slowest_cavalry(form_tribe, slot.get("troops") or {})
+                        sm_l = int(slevels.get(c_unit, 0))
+                        ex_l = int(slevels.get(s_prev, 0)) if s_prev else 0
+                        sim2 = solve_oasis_clear(
+                            form_tribe,
+                            oinfo.get("animals"),
+                            clear_unit=c_unit,
+                            smithy_level=sm_l,
+                            extra_unit=s_prev,
+                            extra_smithy_level=ex_l,
+                            cap=cap,
+                        )
+                        action_tag2 = "over_cap" if sim2["over_cap"] else "send"
+                        print(
+                            f"farm clear sim village={village_key} {farm_list.get('name')} {slot['x']}|{slot['y']} "
+                            f"animals={sim2['animals']} smithy={sm_l} min_n={sim2['min_n']} "
+                            f"count={sim2['count']} cap={cap} action={action_tag2}",
+                            flush=True,
+                        )
+                        if sim2["over_cap"]:
+                            return {"skip": "over_cap", "need": sim2["count"], "cap": cap, "animals": sim2["animals"]}
+                        count = sim2["count"]
                     units_guess = {CLEAR_UNIT.get(form_tribe) or "t4": count}
                     slow = slowest_cavalry(form_tribe, slot.get("troops") or {})
                     if slow and slow != CLEAR_UNIT.get(form_tribe):
@@ -1648,28 +1768,47 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     flush=True,
                 )
                 continue
-            text = CLEAR_SKIP_TEXT.get(reason, reason)
             decision = result.get("decision") or {}
+            if reason == "over_cap":
+                animals_text = format_animals_zh(decision.get("animals"))
+                sig = animals_signature(decision.get("animals"))
+                need_n = decision.get("need", cap)
+                alerts.once(
+                    "clear_over_cap",
+                    f"{key}:{sig}",
+                    f"{_describe(farm_list, slot)}：{animals_text}，需 {need_n} 隻，超過上限 {cap}",
+                )
+                if slot.get("active"):
+                    blocked_open.append((slot, "over_cap"))
+                continue
+            if reason == "short_clear":
+                need_n = decision.get("need", dynamic_count)
+                have_n = decision.get("have", 0)
+                text = f"清兵兵力不足（需要 {need_n}，在家 {have_n}）"
+            else:
+                text = CLEAR_SKIP_TEXT.get(reason, reason)
             if decision.get("slowest"):
                 text += f"（{unit_label(result.get('tribe') or tribe, decision['slowest'])}）"
             alerts.every("clear_blocked", f"{key}:{reason}", f"{_describe(farm_list, slot)}：{text}")
             detail = ""
             if decision.get("left") is not None:
                 detail = f" left={decision.get('left')} need={decision.get('need')}"
+            elif decision.get("need") is not None:
+                detail = f" have={decision.get('have')} need={decision.get('need')}"
             print(
                 f"farm clear skipped {farm_list.get('name')} {slot['x']}|{slot['y']} {reason}{detail}"
                 f" reserve={decision.get('reserve')}",
                 flush=True,
             )
             if slot.get("active"):
-                blocked_open.append(slot)
+                blocked_open.append((slot, "no_clear"))
             elif key in plan_open_ids:
                 reopen_stopped = True
         if left_page:
             open_farm_lists(page, fresh=True)
-        for slot in blocked_open:
+        for slot, close_reason in blocked_open:
             # An open red row that cannot be cleared would lose the next wave. Switch it off for now.
-            close_row(farm_list, slot, "no_clear", None)
+            close_row(farm_list, slot, close_reason, None)
         plan_open_keys = {row_key(item) for item in plan_open}
         reopened_here = {row_key(slot) for slot in opened if not slot.get("active")}
         if plan_open:

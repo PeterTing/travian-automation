@@ -1,0 +1,596 @@
+"""Dynamic oasis clearing: T4 combat simulator, oasis animal reader, and Smithy reader.
+
+Ported from travian-tools frontend (combat.ts) + static oases/troops tables.
+Pure math and HTML parsers have no browser dependency and are unit-tested directly.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from html.parser import HTMLParser
+
+from travian.config import SERVER
+from travian.modules.farm_rules import CLEAR_COUNT, CLEAR_UNIT, position_link
+from travian.modules.patrol import SPRITE_TRIBE, _goto
+
+BASE_OASIS_DEF = 10.0
+LONE_ATTACKER_THRESHOLD = 84.5
+
+CLEAR_MIN_COUNT = 5
+CLEAR_MAX_COUNT = CLEAR_COUNT  # 200
+CLEAR_SAFETY_MARGIN = 1.15
+
+# Nature animals in sprite order u31..u40 (from travian-tools backend/data/static/oases.json).
+ANIMALS: dict[str, dict] = {
+    "rat":      {"sprite": 31, "zh": "鼠",   "def_inf": 25.0,  "def_cav": 20.0},
+    "spider":   {"sprite": 32, "zh": "蜘蛛", "def_inf": 35.0,  "def_cav": 40.0},
+    "snake":    {"sprite": 33, "zh": "蛇",   "def_inf": 40.0,  "def_cav": 60.0},
+    "bat":      {"sprite": 34, "zh": "蝙蝠", "def_inf": 66.0,  "def_cav": 50.0},
+    "boar":     {"sprite": 35, "zh": "野豬", "def_inf": 70.0,  "def_cav": 33.0},
+    "wolf":     {"sprite": 36, "zh": "狼",   "def_inf": 80.0,  "def_cav": 70.0},
+    "bear":     {"sprite": 37, "zh": "熊",   "def_inf": 140.0, "def_cav": 200.0},
+    "croc":     {"sprite": 38, "zh": "鱷魚", "def_inf": 380.0, "def_cav": 240.0},
+    "tiger":    {"sprite": 39, "zh": "老虎", "def_inf": 170.0, "def_cav": 250.0},
+    "elephant": {"sprite": 40, "zh": "象",   "def_inf": 440.0, "def_cav": 520.0},
+}
+
+SPRITE_TO_ANIMAL: dict[int, str] = {info["sprite"]: name for name, info in ANIMALS.items()}
+ANIMAL_ORDER: tuple[str, ...] = tuple(ANIMALS.keys())
+
+# Combat stats (attack, upkeep, category) for tribe units t1..t6 (from travian-tools troops.json).
+UNIT_STATS: dict[int, dict[str, dict]] = {
+    1: {  # Romans
+        "t1": {"attack": 40.0,  "upkeep": 1.0, "category": "infantry"},
+        "t2": {"attack": 30.0,  "upkeep": 1.0, "category": "infantry"},
+        "t3": {"attack": 70.0,  "upkeep": 1.0, "category": "infantry"},
+        "t4": {"attack": 0.0,   "upkeep": 2.0, "category": "cavalry"},
+        "t5": {"attack": 120.0, "upkeep": 3.0, "category": "cavalry"},  # Equites Imperatoris
+        "t6": {"attack": 180.0, "upkeep": 4.0, "category": "cavalry"},  # Equites Caesaris
+    },
+    2: {  # Teutons
+        "t1": {"attack": 40.0,  "upkeep": 1.0, "category": "infantry"},  # Clubswinger
+        "t2": {"attack": 10.0,  "upkeep": 1.0, "category": "infantry"},
+        "t3": {"attack": 60.0,  "upkeep": 1.0, "category": "infantry"},
+        "t4": {"attack": 0.0,   "upkeep": 1.0, "category": "infantry"},
+        "t5": {"attack": 55.0,  "upkeep": 2.0, "category": "cavalry"},   # Paladin
+        "t6": {"attack": 150.0, "upkeep": 3.0, "category": "cavalry"},   # Teutonic Knight
+    },
+    3: {  # Gauls
+        "t1": {"attack": 15.0,  "upkeep": 1.0, "category": "infantry"},
+        "t2": {"attack": 65.0,  "upkeep": 1.0, "category": "infantry"},
+        "t3": {"attack": 0.0,   "upkeep": 2.0, "category": "cavalry"},
+        "t4": {"attack": 100.0, "upkeep": 2.0, "category": "cavalry"},   # Theutates Thunder
+        "t5": {"attack": 45.0,  "upkeep": 2.0, "category": "cavalry"},   # Druidrider
+        "t6": {"attack": 140.0, "upkeep": 3.0, "category": "cavalry"},   # Haeduan
+    },
+    6: {  # Egyptians
+        "t5": {"attack": 50.0,  "upkeep": 2.0, "category": "cavalry"},
+        "t6": {"attack": 110.0, "upkeep": 3.0, "category": "cavalry"},
+    },
+    7: {  # Huns
+        "t1": {"attack": 35.0,  "upkeep": 1.0, "category": "infantry"},
+        "t2": {"attack": 50.0,  "upkeep": 1.0, "category": "infantry"},
+        "t3": {"attack": 0.0,   "upkeep": 2.0, "category": "cavalry"},
+        "t4": {"attack": 120.0, "upkeep": 2.0, "category": "cavalry"},   # Steppe Rider
+        "t5": {"attack": 110.0, "upkeep": 2.0, "category": "cavalry"},   # Marksman
+        "t6": {"attack": 180.0, "upkeep": 3.0, "category": "cavalry"},   # Marauder
+    },
+    8: {  # Spartans
+        "t5": {"attack": 55.0,  "upkeep": 2.0, "category": "cavalry"},
+        "t6": {"attack": 195.0, "upkeep": 3.0, "category": "cavalry"},
+    },
+}
+
+
+# ---------------------------------------------------------------- T4 simulator
+
+
+def _round_half_up(value: float) -> int:
+    """Match JS Math.round(x) = Math.floor(x + 0.5) for non-negative values."""
+    if value <= 0.0:
+        return 0
+    return int(math.floor(value + 0.5))
+
+
+def _round_to(step: float, value: float) -> float:
+    return math.floor(value / step + 0.5) * step
+
+
+def smithy_upgrade_stat(base_stat: float, upkeep: float, level: int) -> float:
+    """T4 / Legends smithy upgrade formula. Level 0 returns base_stat unchanged."""
+    lvl = max(0, min(20, int(level or 0)))
+    if lvl <= 0:
+        return float(base_stat)
+    u = float(upkeep) / 1.007
+    improved = float(base_stat) + (float(base_stat) + 300.0 * u / 7.0) * (1.007 ** lvl - 1.0) + 0.0021 * u
+    return _round_to(1e-4, improved)
+
+
+def immensity(total_troops: int) -> float:
+    n = max(0, int(total_troops))
+    raw = 3.7184 - 2.0 * (n ** 0.015)
+    return _round_to(0.0002, max(1.2578, min(1.5, raw)))
+
+
+def adduced_defense(off_inf: float, off_cav: float, def_inf: float, def_cav: float) -> tuple[float, float]:
+    total_off = off_inf + off_cav
+    if total_off <= 0.0:
+        return 0.0, def_inf + def_cav
+    inf_part = _round_to(1e-4, off_inf / total_off)
+    cav_part = _round_to(1e-4, off_cav / total_off)
+    return total_off, def_inf * inf_part + def_cav * cav_part
+
+
+def normalize_animals(animals: dict | None) -> dict[str, int]:
+    """Normalize animal keys ('rat'..'elephant' or 'u31'..'u40') and drop zeros."""
+    out: dict[str, int] = {}
+    for key, raw_count in (animals or {}).items():
+        try:
+            count = int(raw_count or 0)
+        except (TypeError, ValueError):
+            continue
+        if count <= 0:
+            continue
+        name = str(key).strip().lower()
+        if name.startswith("u") and name[1:].isdigit():
+            name = SPRITE_TO_ANIMAL.get(int(name[1:]), "")
+        if name in ANIMALS:
+            out[name] = out.get(name, 0) + count
+    return out
+
+
+def format_animals_zh(animals: dict | None) -> str:
+    """Format animal pack for Telegram alerts, strongest first (e.g. '象×12、鱷魚×8')."""
+    norm = normalize_animals(animals)
+    parts = [
+        f"{ANIMALS[name]['zh']}×{norm[name]}"
+        for name in reversed(ANIMAL_ORDER)
+        if name in norm
+    ]
+    return "、".join(parts) if parts else "無"
+
+
+def animals_signature(animals: dict | None) -> str:
+    """Stable signature for deduping over-cap alerts per oasis animal pack."""
+    norm = normalize_animals(animals)
+    return ",".join(f"{name}={norm[name]}" for name in ANIMAL_ORDER if name in norm)
+
+
+def simulate_oasis_clear(
+    tribe: int,
+    attacker_units: dict[str, int],
+    animals: dict[str, int],
+    *,
+    smithy_levels: dict[str, int] | None = None,
+    kind: str = "normal",
+) -> dict:
+    """Simulate a single wave attacking an unoccupied oasis (wall=1, bonus=0, base_def=10, morale=1)."""
+    tribe_units = UNIT_STATS.get(int(tribe or 0)) or {}
+    levels = smithy_levels or {}
+    norm_animals = normalize_animals(animals)
+
+    off_inf = 0.0
+    off_cav = 0.0
+    off_total = 0
+    atk_counts: dict[str, int] = {}
+    for unit_key, raw_n in (attacker_units or {}).items():
+        n = max(0, int(raw_n or 0))
+        if n <= 0:
+            continue
+        stats = tribe_units.get(unit_key)
+        if not stats:
+            continue
+        atk_counts[unit_key] = n
+        off_total += n
+        lvl = int(levels.get(unit_key, 0) or 0)
+        atk = smithy_upgrade_stat(stats["attack"], stats["upkeep"], lvl)
+        if stats["category"] == "cavalry":
+            off_cav += atk * n
+        else:
+            off_inf += atk * n
+
+    def_inf = 0.0
+    def_cav = 0.0
+    def_total = 0
+    for name, n in norm_animals.items():
+        info = ANIMALS[name]
+        def_inf += info["def_inf"] * n
+        def_cav += info["def_cav"] * n
+        def_total += n
+
+    base_off, base_def = adduced_defense(off_inf, off_cav, def_inf, def_cav)
+    final_def = max(BASE_OASIS_DEF, base_def + BASE_OASIS_DEF)
+    final_off = base_off
+
+    imm = immensity(off_total + def_total)
+    ratio = final_off / final_def if final_def > 0 else math.inf
+    x = ratio ** imm if math.isfinite(ratio) else math.inf
+
+    if kind == "raid":
+        if not math.isfinite(x) or x <= 0:
+            off_loss_rate, def_loss_rate = (1.0, 0.0) if x <= 0 else (0.0, 1.0)
+        else:
+            off_loss_rate = 1.0 / (1.0 + x)
+            def_loss_rate = x / (1.0 + x)
+    else:
+        if not math.isfinite(x):
+            off_loss_rate, def_loss_rate = 0.0, 1.0
+        elif x <= 0:
+            off_loss_rate, def_loss_rate = 1.0, 0.0
+        else:
+            off_loss_rate = min(1.0 / x, 1.0)
+            def_loss_rate = min(x, 1.0)
+
+    if off_total == 1 and base_off < LONE_ATTACKER_THRESHOLD:
+        off_loss_rate = 1.0
+
+    attacker_losses = {u: _round_half_up(n * off_loss_rate) for u, n in atk_counts.items()}
+    defender_losses = {a: _round_half_up(n * def_loss_rate) for a, n in norm_animals.items()}
+    wiped = all(defender_losses.get(a, 0) >= n for a, n in norm_animals.items())
+
+    return {
+        "wiped": wiped,
+        "off_loss_rate": off_loss_rate,
+        "def_loss_rate": def_loss_rate,
+        "attacker_losses": attacker_losses,
+        "defender_losses": defender_losses,
+    }
+
+
+def solve_oasis_clear(
+    tribe: int,
+    animals: dict[str, int] | None,
+    *,
+    clear_unit: str | None = None,
+    smithy_level: int = 0,
+    extra_unit: str | None = None,
+    extra_smithy_level: int = 0,
+    cap: int = CLEAR_MAX_COUNT,
+    floor: int = CLEAR_MIN_COUNT,
+    margin: float = CLEAR_SAFETY_MARGIN,
+) -> dict:
+    """Compute minimum clearing troop count to 100%-wipe animals, with floor, margin, and cap."""
+    unit = clear_unit or CLEAR_UNIT.get(tribe)
+    norm_animals = normalize_animals(animals)
+    total_animals = sum(norm_animals.values())
+    cap = max(1, int(cap or CLEAR_MAX_COUNT))
+    floor = max(1, int(floor or CLEAR_MIN_COUNT))
+
+    if not unit or int(tribe or 0) not in UNIT_STATS or unit not in UNIT_STATS[int(tribe)]:
+        return {
+            "min_n": None,
+            "count": cap,
+            "over_cap": False,
+            "cap": cap,
+            "total_animals": total_animals,
+            "animals": norm_animals,
+            "unit": unit,
+        }
+
+    if total_animals == 0:
+        return {
+            "min_n": 0,
+            "count": floor,
+            "over_cap": floor > cap,
+            "cap": cap,
+            "total_animals": 0,
+            "animals": {},
+            "unit": unit,
+        }
+
+    has_extra = bool(extra_unit and extra_unit != unit and extra_unit in UNIT_STATS[int(tribe)])
+    levels = {unit: max(0, min(20, int(smithy_level or 0)))}
+    if has_extra:
+        levels[extra_unit] = max(0, min(20, int(extra_smithy_level or 0)))
+
+    def wipes(n: int) -> bool:
+        wave = {unit: n}
+        if has_extra:
+            wave[extra_unit] = 1
+        return simulate_oasis_clear(tribe, wave, norm_animals, smithy_levels=levels, kind="normal")["wiped"]
+
+    hi = 1
+    while hi < 100_000 and not wipes(hi):
+        hi *= 2
+    lo = max(1, hi // 2)
+    ans = hi
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if wipes(mid):
+            ans = mid
+            hi = mid - 1
+        else:
+            lo = mid + 1
+
+    count = max(floor, math.ceil(ans * margin))
+    return {
+        "min_n": ans,
+        "count": count,
+        "over_cap": count > cap,
+        "cap": cap,
+        "total_animals": total_animals,
+        "animals": norm_animals,
+        "unit": unit,
+    }
+
+
+# ---------------------------------------------------------------- HTML parsers
+
+
+_OCCUPIED_RE = re.compile(r"已佔領|已占领|occupied\s+oasis", re.IGNORECASE)
+_UNOCCUPIED_RE = re.compile(r"未佔領|未占领|無人綠洲|无人绿洲|unoccupied\s+oasis", re.IGNORECASE)
+_EMPTY_TROOPS_RE = re.compile(r"^\s*(?:無|无|none|沒有|没有|no\s+troops|kein(?:e)?)\s*$", re.IGNORECASE)
+_UNIT_SPRITE_RE = re.compile(r"\bu(\d+)\b")
+_FIRST_INT_RE = re.compile(r"\d+")
+_VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"})
+
+
+class _OasisHTMLParser(HTMLParser):
+    """Extract occupied status and nature animal counts from position_details.php HTML."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.depth = 0
+        self.in_troop_info = False
+        self.troop_info_depth = 0
+        self.found_troop_info = False
+        self.in_village_info = False
+        self.village_info_depth = 0
+        self.has_owner_link = False
+        self.in_tr = False
+        self.tr_sprite: int | None = None
+        self.tr_any_unit = False
+        self.tr_cells: list[str] = []
+        self.in_td = False
+        self.td_buf: list[str] = []
+        self.troop_text: list[str] = []
+        self.all_text: list[str] = []
+        self.animals: dict[str, int] = {}
+        self.non_nature_unit_in_troops = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        is_void = tag.lower() in _VOID_TAGS
+        if not is_void:
+            self.depth += 1
+        attr_map = dict(attrs)
+        el_id = str(attr_map.get("id") or "")
+        cls = str(attr_map.get("class") or "")
+        href = str(attr_map.get("href") or "")
+
+        if not self.in_troop_info and (el_id == "troop_info" or "troop_info" in cls.split()):
+            self.in_troop_info = True
+            self.troop_info_depth = self.depth
+            self.found_troop_info = True
+        if not self.in_village_info and el_id == "village_info":
+            self.in_village_info = True
+            self.village_info_depth = self.depth
+
+        if self.in_village_info and tag == "a" and ("spieler.php" in href or "/profile/" in href):
+            self.has_owner_link = True
+
+        if self.in_troop_info:
+            if tag == "tr":
+                self.in_tr = True
+                self.tr_sprite = None
+                self.tr_any_unit = False
+                self.tr_cells = []
+            elif tag in ("td", "th") and self.in_tr:
+                self.in_td = True
+                self.td_buf = []
+            if cls:
+                match = _UNIT_SPRITE_RE.search(cls)
+                if match:
+                    sprite_id = int(match.group(1))
+                    if sprite_id in SPRITE_TO_ANIMAL:
+                        self.tr_sprite = sprite_id
+                    else:
+                        self.non_nature_unit_in_troops = True
+                    self.tr_any_unit = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.in_troop_info:
+            if tag in ("td", "th") and self.in_td:
+                self.tr_cells.append("".join(self.td_buf).strip())
+                self.in_td = False
+                self.td_buf = []
+            elif tag == "tr" and self.in_tr:
+                if self.tr_sprite is not None:
+                    animal = SPRITE_TO_ANIMAL[self.tr_sprite]
+                    count = _extract_row_count(self.tr_cells)
+                    if count > 0:
+                        self.animals[animal] = self.animals.get(animal, 0) + count
+                self.in_tr = False
+                self.tr_sprite = None
+                self.tr_cells = []
+            if self.depth == self.troop_info_depth:
+                self.in_troop_info = False
+        if self.in_village_info and self.depth == self.village_info_depth:
+            self.in_village_info = False
+        if tag.lower() not in _VOID_TAGS:
+            self.depth = max(0, self.depth - 1)
+
+    def handle_data(self, data: str) -> None:
+        if data:
+            self.all_text.append(data)
+            if self.in_troop_info:
+                self.troop_text.append(data)
+                if self.in_td:
+                    self.td_buf.append(data)
+
+
+def _extract_row_count(cells: list[str]) -> int:
+    for cell in cells:
+        cleaned = re.sub(r"[\s,\u00a0\u200e\u200f\u202a-\u202e\u2066-\u2069]+", "", cell)
+        if cleaned.isdigit():
+            return int(cleaned)
+    for cell in cells:
+        match = _FIRST_INT_RE.search(cell.replace(",", ""))
+        if match:
+            return int(match.group(0))
+    return 0
+
+
+def parse_oasis_details_html(html: str) -> dict:
+    """Parse position_details.php HTML into status ('ok' | 'occupied' | 'unreadable') and animals."""
+    if not html or not html.strip():
+        return {"status": "unreadable", "reason": "empty html", "animals": {}}
+
+    parser = _OasisHTMLParser()
+    parser.feed(html)
+    full_text = " ".join(parser.all_text)
+
+    is_unoccupied = bool(_UNOCCUPIED_RE.search(full_text))
+    is_occupied = bool(_OCCUPIED_RE.search(full_text)) or parser.has_owner_link
+
+    if is_occupied and not is_unoccupied:
+        return {"status": "occupied", "animals": {}}
+
+    if parser.found_troop_info:
+        if parser.animals:
+            return {"status": "ok", "animals": dict(parser.animals)}
+        troop_body = " ".join(parser.troop_text).strip()
+        if not parser.non_nature_unit_in_troops and (not troop_body or _EMPTY_TROOPS_RE.match(troop_body) or is_unoccupied):
+            return {"status": "ok", "animals": {}}
+        if parser.non_nature_unit_in_troops:
+            return {"status": "occupied", "animals": {}}
+
+    return {"status": "unreadable", "reason": "troop_info missing", "animals": {}}
+
+
+def _sprite_to_tribe_unit(sprite_id: int) -> tuple[int, str] | None:
+    for low, high, tribe in SPRITE_TRIBE:
+        if low <= sprite_id <= high:
+            return tribe, f"t{sprite_id - low + 1}"
+    return None
+
+
+class _SmithyHTMLParser(HTMLParser):
+    """Extract per-unit upgrade levels from build.php?gid=13 HTML."""
+
+    def __init__(self, tribe: int | None = None) -> None:
+        super().__init__()
+        self.wanted_tribe = tribe
+        self.depth = 0
+        self.has_smithy_marker = False
+        self.in_research = False
+        self.research_depth = 0
+        self.research_unit: str | None = None
+        self.in_level = False
+        self.level_depth = 0
+        self.level_buf: list[str] = []
+        self.levels: dict[str, int] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        is_void = tag.lower() in _VOID_TAGS
+        if not is_void:
+            self.depth += 1
+        attr_map = dict(attrs)
+        cls = str(attr_map.get("class") or "")
+        tokens = set(cls.split())
+
+        if "gid13" in tokens:
+            self.has_smithy_marker = True
+
+        if not self.in_research and "research" in tokens:
+            self.in_research = True
+            self.research_depth = self.depth
+            self.research_unit = None
+            self.has_smithy_marker = True
+
+        if self.in_research:
+            if cls and self.research_unit is None:
+                match = _UNIT_SPRITE_RE.search(cls)
+                if match:
+                    mapped = _sprite_to_tribe_unit(int(match.group(1)))
+                    if mapped is not None:
+                        u_tribe, u_field = mapped
+                        if self.wanted_tribe is None or u_tribe == self.wanted_tribe:
+                            self.research_unit = u_field
+            if not self.in_level and "level" in tokens:
+                self.in_level = True
+                self.level_depth = self.depth
+                self.level_buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.in_level and self.depth == self.level_depth:
+            text = "".join(self.level_buf).strip()
+            # "等級 15 + 1" -> current completed level is 15 (the first integer).
+            match = _FIRST_INT_RE.search(text)
+            if match and self.research_unit:
+                lvl = max(0, min(20, int(match.group(0))))
+                self.levels[self.research_unit] = lvl
+            self.in_level = False
+            self.level_buf = []
+        if self.in_research and self.depth == self.research_depth:
+            self.in_research = False
+            self.research_unit = None
+        if tag.lower() not in _VOID_TAGS:
+            self.depth = max(0, self.depth - 1)
+
+    def handle_data(self, data: str) -> None:
+        if self.in_level and data:
+            self.level_buf.append(data)
+
+
+def parse_smithy_html(html: str, tribe: int | None = None) -> dict:
+    """Parse build.php?gid=13 HTML into {'status': 'ok' | 'missing', 'levels': {'t4': 15, ...}}."""
+    if not html or not html.strip():
+        return {"status": "missing", "levels": {}}
+    parser = _SmithyHTMLParser(tribe=tribe)
+    parser.feed(html)
+    if not parser.has_smithy_marker:
+        return {"status": "missing", "levels": {}}
+    return {"status": "ok", "levels": dict(parser.levels)}
+
+
+# ---------------------------------------------------------------- Playwright readers
+
+
+def read_oasis_animals(page, x: int, y: int) -> dict:
+    """Open position_details.php?x=&y= and read unoccupied oasis animals."""
+    url = position_link(SERVER, int(x), int(y))
+    try:
+        _goto(page, url)
+        try:
+            page.locator("#tileDetails, #troop_info").first.wait_for(timeout=6_000)
+        except Exception:
+            pass
+        html = page.evaluate(
+            """() => {
+                const node = document.querySelector('#tileDetails') || document.body;
+                return node ? node.outerHTML : '';
+            }"""
+        ) or ""
+        return parse_oasis_details_html(str(html))
+    except Exception as error:
+        return {"status": "unreadable", "reason": f"{type(error).__name__}: {error}"[:120], "animals": {}}
+
+
+def read_smithy_levels(page, village_id, tribe: int | None = None) -> dict:
+    """Open the village's Smithy (gid=13) and read all unit upgrade levels."""
+    if not village_id:
+        return {"status": "missing", "levels": {}}
+    urls = [
+        f"{SERVER}/build.php?gid=13&newdid={int(village_id)}",
+        f"{SERVER}/building?id=13&newdid={int(village_id)}",
+    ]
+    for url in urls:
+        try:
+            _goto(page, url)
+            try:
+                page.locator("#build").first.wait_for(timeout=5_000)
+            except Exception:
+                continue
+            html = page.evaluate(
+                """() => {
+                    const node = document.querySelector('#build') || document.body;
+                    return node ? node.outerHTML : '';
+                }"""
+            ) or ""
+            parsed = parse_smithy_html(str(html), tribe=tribe)
+            if parsed.get("status") == "ok":
+                return parsed
+        except Exception:
+            continue
+    return {"status": "missing", "levels": {}}

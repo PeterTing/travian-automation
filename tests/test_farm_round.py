@@ -640,3 +640,121 @@ class ManualReopen(RoundCase):
         self.red(NOW + 200)
         self.run_round(state=state, now=NOW + 300)
         self.assertIn("s12", self.calls["close"])
+
+
+class DynamicOasisClearing(RoundCase):
+    home = {"t4": 2000, "t5": 300, "t6": 300}
+
+    def setUp(self):
+        self.slots = [
+            row(2, 10, 0),
+            row(2, 11, 1, icon="3", raid_at=NOW - 400),
+            row(2, 12, 2, active=False),
+            row(2, 13, 3, active=False),
+        ]
+        self.oasis_by_xy = {}
+        self.smithy_calls = 0
+        self.smithy_levels = {"t4": 10, "t6": 10}
+        super().setUp()
+        self.saved["read_oasis_animals"] = module.read_oasis_animals
+        self.saved["read_smithy_levels"] = module.read_smithy_levels
+        module.read_oasis_animals = self.fake_read_oasis
+        module.read_smithy_levels = self.fake_read_smithy
+
+    def fake_read_oasis(self, page, x, y):
+        return dict(self.oasis_by_xy.get((int(x), int(y)), {"status": "ok", "animals": {}}))
+
+    def fake_read_smithy(self, page, village_id, tribe=None):
+        self.smithy_calls += 1
+        return {"status": "ok", "levels": dict(self.smithy_levels)}
+
+    def test_dynamic_count_and_zero_animal_floor_and_smithy_cache(self):
+        # x=11 has 10 bears -> Hun t4 L10 + 1 t6 L10 needs < 20 (much less than 200)
+        # x=12 has 0 animals -> floor of 5
+        # x=13 has 20 rats -> floor of 5
+        self.oasis_by_xy = {
+            (11, 0): {"status": "ok", "animals": {"bear": 10}},
+            (12, 0): {"status": "ok", "animals": {}},
+            (13, 0): {"status": "ok", "animals": {"rat": 20}},
+        }
+        self.run_round()
+        by_x = {x: dec["units"] for x, dec in self.calls["clear"]}
+        self.assertIn(11, by_x)
+        self.assertGreaterEqual(by_x[11]["t4"], 5)
+        self.assertLess(by_x[11]["t4"], 25)
+        self.assertEqual(by_x[11]["t6"], 1)
+        self.assertEqual(by_x[12], {"t4": 5, "t6": 1})
+        self.assertEqual(by_x[13], {"t4": 5, "t6": 1})
+        # Smithy read once and cached in state["smithy"]["500"]
+        self.assertEqual(self.smithy_calls, 1)
+        self.assertEqual(self.saved_state["smithy"]["500"]["levels"], {"t4": 10, "t6": 10})
+
+        # Second round within 6h TTL reuses cached Smithy without re-reading
+        state = dict(self.saved_state)
+        self.slots = [row(2, 10, 0), row(2, 11, 1, icon="3", raid_at=NOW + 100)]
+        self.run_round(state=state, now=NOW + 1800)
+        self.assertEqual(self.smithy_calls, 1)
+
+    def test_over_cap_closes_open_row_and_dedups_alert_without_blocking_next_candidate(self):
+        self.oasis_by_xy = {
+            (11, 0): {"status": "ok", "animals": {"elephant": 40, "croc": 40}},
+            (12, 0): {"status": "ok", "animals": {"elephant": 50}},
+            (13, 0): {"status": "ok", "animals": {"rat": 10}},
+        }
+        res = self.run_round()
+        text = res["alert_text"]
+        # x=11 (open red) and x=12 (closed candidate) are NOT cleared; x=13 still clears & opens!
+        cleared_xs = [x for x, _ in self.calls["clear"]]
+        self.assertEqual(cleared_xs, [13])
+        # Open red row x=11 was closed so it does not keep hitting elephants
+        self.assertIn("s211", self.calls["close"])
+        # Candidate x=13 still opened despite x=12 being over_cap
+        self.assertIn("s213", self.calls["open"])
+        self.assertIn("超過清兵上限", text)
+        self.assertIn("position_details.php?x=11&y=0", text)
+        self.assertIn("象×40、鱷魚×40", text)
+        self.assertIn("超過上限 200", text)
+
+        # Running again with same over-cap animals does NOT re-send the deduped alert
+        state = dict(self.saved_state)
+        self.calls["clear"].clear()
+        self.slots = [row(2, 10, 0), row(2, 12, 2, active=False)]
+        res2 = self.run_round(state=state, now=NOW + 600)
+        self.assertNotIn("超過清兵上限", res2["alert_text"])
+
+    def test_occupied_oasis_skips_clear_and_marks_ownership(self):
+        self.oasis_by_xy = {
+            (11, 0): {"status": "occupied", "animals": {}},
+            (12, 0): {"status": "ok", "animals": {}},
+            (13, 0): {"status": "ok", "animals": {}},
+        }
+        res = self.run_round()
+        cleared_xs = [x for x, _ in self.calls["clear"]]
+        self.assertEqual(sorted(cleared_xs), [12, 13])
+        self.assertIn("s211", self.calls["close"])
+        self.assertIn(rules.row_key(self.slots[1]), self.saved_state["ownership"])
+        self.assertIn("綠洲已被佔領", res["alert_text"])
+
+    def test_unreadable_oasis_falls_back_to_200(self):
+        self.oasis_by_xy = {
+            (11, 0): {"status": "unreadable", "reason": "dom changed", "animals": {}},
+        }
+        self.slots = [row(2, 10, 0), row(2, 11, 1, icon="3", raid_at=NOW - 400)]
+        self.run_round()
+        self.assertEqual(self.calls["clear"][0][1]["units"], {"t4": 200, "t6": 1})
+
+    def test_short_clear_alert_reports_dynamic_count_not_200(self):
+        self.home = {"t4": 10, "t5": 300, "t6": 300}
+        self.oasis_by_xy = {
+            (11, 0): {"status": "ok", "animals": {"bear": 10}},
+        }
+        self.slots = [row(2, 10, 0), row(2, 11, 1, icon="3", raid_at=NOW - 400)]
+        def fake_clear_short(page, *, village_id, x, y, decide, dry_run=False):
+            if dry_run:
+                return {"ok": True, "dry": True, "duration": None, "tribe": 7}
+            dec = decide(7, dict(self.home))
+            return {"ok": False, "held": True, "reason": dec["skip"], "decision": dec, "tribe": 7, "player": {"villages": {}}}
+        module.send_clear_wave = fake_clear_short
+        res = self.run_round()
+        self.assertIn("清兵兵力不足（需要 ", res["alert_text"])
+        self.assertNotIn("不足 200", res["alert_text"])
