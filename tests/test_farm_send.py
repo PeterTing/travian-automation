@@ -470,7 +470,11 @@ class RefusedAndTimeout(SendRound):
         lane_module.send_rows = partly
         lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
         saved = MEMORY["automations"]["farm_list"]["rules"]
-        self.assertIn(rules.row_key(self.rows[1]), saved.get("refused_rows") or {})
+        marks = saved.get("refused_rows") or {}
+        self.assertIn("list:1", marks)
+        self.assertTrue(marks["list:1"].get("partial"))
+        self.assertEqual(marks["list:1"].get("need"), {"t4": 1})
+        self.assertNotIn(rules.row_key(self.rows[1]), marks)
 
     def test_refused_rows_of_a_non_oasis_list_are_not_handed_to_the_plan(self):
         for item in self.rows:

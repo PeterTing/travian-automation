@@ -1312,9 +1312,18 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             marks = state.get("refused_rows") or {}
             # Rows the game refused one by one count as they are; a whole-list refusal only says the troops
             # were short, so close from the tail until the closed rows' troops cover that shortfall.
-            partial = sum(1 for slot in kept if row_key(slot) in marks)
-            deficit = refused_deficit(list_marks, home)
-            count = refused_close_count(kept, partial, deficit, bool(list_marks))
+            # Older per-row marks (before partial refusals were recorded per list) count their rows' troops.
+            legacy = [slot for slot in kept if row_key(slot) in marks and not isinstance(marks.get(row_key(slot)), dict)]
+            partial = len(legacy)
+            legacy_marks = []
+            if legacy:
+                need: dict = {}
+                for slot in legacy:
+                    for unit, value in (slot.get("troops") or {}).items():
+                        need[unit] = need.get(unit, 0) + int(value or 0)
+                legacy_marks = [{"need": need}]
+            deficit = refused_deficit(list(list_marks) + legacy_marks, home)
+            count = refused_close_count(kept, 0, deficit, bool(list_marks) or bool(legacy))
             extra = kept[len(kept) - count:] if count else []
             plan["open"] = []
             if extra:

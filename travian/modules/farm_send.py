@@ -361,8 +361,16 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
             # No troops for this row now; try it again on its own clock, like the next list click would.
             lane.row_retry[key] = sent_at + rng.uniform(*ROW_REFUSED_RETRY_SECONDS)
         if refused and classify_list(rows_by_list.get(list_id, []))[0] == "oasis":
-            for key in refused:
-                state.setdefault("refused_rows", {})[key] = sent_at
+            # Rows refused one by one: note what the refused rows needed. The troop plan then closes from
+            # the tail of the village's oasis rows until that shortfall is covered, as for a whole refusal.
+            need: dict = {}
+            for slot in rows:
+                if row_key(slot) in refused:
+                    for unit, value in (slot.get("troops") or {}).items():
+                        need[unit] = need.get(unit, 0) + int(value or 0)
+            state.setdefault("refused_rows", {})[f"list:{list_id}"] = {
+                "at": sent_at, "need": need, "rows": len(refused), "partial": True,
+            }
             refused_saved = True
         record_sent(state, done, sent_at, rng)
         stamp_grace_sends(state, done, sent_at, times)

@@ -315,11 +315,24 @@ class RefusedOasisRows(RoundCase):
         # Plan ran although the last plan was a minute ago, and closed as many rows as were refused, from the tail.
         self.assertEqual(self.calls["close"], [self.slots[4]["slot_id"]])
 
-    def test_an_early_refused_row_does_not_close_the_rows_before_the_tail(self):
+    def test_old_per_row_marks_close_by_the_shortfall_not_by_the_refused_count(self):
+        # Two refused rows of one t4 each; home has plenty, so one tail row is enough.
         state = {"planned_at": {"500": NOW - 60}, "refused_rows": {rules.row_key(self.slots[0]): NOW - 30,
                                                                   rules.row_key(self.slots[1]): NOW - 30}}
         self.run_round(state=state)
-        self.assertEqual(self.calls["close"], [self.slots[3]["slot_id"], self.slots[4]["slot_id"]])
+        self.assertEqual(self.calls["close"], [self.slots[4]["slot_id"]])
+
+    def test_partial_refusal_closes_tail_rows_until_the_shortfall_is_covered(self):
+        # The refused rows needed 5003 t4; home has 5000, so 3 short: three tail rows of one t4 each.
+        marks = {"list:2": {"at": NOW - 20, "need": {"t4": 5003}, "rows": 4, "partial": True}}
+        self.run_round(state={"planned_at": {"500": NOW - 60}, "refused_rows": marks})
+        self.assertEqual(self.calls["close"], [self.slots[2]["slot_id"], self.slots[3]["slot_id"], self.slots[4]["slot_id"]])
+        self.assertNotIn("list:2", self.saved_state.get("refused_rows") or {})
+
+    def test_partial_refusal_of_many_rows_closes_only_one_when_home_covers_them(self):
+        marks = {"list:2": {"at": NOW - 20, "need": {"t4": 4}, "rows": 4, "partial": True}}
+        self.run_round(state={"planned_at": {"500": NOW - 60}, "refused_rows": marks})
+        self.assertEqual(self.calls["close"], [self.slots[4]["slot_id"]])
 
     def test_without_refusals_the_plan_waits_its_20_minutes(self):
         state = {"planned_at": {"500": NOW - 60}}
