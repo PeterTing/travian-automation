@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 from travian.automations import dead_farm as dead_farm_auto
 from travian.functions import dead_farm as dead_farm_func
 from travian.modules.dead_farm_map import DeadFarmStore, MapVillage, field_id_to_coords
+from travian.modules.dead_farm_sync import build_tiered_sync_plan
 from travian.modules.dead_farm_scout import (
     SCOUT_MODE_DEFENSE,
     SCOUT_MODE_RESOURCES,
@@ -299,6 +300,40 @@ class TestScoutRadioAndUISyncSafety(unittest.TestCase):
         self.assertIn("戰報解析 1 筆", msg)
         self.assertIn("偵察發兵 1/2 波", msg)
         self.assertIn("羊單新建 1 張／新增 3 格", msg)
+
+    def test_build_tiered_sync_plan_emits_add_when_db_has_list_name_but_live_slots_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DeadFarmStore(Path(tmp) / "df.sqlite3")
+            server = "https://rog.x1.asia.travian.com"
+            store.upsert_target(
+                server,
+                village_id=6638,
+                x=98,
+                y=101,
+                tribe_id=7,
+                village_name="Gajeel Redfox",
+                player_id=1640,
+                player_name="Fairy Tail",
+                alliance_id=19,
+                alliance_name="ASI",
+                population=911,
+                inactive_days=3,
+                state="scout_failed_inactive",
+                farm_list_name="auto-dead-failed",
+                fail_reason="scout_losses",
+            )
+            plan = build_tiered_sync_plan(
+                store,
+                server,
+                existing_list_names={"auto-dead-failed"},
+                existing_slots_by_vid={},
+                trust_live_slots=True,
+                target_village_ids={6638},
+            )
+            self.assertEqual(len(plan.actions), 1)
+            self.assertEqual(plan.actions[0].action, "add")
+            self.assertEqual(plan.actions[0].to_list, "auto-dead-failed")
+            self.assertFalse(plan.actions[0].active)
 
 
 if __name__ == "__main__":

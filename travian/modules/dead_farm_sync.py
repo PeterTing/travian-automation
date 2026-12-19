@@ -98,12 +98,14 @@ def build_tiered_sync_plan(
     list_prefix: str = "auto-dead",
     target_village_ids: set[int] | None = None,
     excluded_coords: set[tuple[int, int]] | None = None,
+    trust_live_slots: bool = False,
 ) -> TieredSyncPlan:
     """Compute deterministic farm-list create/add/move/update/deactivate diff plan."""
     alloc_by_vid = {opt.target_village_id: opt for opt in allocations}
     probe_by_vid = {opt.target_village_id: opt for opt in probe_allocations}
     unprofitable_set = {int(v) for v in unprofitable_village_ids}
     existing_lists = {str(n) for n in existing_list_names}
+    has_live_slots = bool(trust_live_slots) and existing_slots_by_vid is not None
     slots_map = existing_slots_by_vid or {}
     excl = {(int(cx), int(cy)) for cx, cy in (excluded_coords or set())}
 
@@ -119,10 +121,16 @@ def build_tiered_sync_plan(
             continue
         state = str(target["state"])
         cur_slot = slots_map.get(vid)
-        cur_list = (cur_slot.get("list_name") if cur_slot else None) or target.get("farm_list_name")
-        cur_active = bool(cur_slot.get("active")) if cur_slot is not None else (state == STATE_ACTIVE)
-        cur_unit = cur_slot.get("unit") if cur_slot else target.get("assigned_unit")
-        cur_troops = int(cur_slot.get("troops") or 0) if cur_slot else int(target.get("assigned_troops") or 0)
+        if has_live_slots:
+            cur_list = cur_slot.get("list_name") if cur_slot else None
+            cur_active = bool(cur_slot.get("active")) if cur_slot is not None else False
+            cur_unit = cur_slot.get("unit") if cur_slot else None
+            cur_troops = int(cur_slot.get("troops") or 0) if cur_slot else 0
+        else:
+            cur_list = (cur_slot.get("list_name") if cur_slot else None) or target.get("farm_list_name")
+            cur_active = bool(cur_slot.get("active")) if cur_slot is not None else (state == STATE_ACTIVE)
+            cur_unit = cur_slot.get("unit") if cur_slot else target.get("assigned_unit")
+            cur_troops = int(cur_slot.get("troops") or 0) if cur_slot else int(target.get("assigned_troops") or 0)
 
         # 1. Failed scout / red or yellow sword -> auto-dead-failed (active=False)
         if state == STATE_SCOUT_FAILED_INACTIVE:

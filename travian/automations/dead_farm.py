@@ -522,6 +522,8 @@ def apply_tiered_sync_plan(
                     existing_coords.add(coord)
                     summary["added"] += 1
                     applied += 1
+                else:
+                    summary["errors"].append(f"add:{act.to_list}:{act.x}|{act.y}:ui_returned_false")
             except Exception as exc:
                 summary["errors"].append(f"add:{act.to_list}:{act.x}|{act.y}:{exc}")
         elif act.action == "deactivate":
@@ -949,6 +951,44 @@ def run_dead_farm_cycle(
                 )
                 failed_by_raider[nearest.village_id].add(int(t["village_id"]))
 
+    # Map live in-game managed slots by (raider_village_id -> target_village_id -> slot info)
+    live_slots_by_village: dict[int, dict[int, dict]] | None = None
+    if existing_slots_by_village is None and live_slots is not None:
+        live_slots_by_village = {}
+        vid_by_coord = {(int(t["x"]), int(t["y"])): int(t["village_id"]) for t in all_targets}
+        lname_by_lid = {
+            int(fl["id"]): str(fl.get("name") or "").strip()
+            for fl in (live_farm_lists or [])
+            if fl.get("id") is not None
+        }
+        v_by_lid = {
+            int(fl["id"]): int(fl["village_id"])
+            for fl in (live_farm_lists or [])
+            if fl.get("id") is not None and fl.get("village_id") is not None
+        }
+        for sl in live_slots:
+            if sl.get("x") is None or sl.get("y") is None:
+                continue
+            lid = sl.get("list_id")
+            lname = str(sl.get("list_name") or (lname_by_lid.get(int(lid), "") if lid is not None else "")).strip()
+            if not is_managed_dead_farm_list(lname):
+                continue
+            svid = sl.get("village_id")
+            if svid is None and lid is not None:
+                svid = v_by_lid.get(int(lid))
+            tvid = vid_by_coord.get((int(sl["x"]), int(sl["y"])))
+            if svid is not None and tvid is not None:
+                live_slots_by_village.setdefault(int(svid), {})[tvid] = {
+                    "list_name": lname,
+                    "active": bool(sl.get("active")),
+                    "unit": sl.get("unit"),
+                    "troops": int(sl.get("troops") or 0),
+                }
+
+    effective_slots_by_village = (
+        existing_slots_by_village if existing_slots_by_village is not None else live_slots_by_village
+    )
+
     sync_plans: dict[int, TieredSyncPlan] = {}
     for vid, vplan in per_village_plans.items():
         relevant_ids = (
@@ -968,13 +1008,16 @@ def run_dead_farm_cycle(
             probe_allocations=vplan.probe_allocations,
             unprofitable_village_ids=vplan.unprofitable_village_ids,
             existing_list_names=lists_by_vid.get(vid, set()),
-            existing_slots_by_vid=(existing_slots_by_village or {}).get(vid, {}),
+            existing_slots_by_vid=(
+                effective_slots_by_village.get(vid, {}) if effective_slots_by_village is not None else None
+            ),
             efficiency_buckets=buckets,
             pending_list_name=pending_list_name,
             probe_list_name=probe_list_name,
             failed_list_name=failed_list_name,
             target_village_ids=relevant_ids,
             excluded_coords=external_coords | other_managed,
+            trust_live_slots=(live_slots_by_village is not None),
         )
 
     # 4. Apply tiered sync plans to bot-managed auto-dead-* lists (never touches non-auto-dead-* lists)
