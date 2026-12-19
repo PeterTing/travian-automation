@@ -753,6 +753,9 @@ def _home_troops(page) -> dict:
             home[unit] = max(home.get(unit, 0), int(available))
         except (TypeError, ValueError):
             notes.append(f"{unit}:{row.get('text')}")
+    if not home and raw:
+        # Form loaded with unit inputs, but no unit has an available-count link: 0 troops at home.
+        return {str(row["unit"]): 0 for row in raw if row.get("unit")}
     if not home:
         print(f"patrol home unread {' | '.join(notes[:4])}", flush=True)
         try:

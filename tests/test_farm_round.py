@@ -681,8 +681,8 @@ class DynamicOasisClearing(RoundCase):
         by_x = {x: dec["units"] for x, dec in self.calls["clear"]}
         self.assertIn(11, by_x)
         self.assertGreaterEqual(by_x[11]["t4"], 5)
-        # raid two-stage with row troops {t4:1, t5:1, t6:1}: min_n=30 -> ceil(30*1.15)=35
-        self.assertEqual(by_x[11]["t4"], 35)
+        # raid two-stage with row troops {t4:1, t5:1, t6:1} + ~13m travel buffer (bear 10->11): min_n=36 -> ceil(36*1.15)=42
+        self.assertEqual(by_x[11]["t4"], 42)
         self.assertEqual(by_x[11]["t6"], 1)
         self.assertEqual(by_x[12], {"t4": 5, "t6": 1})
         self.assertEqual(by_x[13], {"t4": 5, "t6": 1})
@@ -808,3 +808,53 @@ class DynamicOasisClearing(RoundCase):
         res = self.run_round()
         self.assertIn("清兵兵力不足（需要 ", res["alert_text"])
         self.assertNotIn("不足 200", res["alert_text"])
+
+
+class ZeroOpenOasisAutoOpenTests(DynamicOasisClearing):
+    def test_zero_open_oasis_list_is_not_parked_and_auto_opens(self):
+        self.lists = [{"id": 707, "name": "oasis-2", "village_id": 500, "order": 0}]
+        self.slots = [
+            row(707, 10, 0, active=False),
+            row(707, 11, 1, active=False),
+        ]
+        self.home = {"t4": 500, "t5": 500, "t6": 500}
+        res = self.run_round()
+        self.assertEqual(res["lists_skipped"], [])
+        self.assertEqual(self.calls["open"], ["s70710", "s70711"])
+
+    def test_earlier_oasis_list_has_priority_over_later_zero_open_list(self):
+        self.lists = [
+            {"id": 483, "name": "oasis-1", "village_id": 500, "order": 0},
+            {"id": 707, "name": "oasis-2", "village_id": 500, "order": 1},
+        ]
+        # distance=3 => trip~1543s => waves=3 per row (need 3 of each unit per row).
+        # With 5% margin, home t5=10 => 9.5 usable => fits 3 rows total (need 9), not 4 (need 12).
+        self.slots = [
+            row(483, 10, 0, active=True),
+            row(483, 11, 1, active=False),
+            row(707, 12, 0, active=False),
+            row(707, 13, 1, active=False),
+        ]
+        self.home = {"t4": 200, "t5": 8, "t6": 200}
+        res = self.run_round()
+        self.assertEqual(res["lists_skipped"], [])
+        # Opens 483:11 first, then 707:12, stops before 707:13
+        self.assertEqual(self.calls["open"], ["s48311", "s70712"])
+
+    def test_red_sword_closed_row_in_zero_open_list_stays_protected(self):
+        self.lists = [{"id": 707, "name": "oasis-2", "village_id": 500, "order": 0}]
+        self.slots = [
+            row(707, 10, 0, active=False),
+            row(707, 11, 1, active=False),
+        ]
+        self.home = {"t4": 500, "t5": 500, "t6": 500}
+        state = {"closed": {rules.row_key(self.slots[0]): {"reason": "sword", "at": NOW - 300, "color": "red"}}}
+        self.run_round(state=state)
+        self.assertEqual(self.calls["open"], ["s70711"])
+
+    def test_zero_open_non_oasis_farm_list_still_stays_parked(self):
+        self.lists = [{"id": 99, "name": "villages", "village_id": 500, "order": 0}]
+        self.slots = [row(99, 10, 0, active=False, name="SomeVillage")]
+        res = self.run_round()
+        self.assertEqual(len(res["lists_skipped"]), 1)
+        self.assertEqual(res["lists_skipped"][0]["farm_list"]["id"], 99)

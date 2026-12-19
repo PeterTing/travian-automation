@@ -454,3 +454,40 @@ class RaidTwoStage(unittest.TestCase):
             self.assertEqual(res["min_n"], 77)
             self.assertEqual(res["surv_at_min"], {})
             self.assertEqual(res["count"], 89)
+
+
+class TravelTimeRespawnBufferTests(unittest.TestCase):
+    LV20 = {"t4": 20, "t5": 20, "t6": 20}
+    FARM = {"t4": 1, "t5": 1, "t6": 1}
+
+    def test_short_trip_stays_lean_and_long_trip_scales(self):
+        read = {"rat": 22, "spider": 6, "boar": 1}
+        short = oc.solve_oasis_clear(7, read, clear_unit="t4", extra_unit="t6",
+                                     smithy_levels=self.LV20, farm_troops=self.FARM, travel_s=600)
+        long_ = oc.solve_oasis_clear(7, read, clear_unit="t4", extra_unit="t6",
+                                     smithy_levels=self.LV20, farm_troops=self.FARM, travel_s=3514)
+        self.assertEqual(short["count"], 5)
+        self.assertGreater(long_["count"], short["count"])
+        self.assertLess(long_["count"], 40)
+
+    def test_164_166_buffered_clear_achieves_zero_followup_losses_against_respawned_animals(self):
+        pre_read = {"rat": 22, "spider": 6, "boar": 1}
+        actual_arrival = {"rat": 22, "spider": 16, "boar": 1}
+        sim = oc.solve_oasis_clear(
+            7, pre_read, clear_unit="t4", extra_unit="t6",
+            smithy_levels=self.LV20, farm_troops=self.FARM, travel_s=3514,
+        )
+        self.assertEqual(sim["animals"], pre_read)
+        self.assertEqual(sim["buffered_animals"], {"rat": 32, "spider": 16, "boar": 4})
+        self.assertEqual(sim["min_n"], 13)
+        self.assertEqual(sim["count"], 15)
+        # Verify stage 1 with count + stage 2 follow-up against actual arrival animals has 0 follow-up losses
+        r1 = oc.simulate_oasis_clear(7, {"t4": sim["count"], "t6": 1}, actual_arrival, smithy_levels=self.LV20, kind="raid")
+        surv = {
+            k: v - int(r1["defender_losses"].get(k, 0))
+            for k, v in actual_arrival.items()
+            if v - int(r1["defender_losses"].get(k, 0)) > 0
+        }
+        if surv:
+            r2 = oc.simulate_oasis_clear(7, self.FARM, surv, smithy_levels=self.LV20, kind="raid")
+            self.assertEqual(sum(int(v) for v in r2["attacker_losses"].values()), 0)

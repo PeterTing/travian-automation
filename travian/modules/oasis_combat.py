@@ -266,6 +266,39 @@ def _clean_levels(levels: dict | None) -> dict[str, int]:
     return out
 
 
+SMALL_ANIMALS = frozenset({"rat", "spider", "snake"})
+MEDIUM_ANIMALS = frozenset({"bat", "boar", "wolf"})
+LARGE_ANIMALS = frozenset({"bear", "croc", "tiger", "elephant"})
+
+
+def buffer_animals_for_travel(
+    animals: dict[str, int] | None,
+    travel_s: float | None,
+) -> dict[str, int]:
+    """Add a travel-time respawn cushion to present oasis animals.
+
+    Short trips (<10 min) stay lean; ~1-hour trips absorb mid-flight spawns
+    (e.g. +10 spiders on a 58.5 min march) without jumping to full-wipe caps.
+    """
+    norm = normalize_animals(animals)
+    if not norm or travel_s is None or float(travel_s) <= 0:
+        return norm
+    hours = float(travel_s) / 3600.0
+    out: dict[str, int] = {}
+    for key, count in norm.items():
+        if count <= 0:
+            continue
+        rel = _round_half_up(count * 0.35 * hours)
+        if key in SMALL_ANIMALS:
+            flat = _round_half_up(10.0 * hours)
+        elif key in MEDIUM_ANIMALS:
+            flat = _round_half_up(3.0 * hours)
+        else:
+            flat = _round_half_up(1.0 * hours)
+        out[key] = count + max(rel, flat)
+    return out
+
+
 def solve_oasis_clear(
     tribe: int,
     animals: dict[str, int] | None,
@@ -279,6 +312,7 @@ def solve_oasis_clear(
     margin: float = CLEAR_SAFETY_MARGIN,
     farm_troops: dict[str, int] | None = None,
     smithy_levels: dict[str, int] | None = None,
+    travel_s: float | None = None,
 ) -> dict:
     """Raid two-stage clearing count.
 
@@ -290,6 +324,11 @@ def solve_oasis_clear(
     """
     unit = clear_unit or CLEAR_UNIT.get(tribe)
     norm_animals = normalize_animals(animals)
+    sim_animals = (
+        buffer_animals_for_travel(norm_animals, travel_s)
+        if travel_s is not None and float(travel_s) > 0 and norm_animals
+        else norm_animals
+    )
     total_animals = sum(norm_animals.values())
     cap = max(1, int(cap or CLEAR_MAX_COUNT))
     floor = max(1, int(floor or CLEAR_MIN_COUNT))
@@ -299,6 +338,8 @@ def solve_oasis_clear(
         "cap": cap,
         "total_animals": total_animals,
         "animals": norm_animals,
+        "buffered_animals": sim_animals,
+        "travel_s": None if travel_s is None else float(travel_s),
         "unit": unit,
         "farm_troops": farm,
     }
@@ -321,10 +362,10 @@ def solve_oasis_clear(
         wave = {unit: n}
         if has_extra:
             wave[extra_unit] = 1
-        r1 = simulate_oasis_clear(tribe, wave, norm_animals, smithy_levels=levels, kind="raid")
+        r1 = simulate_oasis_clear(tribe, wave, sim_animals, smithy_levels=levels, kind="raid")
         surv = {
             k: v - int(r1["defender_losses"].get(k, 0))
-            for k, v in norm_animals.items()
+            for k, v in sim_animals.items()
             if v - int(r1["defender_losses"].get(k, 0)) > 0
         }
         if not surv:

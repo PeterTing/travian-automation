@@ -36,6 +36,7 @@ from travian.modules.farm_rules import (
     ownership_match,
     parse_ownership_notice,
     plan_village,
+    record_clearing_wave,
     refused_close_count,
     refused_deficit,
     position_link,
@@ -53,6 +54,7 @@ from travian.modules.farm_rules import (
     speed_inputs,
     start_grace,
     unit_label,
+    village_inflight_troops,
 )
 from travian.modules.farm_send import LANE, SendLane, arrivals_by_key, send_round, send_rows
 from travian.modules.oasis_combat import (
@@ -1338,13 +1340,15 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             return plans[village_key]
         plans[village_key] = None
         rows = []
+        all_oasis_rows = []
         for list_id in page_order:
             farm_list = info.get(list_id) or {}
-            if kinds.get(list_id) != "oasis" or not in_use(list_id):
+            if kinds.get(list_id) != "oasis":
                 continue
             if str(farm_list.get("village_id") or "") != village_key:
                 continue
             for slot in by_list.get(list_id, []):
+                all_oasis_rows.append(slot)
                 if oasis_row_action(slot, state, now) in {"ok", "clear", "grace", "candidate"}:
                     rows.append(slot)
         if not rows:
@@ -1377,6 +1381,16 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             return None
         factor, level = speed_for(village_id, village_key, tribe, home, rows)
         open_farm_lists(page, fresh=True)
+        inflight = village_inflight_troops(
+            all_oasis_rows,
+            state,
+            village_key,
+            tribe,
+            now,
+            world_speed=world_speed,
+            artifact=factor,
+            ts_level=level,
+        )
         plan = plan_village(
             rows,
             tribe,
@@ -1385,6 +1399,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             artifact=factor,
             ts_level=level,
             open_limit=0 if startup else None,
+            inflight=inflight,
         )
         if plan.get("unread"):
             alerts.every("plan_unread", village_key, f"{village_name(village_key)}：有列讀不到兵數或距離，暫不規劃")
@@ -1561,6 +1576,23 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         plan = village_plan(village_id, village_key) if village_id else None
         for slot in rows:
             if actions[row_key(slot)] == "close_red":
+                ckey = row_key(slot)
+                meta = (state.get("clear_meta") or {}).pop(ckey, None)
+                if isinstance(meta, dict):
+                    post_animals = None
+                    if hasattr(page, "goto") and slot.get("x") is not None and slot.get("y") is not None:
+                        try:
+                            post_info = read_oasis_animals(page, int(slot["x"]), int(slot["y"]))
+                            if post_info.get("status") == "ok":
+                                post_animals = post_info.get("animals")
+                            open_farm_lists(page, fresh=True)
+                        except Exception:
+                            post_animals = None
+                    print(
+                        f"farm close_red animals {farm_list.get('name')} {slot['x']}|{slot['y']} "
+                        f"pre={meta.get('animals')} post={post_animals} travel_s={meta.get('travel_s')}",
+                        flush=True,
+                    )
                 close_row(farm_list, slot, "sword", "oasis_red", "red")
         # Troops short: every row over the limit closes now. Fewer open rows is fine; too many is not.
         plan_close = {row_key(slot) for slot in (plan or {}).get("close", []) if str(slot["list_id"]) == list_id}
@@ -1652,6 +1684,12 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                         slow_preview = slowest_cavalry(tribe, slot.get("troops") or {})
                         sm_lvl = int(smithy_levels.get(clear_unit, 0)) if clear_unit else 0
                         ex_lvl = int(smithy_levels.get(slow_preview, 0)) if slow_preview else 0
+                        preview_units = {clear_unit: 1} if clear_unit else {}
+                        if slow_preview and slow_preview != clear_unit:
+                            preview_units[slow_preview] = 1
+                        travel_s = one_way_seconds(
+                            slot.get("distance"), clear_wave_speed(tribe, preview_units), world_speed, speed_factor, speed_level
+                        )
                         sim = solve_oasis_clear(
                             tribe,
                             oasis_info.get("animals"),
@@ -1662,11 +1700,13 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                             cap=cap,
                             farm_troops=slot.get("troops") or {},
                             smithy_levels=smithy_levels,
+                            travel_s=travel_s,
                         )
                         action_tag = "over_cap" if sim["over_cap"] else "send"
                         print(
                             f"farm clear sim village={village_key} {farm_list.get('name')} {slot['x']}|{slot['y']} "
-                            f"mode={sim.get('mode')} animals={sim['animals']} smithy={smithy_levels} "
+                            f"mode={sim.get('mode')} animals={sim['animals']} buffered={sim.get('buffered_animals')} "
+                            f"travel_s={int(travel_s) if travel_s else 0} smithy={smithy_levels} "
                             f"farm_troops={sim.get('farm_troops')} min_n={sim['min_n']} "
                             f"count={sim['count']} surv_at_min={sim.get('surv_at_min')} cap={cap} action={action_tag}",
                             flush=True,
@@ -1702,6 +1742,12 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                         s_prev = slowest_cavalry(form_tribe, slot.get("troops") or {})
                         sm_l = int(slevels.get(c_unit, 0))
                         ex_l = int(slevels.get(s_prev, 0)) if s_prev else 0
+                        p_units = {c_unit: 1}
+                        if s_prev and s_prev != c_unit:
+                            p_units[s_prev] = 1
+                        travel_s2 = one_way_seconds(
+                            slot.get("distance"), clear_wave_speed(form_tribe, p_units), world_speed, speed_factor, speed_level
+                        )
                         sim2 = solve_oasis_clear(
                             form_tribe,
                             oinfo.get("animals"),
@@ -1712,11 +1758,13 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                             cap=cap,
                             farm_troops=slot.get("troops") or {},
                             smithy_levels=slevels,
+                            travel_s=travel_s2,
                         )
                         action_tag2 = "over_cap" if sim2["over_cap"] else "send"
                         print(
                             f"farm clear sim village={village_key} {farm_list.get('name')} {slot['x']}|{slot['y']} "
-                            f"mode={sim2.get('mode')} animals={sim2['animals']} smithy={slevels} "
+                            f"mode={sim2.get('mode')} animals={sim2['animals']} buffered={sim2.get('buffered_animals')} "
+                            f"travel_s={int(travel_s2) if travel_s2 else 0} smithy={slevels} "
                             f"farm_troops={sim2.get('farm_troops')} min_n={sim2['min_n']} "
                             f"count={sim2['count']} surv_at_min={sim2.get('surv_at_min')} cap={cap} action={action_tag2}",
                             flush=True,
@@ -1768,6 +1816,14 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                         slot.get("distance"), clear_wave_speed(tribe, units), world_speed, factor_, level_
                     )
                 clear_legs[key] = (departed, None if leg is None else float(leg), dict(units), tribe)
+                if leg is not None and float(leg) > 0:
+                    record_clearing_wave(state, village_key, key, units, departed, 2.0 * float(leg))
+                if oasis_info.get("status") == "ok":
+                    state.setdefault("clear_meta", {})[key] = {
+                        "animals": dict(oasis_info.get("animals") or {}),
+                        "travel_s": None if leg is None else float(leg),
+                        "at": departed,
+                    }
                 measured = measured_speed_factor(slot.get("distance"), tribe, units, world_speed, result.get("duration"))
                 if measured is not None:
                     remember_speed(state, village_key, now, factor=measured)
@@ -1880,7 +1936,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         for list_id in page_order:
             farm_list = info.get(list_id) or {}
             village_id = farm_list.get("village_id")
-            if kinds.get(list_id) == "oasis" and in_use(list_id) and village_id and str(village_id) not in planned:
+            if kinds.get(list_id) == "oasis" and village_id and str(village_id) not in planned:
                 planned.add(str(village_id))
                 village_plan(village_id, str(village_id))
     lane.plans_ready.set()
@@ -1890,7 +1946,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     for farm_list in lists:
         key = str(farm_list["id"])
         rows = by_list.get(key, [])
-        if rows and not in_use(key):
+        if rows and kinds.get(key) != "oasis" and not in_use(key):
             skipped.append({"farm_list": farm_list, "reason": "inactive"})
             continue
         cover_sends()

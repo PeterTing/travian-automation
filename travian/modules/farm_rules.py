@@ -122,7 +122,7 @@ def normalize_rules(raw: dict | None) -> dict:
     for name in (
         "row_sent", "row_target", "grace", "closed", "ownership", "notified", "alerted", "planned_at", "speed",
         "smithy", "follow_after", "refused_rows", "close_retry", "reopen_after", "plan_total", "open_pending",
-        "allow_yellow", "reopened_red",
+        "allow_yellow", "reopened_red", "clearing_waves", "clear_meta",
     ):
         value = raw.get(name)
         state[name] = dict(value) if isinstance(value, dict) else {}
@@ -142,6 +142,16 @@ def prune_rules(state: dict, now: float) -> None:
         key: grace
         for key, grace in state["grace"].items()
         if now - float(grace.get("sent_at") or 0) < GRACE_MAX_SECONDS + NOTE_KEEP_SECONDS
+    }
+    state["clearing_waves"] = {
+        key: wave
+        for key, wave in (state.get("clearing_waves") or {}).items()
+        if isinstance(wave, dict) and float(wave.get("return_at") or 0) > now
+    }
+    state["clear_meta"] = {
+        key: meta
+        for key, meta in (state.get("clear_meta") or {}).items()
+        if isinstance(meta, dict) and now - float(meta.get("at") or 0) < GRACE_MAX_SECONDS + NOTE_KEEP_SECONDS
     }
 
 
@@ -741,6 +751,100 @@ def refused_close_count(kept: list, partial: int, deficit: dict, whole_refused: 
     return min(count, len(kept))
 
 
+def record_clearing_wave(
+    state: dict,
+    village_key: str,
+    row_k: str,
+    units: dict,
+    sent_at: float,
+    round_trip: float | None,
+) -> None:
+    """Remember an in-flight clearing wave so plan_village counts it until it returns home."""
+    clean = {str(u): int(v or 0) for u, v in (units or {}).items() if int(v or 0) > 0}
+    if not clean or round_trip is None or float(round_trip) <= 0:
+        return
+    stamp = float(sent_at)
+    wave_key = f"{village_key}:{row_k}:{int(stamp * 1000)}"
+    state.setdefault("clearing_waves", {})[wave_key] = {
+        "village": str(village_key),
+        "units": clean,
+        "sent_at": stamp,
+        "return_at": stamp + float(round_trip),
+    }
+
+
+def closed_rows_inflight(
+    rows: list,
+    state: dict,
+    tribe,
+    now: float,
+    *,
+    gap: float = PLAN_GAP_SECONDS,
+    world_speed: float = 1.0,
+    artifact: float = 1.0,
+    ts_level=0,
+) -> dict[str, int]:
+    """Troops still on the road from recently closed oasis rows (within their return window)."""
+    row_sent = state.get("row_sent") or {}
+    out: dict[str, int] = {}
+    for slot in rows or []:
+        if slot.get("active"):
+            continue
+        sent = row_sent.get(row_key(slot))
+        if sent is None:
+            continue
+        plan = row_plan_need(slot, tribe, gap, world_speed, artifact, ts_level)
+        if plan is None:
+            continue
+        age = float(now) - float(sent)
+        if age < -60.0 or age >= plan["trip"]:
+            continue
+        remaining = plan["trip"] - max(0.0, age)
+        if remaining <= 0:
+            continue
+        waves_out = min(plan["out"] or 1, math.ceil(remaining / gap))
+        for unit, value in plan["per_wave"].items():
+            out[unit] = out.get(unit, 0) + value * waves_out
+    return out
+
+
+def clearing_waves_inflight(state: dict, village_key: str, now: float) -> dict[str, int]:
+    """Troops currently out on clearing waves for village_key at time now."""
+    out: dict[str, int] = {}
+    vkey = str(village_key)
+    for wave in (state.get("clearing_waves") or {}).values():
+        if not isinstance(wave, dict) or str(wave.get("village") or "") != vkey:
+            continue
+        sent_at = float(wave.get("sent_at") or 0)
+        return_at = float(wave.get("return_at") or 0)
+        if sent_at - 60.0 <= float(now) < return_at:
+            for unit, value in (wave.get("units") or {}).items():
+                if int(value or 0) > 0:
+                    out[str(unit)] = out.get(str(unit), 0) + int(value)
+    return out
+
+
+def village_inflight_troops(
+    rows: list,
+    state: dict,
+    village_key: str,
+    tribe,
+    now: float,
+    *,
+    gap: float = PLAN_GAP_SECONDS,
+    world_speed: float = 1.0,
+    artifact: float = 1.0,
+    ts_level=0,
+) -> dict[str, int]:
+    """Combined in-flight troops not covered by active oasis rows: recently closed rows + clearing waves."""
+    out = closed_rows_inflight(
+        rows, state, tribe, now, gap=gap, world_speed=world_speed, artifact=artifact, ts_level=ts_level
+    )
+    for unit, value in clearing_waves_inflight(state, village_key, now).items():
+        out[unit] = out.get(unit, 0) + value
+    return out
+
+
 def plan_village(
     rows: list,
     tribe,
@@ -751,6 +855,7 @@ def plan_village(
     open_limit: int | None = None,
     artifact: float = 1.0,
     ts_level=0,
+    inflight: dict | None = None,
 ) -> dict:
     """Which oasis rows of one village fit the troops.
 
@@ -772,6 +877,9 @@ def plan_village(
         if slot.get("active"):
             for key, value in plan["per_wave"].items():
                 total[key] = total.get(key, 0) + value * plan["out"]
+    for key, value in (inflight or {}).items():
+        if int(value or 0) > 0:
+            total[key] = total.get(key, 0) + int(value)
     used: dict[str, int] = {}
     keep, close, opened = [], [], []
 

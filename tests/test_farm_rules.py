@@ -485,3 +485,54 @@ class ClearDemandReserve(unittest.TestCase):
         demand = rules.clear_demand(2, self.oasis(3, {"t1": 1, "t6": 1}), [], 900)
         wave = rules.clear_wave(2, {"t1": 1, "t6": 1}, {"t1": 900, "t6": 300}, ["t6"], demand=demand)
         self.assertEqual(wave["units"], {"t1": 200})
+
+
+class InflightTroopsTests(unittest.TestCase):
+    def test_closed_rows_inflight_tracks_return_window_and_avoids_double_count(self):
+        # Hun t4/t5/t6 (slowest t6 = 14 f/h). distance=7 => leg=1800s, trip=3600s, gap=600s => waves=7, out=6.
+        slot = {
+            "list_id": 1, "x": 10, "y": 10, "active": False,
+            "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 7.0,
+        }
+        now = 10_000.0
+        state = rules.normalize_rules({"row_sent": {rules.row_key(slot): now - 100.0}})
+        # Just sent 100s ago -> remaining 3500s -> capped at out=6
+        self.assertEqual(rules.closed_rows_inflight([slot], state, 7, now), {"t4": 6, "t5": 6, "t6": 6})
+        # Halfway back (1800s elapsed -> 1800s remaining -> 3 waves still out)
+        self.assertEqual(rules.closed_rows_inflight([slot], state, 7, now + 1700.0), {"t4": 3, "t5": 3, "t6": 3})
+        # Fully returned (3600s elapsed -> 0 waves out, no double count with home)
+        self.assertEqual(rules.closed_rows_inflight([slot], state, 7, now + 3500.0), {})
+        # Active rows are ignored here (already counted in plan_village)
+        active_slot = {**slot, "active": True}
+        self.assertEqual(rules.closed_rows_inflight([active_slot], state, 7, now), {})
+
+    def test_clearing_waves_inflight_and_prune(self):
+        state = rules.normalize_rules({})
+        now = 10_000.0
+        rules.record_clearing_wave(state, "18818", "1397:164|166", {"t4": 189, "t6": 1}, now, 7028.0)
+        self.assertEqual(rules.clearing_waves_inflight(state, "18818", now + 1000.0), {"t4": 189, "t6": 1})
+        self.assertEqual(rules.clearing_waves_inflight(state, "17314", now + 1000.0), {})
+        # Once returned, no longer counted and pruned
+        self.assertEqual(rules.clearing_waves_inflight(state, "18818", now + 7028.0), {})
+        rules.prune_rules(state, now + 7028.0)
+        self.assertEqual(state["clearing_waves"], {})
+
+    def test_plan_village_inflight_prevents_close_spiral(self):
+        # 2 active rows + 1 recently closed row (distance=7, trip=3600, out=6, need=7 each).
+        # Village actually owns 21 of each unit: 14 on the 2 active rows (12 out, 2 home) + 6 still out from the closed row + 1 spare home = 3 at home.
+        # Without inflight, total = 3 + 12 = 15 -> only keeps 2 rows barely, or if 1 more troop is out on a clearing wave, closes a row.
+        rows = [
+            {"list_id": 1, "x": 1, "y": 1, "order": 0, "active": True, "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 7.0},
+            {"list_id": 1, "x": 2, "y": 1, "order": 1, "active": True, "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 7.0},
+            {"list_id": 1, "x": 3, "y": 1, "order": 2, "active": False, "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 7.0},
+        ]
+        # Suppose 2 active rows need 14, and home currently has only 1 because 6 are on the closed row + 5 on a clearing wave.
+        home = {"t4": 1, "t5": 1, "t6": 1}
+        without = rules.plan_village(rows, 7, home)
+        self.assertEqual(len(without["close"]), 1)  # false drop spiral!
+        state = rules.normalize_rules({"row_sent": {rules.row_key(rows[2]): 9900.0}})
+        rules.record_clearing_wave(state, "17314", "1:3|1", {"t4": 5, "t6": 1}, 9900.0, 3600.0)
+        inflight = rules.village_inflight_troops(rows, state, "17314", 7, 10_000.0)
+        with_inf = rules.plan_village(rows, 7, home, inflight=inflight)
+        self.assertEqual(with_inf["close"], [])
+        self.assertEqual(with_inf["total"]["t4"], 1 + 12 + 6 + 5)
