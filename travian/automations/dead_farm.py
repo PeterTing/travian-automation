@@ -496,10 +496,19 @@ def apply_tiered_sync_plan(
     # Map existing managed slots for this village by (list_name, x, y) -> slot_id
     slot_id_by_key: dict[tuple[str, int, int], Any] = {}
     name_by_lid = {int(fl["id"]): str(fl.get("name") or "").strip() for fl in current_lists if fl.get("id") is not None}
+    vid_by_lid = {
+        int(fl["id"]): int(fl["village_id"])
+        for fl in current_lists
+        if fl.get("id") is not None and fl.get("village_id") is not None
+    }
     for sl in slots or []:
-        if sl.get("village_id") != int(village_id):
+        sl_lid = sl.get("list_id")
+        sl_vid = sl.get("village_id")
+        if sl_vid is None and sl_lid is not None:
+            sl_vid = vid_by_lid.get(int(sl_lid))
+        if sl_vid != int(village_id):
             continue
-        lname = str(sl.get("list_name") or name_by_lid.get(int(sl.get("list_id") or 0), "")).strip()
+        lname = str(sl.get("list_name") or name_by_lid.get(int(sl_lid or 0), "")).strip()
         if not is_managed_dead_farm_list(lname, prefix=list_prefix):
             continue
         if sl.get("x") is not None and sl.get("y") is not None and sl.get("slot_id") is not None:
@@ -999,11 +1008,20 @@ def run_dead_farm_cycle(
                 svid = v_by_lid.get(int(lid))
             tvid = vid_by_coord.get((int(sl["x"]), int(sl["y"])))
             if svid is not None and tvid is not None:
+                raw_troops = sl.get("troops")
+                sl_unit = sl.get("unit")
+                if isinstance(raw_troops, dict):
+                    pos = [(str(k), int(v)) for k, v in raw_troops.items() if int(v or 0) > 0]
+                    if not sl_unit and pos:
+                        sl_unit = pos[0][0]
+                    sl_troops = sum(v for _, v in pos)
+                else:
+                    sl_troops = int(raw_troops or 0)
                 live_slots_by_village.setdefault(int(svid), {})[tvid] = {
                     "list_name": lname,
                     "active": bool(sl.get("active")),
-                    "unit": sl.get("unit"),
-                    "troops": int(sl.get("troops") or 0),
+                    "unit": sl_unit,
+                    "troops": sl_troops,
                 }
 
     effective_slots_by_village = (

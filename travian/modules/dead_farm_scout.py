@@ -133,6 +133,7 @@ class _ScoutReportHTMLParser(HTMLParser):
         self.all_map_links: list[str] = []
         self.resources: dict[str, int] = {}
         self._capture_res_key: str | None = None
+        self._pending_res_key: str | None = None
         self._res_buf: list[str] = []
         self.text_chunks: list[str] = []
 
@@ -182,8 +183,28 @@ class _ScoutReportHTMLParser(HTMLParser):
             self.cell_buf = []
 
         res_attr = attr_map.get("data-resource", "").lower()
+        cls_tokens = set(cls.lower().split())
         if res_attr in {"wood", "clay", "iron", "crop"}:
             self._capture_res_key = res_attr
+            self._res_buf = []
+        elif tag == "i":
+            for token, key in (
+                ("lumber", "wood"),
+                ("wood", "wood"),
+                ("clay", "clay"),
+                ("iron", "iron"),
+                ("crop", "crop"),
+                ("r1", "wood"),
+                ("r2", "clay"),
+                ("r3", "iron"),
+                ("r4", "crop"),
+            ):
+                if token in cls_tokens:
+                    self._pending_res_key = key
+                    break
+        elif tag == "span" and "value" in cls_tokens and self._pending_res_key is not None:
+            self._capture_res_key = self._pending_res_key
+            self._pending_res_key = None
             self._res_buf = []
         else:
             for code, key in (("r1", "wood"), ("r2", "clay"), ("r3", "iron"), ("r4", "crop")):
@@ -199,7 +220,9 @@ class _ScoutReportHTMLParser(HTMLParser):
             self.cell_buf = []
         elif tag == "tbody":
             self.in_units_tbody = False
-        elif tag == "tr" and self.in_tr:
+        if tag == "tr":
+            self._pending_res_key = None
+        if tag == "tr" and self.in_tr:
             self.in_tr = False
             active = self._active_role()
             if active == "attacker":
@@ -534,8 +557,15 @@ def apply_scout_report(
             sort_keys=True,
         )
 
-    if report.scout_type in {SCOUT_MODE_RESOURCES, "both"} or prev_state == STATE_SCOUT_RES_QUEUED:
+    has_resource_intel = (
+        report.scout_type in {SCOUT_MODE_RESOURCES, "both"}
+        and report.total_resources is not None
+    )
+    if has_resource_intel:
         new_state = STATE_SCOUTED_READY
+        next_mode = None
+    elif prev_state in {STATE_SCOUTED_READY, STATE_ACTIVE} and target.get("resources_json"):
+        new_state = prev_state
         next_mode = None
     else:
         new_state = STATE_SCOUT_RES_QUEUED

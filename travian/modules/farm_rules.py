@@ -39,7 +39,7 @@ GRACE_SLACK_SECONDS = 90
 # The follow-up wave must land at least this long after the clearing wave.
 FOLLOW_MARGIN_SECONDS = 30
 GRACE_MAX_SECONDS = 3 * 3600
-REOPEN_HEADROOM = 0.015
+REOPEN_HEADROOM = 0.005
 PLAN_INTERVAL_SECONDS = 20 * 60
 NOTE_KEEP_SECONDS = 7 * 24 * 3600
 ROW_SENDS_KEEP_SECONDS = 6 * 3600
@@ -439,7 +439,7 @@ def steady_troop_need(
     for key, disc in discrete.items():
         max_list = max((bag.get(key, 0) for bag in by_list.values()), default=0)
         # Rows are sent staggered across [600, 640]s rather than as one 100-row simultaneous burst.
-        burst = min(max_list, max(10, math.ceil(max_list * 0.25)))
+        burst = min(max_list, max(6, math.ceil(max_list * 0.12)))
         cont = math.ceil(exact.get(key, 0.0)) + burst
         out[key] = min(disc, cont)
     return out
@@ -476,6 +476,8 @@ def clear_demand(
                 target[key] = target.get(key, 0) + value * times
 
     planned_oasis: list[tuple[dict, dict]] = []
+    oasis_by_list: dict[object, dict[str, int]] = {}
+    oasis_total_wave: dict[str, int] = {}
     for slot in oasis_rows:
         plan = row_plan_need(slot, tribe, gap, world_speed, artifact, ts_level)
         troops = {key: int(value or 0) for key, value in (slot.get("troops") or {}).items()}
@@ -486,19 +488,22 @@ def clear_demand(
             add(steady, troops, 1)
             sends = max(1, math.ceil(span / CLEAR_SEND_ROUND_SECONDS))
         add(window, troops, sends)
-        add(burst, troops, 1)
+        add(oasis_total_wave, troops, 1)
+        add(oasis_by_list.setdefault(slot.get("list_id"), {}), troops, 1)
     if planned_oasis:
         add(steady, steady_troop_need(planned_oasis, gap=gap), 1)
+    if oasis_total_wave:
+        for key, total_w in oasis_total_wave.items():
+            max_l = max((bag.get(key, 0) for bag in oasis_by_list.values()), default=0)
+            burst[key] = min(total_w, max(15, math.ceil(max_l * 0.35)))
     for slot in farm_rows:
         troops = {key: int(value or 0) for key, value in (slot.get("troops") or {}).items()}
         trip = round_trip_seconds(slot.get("distance"), tribe, troops, world_speed, artifact, ts_level)
-        # Steady capacity compares against the plan total, which is home + the oasis
-        # waves on the road. Troops of non-oasis rows that are on the road are not in
-        # that total, so only the wave a non-oasis row needs at home (one round) counts.
         add(steady, troops, 1)
         sends = 1 if trip is None else max(1, math.ceil(span / CLEAR_SEND_ROUND_SECONDS))
         add(window, troops, sends)
-        add(burst, troops, 1)
+        if not oasis_total_wave:
+            add(burst, troops, 1)
     return {"steady": steady, "window": window, "burst": burst}
 
 

@@ -16,6 +16,7 @@ from travian.modules.dead_farm_scout import (
     SCOUT_MODE_RESOURCES,
     STATE_SCOUT_DEF_QUEUED,
     STATE_SCOUT_RES_QUEUED,
+    apply_scout_report,
     parse_scout_report_html,
 )
 from travian.modules.dead_farm_sync import TieredSlotAction, TieredSyncPlan
@@ -341,6 +342,64 @@ class TestScoutRadioAndUISyncSafety(unittest.TestCase):
             self.assertEqual(plan.actions[0].action, "add")
             self.assertEqual(plan.actions[0].to_list, "auto-dead-failed")
             self.assertFalse(plan.actions[0].active)
+
+    def test_parse_t46_sibling_lumber_clay_iron_crop_resource_report(self):
+        html = """
+        <div class="header">
+          <a href="/map?d=35139">12-S-2C</a>
+          <a href="/map?d=43605">DEMIRDEN Köyü</a>
+        </div>
+        <div class="role attacker">
+          <table><tbody class="units">
+            <tr><th>部隊</th><td>0</td><td>0</td><td>0</td><td>1</td></tr>
+            <tr><th>傷亡</th><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+          </tbody></table>
+        </div>
+        <table class="additionalInformation"><tbody class="infos"><tr><th>資源</th><td>
+          <div class="inlineIconList resourceWrapper">
+            <div class="inlineIcon resources"><i class="lumber"></i><span class="value ">1200</span></div>
+            <div class="inlineIcon resources"><i class="clay"></i><span class="value ">1200</span></div>
+            <div class="inlineIcon resources"><i class="iron"></i><span class="value ">1200</span></div>
+            <div class="inlineIcon resources"><i class="crop"></i><span class="value ">1200</span></div>
+          </div>
+        </td></tr></tbody></table>
+        <div class="role defender">
+          <table><tbody class="units">
+            <tr><th>部隊</th><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+          </tbody></table>
+        </div>
+        """
+        parsed = parse_scout_report_html(html, report_id="156398480", map_radius=200)
+        self.assertEqual(parsed.scout_type, SCOUT_MODE_RESOURCES)
+        self.assertEqual((parsed.wood, parsed.clay, parsed.iron, parsed.crop), (1200, 1200, 1200, 1200))
+        self.assertEqual(parsed.total_resources, 4800)
+        self.assertEqual((parsed.target_x, parsed.target_y), (96, 92))
+
+    def test_defense_report_while_res_queued_does_not_advance_to_ready(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DeadFarmStore(Path(tmp) / "df.sqlite3")
+            server = "https://rog.x1.asia.travian.com"
+            store.upsert_candidate(
+                server,
+                DeadFarmCandidate(8279, 96, 92, 3, "DEMIRDEN", 99, "P", None, None, 100, 3, 10.0),
+            )
+            store.update_target(server, 8279, state=STATE_SCOUT_RES_QUEUED)
+            def_rep = parse_scout_report_html(
+                '<a href="/map?d=35139">A</a><a href="/map?d=43605">D</a>'
+                '<div class="role attacker"><table><tbody class="units"><tr><th>部隊</th><td>0</td><td>0</td><td>0</td><td>1</td></tr><tr><th>傷亡</th><td>0</td><td>0</td><td>0</td><td>0</td></tr></tbody></table></div>'
+                '<div class="role defender"><table><tbody class="units"><tr><th>部隊</th><td>0</td><td>0</td><td>0</td><td>0</td></tr></tbody></table>沒有防禦建築</div>',
+                report_id="156389000",
+                map_radius=200,
+            )
+            tr = apply_scout_report(store, server, 8279, def_rep)
+            self.assertEqual(tr.new_state, STATE_SCOUT_RES_QUEUED)
+            self.assertIsNone(store.get_target(server, 8279)["resources_json"])
+
+    def test_estimate_raw_haul_reads_resources_json_column(self):
+        from travian.modules.dead_farm_planner import estimate_raw_haul
+        haul, src = estimate_raw_haul({"resources_json": '{"wood": 1200, "clay": 1200, "iron": 1200, "crop": 1200, "total": 4800}'})
+        self.assertEqual(src, "scout_estimate")
+        self.assertEqual(haul, 2400.0)
 
 
 if __name__ == "__main__":

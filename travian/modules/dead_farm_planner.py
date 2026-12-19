@@ -6,6 +6,7 @@ per-village surplus troops.
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass, field
 
@@ -165,6 +166,16 @@ def estimate_raw_haul(
         return float(raid_metrics.avg_haul), "raid_history_24h"
 
     scouted = float(target.get("scouted_resources") or 0.0)
+    if scouted <= 0.0 and target.get("resources_json"):
+        try:
+            rdata = json.loads(str(target["resources_json"]))
+            if isinstance(rdata, dict):
+                scouted = float(
+                    rdata.get("total")
+                    or sum(float(rdata.get(k) or 0.0) for k in ("wood", "clay", "iron", "crop"))
+                )
+        except Exception:
+            scouted = 0.0
     if scouted > 0.0:
         return scouted * max(0.05, min(1.0, float(scout_capture_ratio))), "scout_estimate"
     return 0.0, "none"
@@ -233,9 +244,9 @@ def evaluate_village_unit_option(
         attacker_tribe=village.tribe,
         unit=unit,
         smithy_level=int(village.smithy_levels.get(unit, 0) or 0),
-        defender_tribe=int(target.get("tribe") or 1),
-        wall_level=int(target.get("scouted_wall_level") or 0),
-        residence_level=int(target.get("scouted_residence_level") or 0),
+        defender_tribe=int(target.get("tribe") or target.get("tribe_id") or 1),
+        wall_level=int(target.get("scouted_wall_level") or target.get("wall_level") or 0),
+        residence_level=int(target.get("scouted_residence_level") or target.get("residence_level") or 0),
         attacker_pop=float(village.population or 100.0),
         defender_pop=float(target.get("population") or 10.0),
         max_expected_loss=max_expected_loss,
