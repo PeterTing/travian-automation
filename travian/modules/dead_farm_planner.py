@@ -15,6 +15,7 @@ from travian.modules.dead_farm_combat import (
     TRIBE_UNITS,
     get_unit_stats,
     scout_unit_for_tribe,
+    min_troops_for_unit,
     solve_min_zero_loss_troops,
 )
 from travian.modules.dead_farm_map import RaidMetrics, toroidal_distance
@@ -146,6 +147,27 @@ def select_scout_village(
     return best[2], best[3]
 
 
+def is_target_excluded(
+    target: dict,
+    excluded_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    excluded_players: str | list[str] | tuple[str, ...] | set[str] | None = None,
+) -> bool:
+    """Return True if target matches any excluded alliance (name/tag/id) or player (name/id)."""
+    excl_a = {tok.lower() for tok in parse_csv_tokens(excluded_alliances)}
+    excl_p = {tok.lower() for tok in parse_csv_tokens(excluded_players)}
+    if excl_a:
+        aname = str(target.get("alliance_name") or target.get("alliance") or "").strip().lower()
+        aid = str(target.get("alliance_id") or "").strip().lower()
+        if (aname and aname in excl_a) or (aid and aid in excl_a):
+            return True
+    if excl_p:
+        pname = str(target.get("player_name") or target.get("player") or "").strip().lower()
+        pid = str(target.get("player_id") or "").strip().lower()
+        if (pname and pname in excl_p) or (pid and pid in excl_p):
+            return True
+    return False
+
+
 def estimate_raw_haul(
     target: dict,
     raid_metrics: RaidMetrics | None = None,
@@ -176,8 +198,19 @@ def estimate_raw_haul(
                 )
         except Exception:
             scouted = 0.0
-    if scouted > 0.0:
-        return scouted * max(0.05, min(1.0, float(scout_capture_ratio))), "scout_estimate"
+    scout_est = scouted * max(0.05, min(1.0, float(scout_capture_ratio))) if scouted > 0.0 else 0.0
+
+    # Fast-shrink: even after 1-2 raids, if actual haul is far below scout_est, shrink immediately
+    if (
+        raid_metrics is not None
+        and raid_metrics.raid_count >= 1
+        and raid_metrics.avg_haul > 0.0
+        and (scout_est <= 0.0 or float(raid_metrics.avg_haul) < scout_est)
+    ):
+        return float(raid_metrics.avg_haul), "raid_history_shrink"
+
+    if scout_est > 0.0:
+        return scout_est, "scout_estimate"
     return 0.0, "none"
 
 
@@ -283,12 +316,14 @@ def evaluate_village_unit_option(
 
     # Size wave n >= n_min: either n_min or enough to carry raw_haul, picking
     # the size with higher net resources/hour that still clears eff_floor.
-    needed_for_haul = max(sol.n_min, math.ceil(raw_haul / carry_per_unit))
-    candidates = [sol.n_min]
-    if needed_for_haul > sol.n_min:
+    unit_floor = max(sol.n_min, min_troops_for_unit(village.tribe, unit))
+    needed_for_haul = max(unit_floor, math.ceil(raw_haul / carry_per_unit))
+    candidates = [unit_floor]
+    if needed_for_haul > unit_floor:
         candidates.append(needed_for_haul)
     if max_wave_troops is not None:
-        candidates = [min(c, max(sol.n_min, int(max_wave_troops))) for c in candidates if sol.n_min <= int(max_wave_troops)]
+        cap = max(unit_floor, int(max_wave_troops))
+        candidates = [min(c, cap) for c in candidates if unit_floor <= cap]
 
     best_opt: DeadFarmOption | None = None
     for n in dict.fromkeys(candidates):
@@ -348,6 +383,9 @@ def plan_dead_farm_allocations(
     min_history_raids: int = 3,
     scout_capture_ratio: float = 0.5,
     excluded_coords: set[tuple[int, int]] | None = None,
+    max_wave_troops: int | None = None,
+    excluded_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    excluded_players: str | list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> AllocationPlan:
     """Allocate per-village surplus infantry/cavalry across scouted dead farms.
 
@@ -366,6 +404,7 @@ def plan_dead_farm_allocations(
         t for t in targets
         if t.get("state") in (STATE_SCOUTED_READY, STATE_ACTIVE)
         and (int(t["x"]), int(t["y"])) not in excl
+        and not is_target_excluded(t, excluded_alliances, excluded_players)
     ]
 
     options_by_target: dict[int, list[DeadFarmOption]] = {}
@@ -395,6 +434,7 @@ def plan_dead_farm_allocations(
                     map_radius=map_radius,
                     min_history_raids=min_history_raids,
                     scout_capture_ratio=scout_capture_ratio,
+                    max_wave_troops=max_wave_troops,
                 )
                 if opt is not None:
                     opts.append(opt)
@@ -598,6 +638,10 @@ def plan_per_village_dead_farms(
     map_radius: int = 200,
     scout_capture_ratio: float = 0.5,
     excluded_coords: set[tuple[int, int]] | None = None,
+    max_probe_wave_troops: int = 50,
+    max_wave_troops: int = 100,
+    excluded_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    excluded_players: str | list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> dict[int, PerVillagePlan]:
     """Optimize dead-farm probe & efficiency-tiered allocations per enabled raiding village.
 
@@ -656,6 +700,9 @@ def plan_per_village_dead_farms(
             map_radius=map_radius,
             min_history_raids=min_raids,
             scout_capture_ratio=scout_capture_ratio,
+            max_wave_troops=max_probe_wave_troops,
+            excluded_alliances=excluded_alliances,
+            excluded_players=excluded_players,
         )
 
         probe_allocs: list[DeadFarmOption] = []

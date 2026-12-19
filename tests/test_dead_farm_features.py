@@ -1,0 +1,190 @@
+import tests  # noqa: F401
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+from travian.modules.dead_farm_combat import min_troops_for_unit, solve_min_zero_loss_troops
+from travian.modules.dead_farm_map import DeadFarmCandidate, DeadFarmStore, RaidMetrics
+from travian.modules.dead_farm_planner import (
+    VillageSupply,
+    estimate_raw_haul,
+    evaluate_village_unit_option,
+    is_target_excluded,
+    plan_per_village_dead_farms,
+)
+from travian.modules.dead_farm_recent import (
+    evaluate_recent_reports,
+    map_prior_raid_troops,
+    parse_position_reports_html,
+    parse_shared_raid_report_html,
+)
+from travian.modules.dead_farm_scout import STATE_SCOUTED_READY, plan_next_scouts
+from travian.modules.dead_farm_sync import build_tiered_sync_plan
+
+
+class TestDeadFarmNewRequirements(unittest.TestCase):
+    # Item 3: attack < 60 -> min 2 troops
+    def test_min_troops_for_unit_below_and_above_60_attack(self):
+        # Attack < 60 must require >= 2
+        self.assertEqual(min_troops_for_unit(1, "t1"), 2)  # Roman Legionnaire atk=40
+        self.assertEqual(min_troops_for_unit(2, "t1"), 2)  # Teuton Clubswinger atk=40
+        self.assertEqual(min_troops_for_unit(2, "t5"), 2)  # Teuton Paladin atk=55
+        self.assertEqual(min_troops_for_unit(3, "t1"), 2)  # Gaul Phalanx atk=15
+        # Attack >= 60 may use 1
+        self.assertEqual(min_troops_for_unit(2, "t3"), 1)  # Teuton Axeman atk=60
+        self.assertEqual(min_troops_for_unit(1, "t5"), 1)  # Roman EI atk=120
+        self.assertEqual(min_troops_for_unit(7, "t4"), 1)  # Hun Steppe Rider atk=120
+
+        sol_low = solve_min_zero_loss_troops(attacker_tribe=2, unit="t5", wall_level=0, residence_level=0)
+        self.assertIsNotNone(sol_low)
+        self.assertGreaterEqual(sol_low.n_min, 2)
+
+        sol_high = solve_min_zero_loss_troops(attacker_tribe=1, unit="t5", wall_level=0, residence_level=0)
+        self.assertIsNotNone(sol_high)
+        self.assertEqual(sol_high.n_min, 1)
+
+    # Item 2: cap probe wave troops + fast shrink on low actual haul
+    def test_probe_wave_capped_and_fast_shrinks_on_low_haul(self):
+        target = {
+            "village_id": 10615,
+            "x": 108,
+            "y": 90,
+            "tribe_id": 2,
+            "population": 300,
+            "state": STATE_SCOUTED_READY,
+            "resources_json": '{"wood": 66400, "clay": 66400, "iron": 66400, "crop": 25900, "total": 225100}',
+        }
+        roman = VillageSupply(16572, "10-Roman-3C", 100, 100, 1, {"t5": 2000})
+        plans = plan_per_village_dead_farms(
+            [target],
+            [roman],
+            raid_villages="10",
+            max_probe_wave_troops=50,
+        )
+        probes = plans[16572].probe_allocations
+        self.assertEqual(len(probes), 1)
+        self.assertLessEqual(probes[0].wave_troops, 50)
+
+        # Fast-shrink after just 1 low-haul raid (513 vs 112,550 scout estimate)
+        low_metrics = RaidMetrics(village_id=10615, window_hours=24.0, raid_count=1, total_haul=513, avg_haul=513.0, avg_fill_ratio=0, any_red_or_yellow=0, last_raid_at=1000.0, last_raid_haul=0, last_raid_capacity=0, last_raid_fill_ratio=0, last_raid_sword=0)
+        haul, src = estimate_raw_haul(target, low_metrics, min_history_raids=3)
+        self.assertEqual(src, "raid_history_shrink")
+        self.assertEqual(haul, 513.0)
+        opt = evaluate_village_unit_option(target, roman, "t5", raid_metrics=low_metrics, max_wave_troops=50)
+        self.assertIsNotNone(opt)
+        self.assertLessEqual(opt.wave_troops, 6)  # ceil(513 / 100) = 6, NOT 1126!
+
+    # Item 4: configurable alliance and player exclusions
+    def test_alliance_and_player_exclusions_across_scout_plan_and_sync(self):
+        t_koala = {
+            "village_id": 10615,
+            "x": 108,
+            "y": 90,
+            "tribe_id": 2,
+            "player_id": 500,
+            "player_name": "Yuu",
+            "alliance_id": 77,
+            "alliance_name": "KOALA",
+            "population": 300,
+            "state": STATE_SCOUTED_READY,
+            "resources_json": '{"total": 50000}',
+        }
+        self.assertTrue(is_target_excluded(t_koala, excluded_alliances="koala"))
+        self.assertTrue(is_target_excluded(t_koala, excluded_alliances=["77"]))
+        self.assertTrue(is_target_excluded(t_koala, excluded_players="yuu"))
+        self.assertFalse(is_target_excluded(t_koala, excluded_alliances="OTHER", excluded_players="Bob"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = DeadFarmStore(Path(tmp) / "df.sqlite3")
+            server = "https://rog.x1.asia.travian.com"
+            store.upsert_candidate(
+                server,
+                DeadFarmCandidate(10615, 108, 90, 2, "07/1307", 500, "Yuu", 77, "KOALA", 300, 3, 10.0),
+            )
+            # Excluded from scouting
+            scouts = plan_next_scouts(store, server, excluded_alliances=["KOALA"])
+            self.assertEqual(scouts, [])
+            # Active excluded target in auto-dead-probe emits deactivate
+            store.update_target(server, 10615, state=STATE_SCOUTED_READY)
+            sync = build_tiered_sync_plan(
+                store,
+                server,
+                existing_list_names={"auto-dead-probe"},
+                existing_slots_by_vid={10615: {"list_name": "auto-dead-probe", "active": True, "unit": "t5", "troops": 20}},
+                trust_live_slots=True,
+                excluded_village_ids={10615},
+            )
+            self.assertEqual(len(sync.actions), 1)
+            self.assertEqual(sync.actions[0].action, "deactivate")
+
+    # Item 5: 1-hour recent raid report fast-track vs >1h rejected vs loss pauses
+    def test_recent_reports_fast_track_within_1h_reject_old_and_pause_on_loss(self):
+        now = datetime(2026, 12, 20, 7, 48, 0)
+        # Live-style HTML from 01 (-68|-117): 07:41 win_no_loss + 07:40 scout failed
+        html_ok = """
+        <table>
+          <tr><td>
+            <img class="iReport iReport1" alt="攻擊者獲得勝利且並無任何損失">
+            <a href="/report?id=125735004&amp;aid=19">今天, 07:41</a>
+            <a href="/report?id=125735004&amp;aid=19"><img alt="550/600" class="reportInfoIcon reportInfo carry half"></a>
+          </td></tr>
+          <tr><td>
+            <img class="iReport iReport17" alt="偵查失敗">
+            <a href="/report?id=156492352|255013ee">今天, 07:40</a>
+          </td></tr>
+        </table>
+        """
+        entries = parse_position_reports_html(html_ok, now_dt=now)
+        dec = evaluate_recent_reports(entries, max_age_minutes=60.0)
+        self.assertEqual(dec.decision, "fast_track")
+        self.assertEqual(dec.report_href, "/report?id=125735004&aid=19")
+        self.assertEqual(dec.carry, 600)
+
+        # Older than 1 hour (> 60 min): rejected
+        html_old = """
+        <table><tr><td>
+          <img class="iReport iReport1" alt="Won without losses">
+          <a href="/report?id=125700000&amp;aid=19">今天, 06:30</a>
+        </td></tr></table>
+        """
+        dec_old = evaluate_recent_reports(parse_position_reports_html(html_old, now_dt=now), max_age_minutes=60.0)
+        self.assertEqual(dec_old.decision, "none")
+
+        # Recent report with attacker losses (iReport2): pause_loss
+        html_loss = """
+        <table>
+          <tr><td>
+            <img class="iReport iReport2" alt="Won with losses">
+            <a href="/report?id=125735999&amp;aid=19">今天, 07:45</a>
+          </td></tr>
+          <tr><td>
+            <img class="iReport iReport1" alt="Won without losses">
+            <a href="/report?id=125735004&amp;aid=19">今天, 07:41</a>
+          </td></tr>
+        </table>
+        """
+        dec_loss = evaluate_recent_reports(parse_position_reports_html(html_loss, now_dt=now), max_age_minutes=60.0)
+        self.assertEqual(dec_loss.decision, "pause_loss")
+
+        # Parse shared raid report (Hun 8 t4, 0 losses) & map to Hun and Teuton
+        rep_html = """
+        <div class="role attacker">
+          <i class="tribeIcon bigTribe7"></i>
+          <table><tbody class="units">
+            <tr><th></th><td>0</td><td>0</td><td>0</td><td>8</td><td>0</td><td>0</td></tr>
+            <tr><th></th><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+          </tbody></table>
+        </div>
+        <div class="role defender"></div>
+        """
+        intel = parse_shared_raid_report_html(rep_html)
+        self.assertIsNotNone(intel)
+        self.assertEqual((intel.attacker_tribe, intel.unit, intel.troops, intel.total_losses), (7, "t4", 8, 0))
+        self.assertEqual(map_prior_raid_troops(intel, 7, {"t4": 100}), ("t4", 8))
+        # Cross-tribe Teuton t1 (atk 40 < 60) respects min 2 & carry 600 -> 10 t1
+        self.assertEqual(map_prior_raid_troops(intel, 2, {"t1": 100}), ("t1", 10))
+
+
+if __name__ == "__main__":
+    unittest.main()

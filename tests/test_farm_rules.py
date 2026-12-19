@@ -268,9 +268,9 @@ class TroopPlan(unittest.TestCase):
         # All rows off, distance 1.0 => 1 wave, need 1 t5 per row.
         # Home 100 t5: 1.5% margin => 98.5 usable => 98 rows.
         rows = [slot(list_id=1, x=i, y=0, order=i, active=False, troops={"t5": 1}, distance=1.0) for i in range(110)]
-        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 100})["open"]), 108)
+        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 100})["open"]), 105)
         # Home 98 t5: 1.5% margin => 96.53 usable => 96 rows.
-        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 98})["open"]), 106)
+        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 98})["open"]), 102)
 
     def test_multi_list_steady_need_removes_cross_list_rounding_waste(self):
         # Simulate a 2-list village like 08: 83 rows in list 483 + 54 rows in list 707,
@@ -284,7 +284,7 @@ class TroopPlan(unittest.TestCase):
         self.assertEqual(discrete, 1370)
         # Continuous exact + largest single list wave (83) is strictly tighter than naive discrete sum
         self.assertLess(steady["t6"], discrete)
-        self.assertEqual(steady["t6"], math.ceil(137 * (5657.142857142857 / 610.0)) + 10)
+        self.assertEqual(steady["t6"], math.ceil(137 * (5657.142857142857 / 610.0)) + 13)
 
     def test_no_reopen_while_closing(self):
         rows = self.rows([True, True, True, False])

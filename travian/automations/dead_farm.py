@@ -430,6 +430,84 @@ def _add_slot_to_managed_list_ui(
     return True
 
 
+
+
+def _update_slot_troops_ui(
+    page,
+    list_id: int,
+    slot_id,
+    list_name: str,
+    *,
+    x: int,
+    y: int,
+    unit: str | None,
+    troops: int,
+    active: bool,
+    list_prefix: str = "auto-dead",
+) -> bool:
+    """Update troop count on an existing bot-managed auto-dead-* slot in-game.
+
+    Tries inline edit dialog first; if Travian omits troop inputs in the edit modal,
+    deletes the managed slot and re-adds it with the new troop count.
+    """
+    if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
+        raise ValueError(f"Refusing to update non-managed farm list: {list_name!r}")
+    from travian.modules.farm_list import _ensure_farm_list_expanded
+    from travian.modules.patrol import _click_locator, _set_input
+
+    _ensure_farm_list_expanded(page, int(list_id))
+    row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
+    if row.count() == 0:
+        return False
+    menu = row.first.locator("td.openContextMenu a")
+    if menu.count() == 0:
+        return False
+    menu.first.click(force=True)
+    page.wait_for_timeout(400)
+    edit_btn = page.locator(".contextMenuWrapper button.entry.edit")
+    if edit_btn.count() == 0:
+        page.keyboard.press("Escape")
+        return False
+    edit_btn.first.click(force=True)
+    page.wait_for_timeout(600)
+    dlg = page.locator(".dialogWrapper, .dialogV2, .dialog").first
+    unit_key = str(unit or "t1")
+    unit_inp = dlg.locator(f'input[name="{unit_key}"]')
+    if unit_inp.count() > 0:
+        for k in ("t1", "t2", "t3", "t4", "t5", "t6"):
+            inp = dlg.locator(f'input[name="{k}"]')
+            if inp.count() > 0:
+                _set_input(inp.first, str(max(1, int(troops or 1))) if k == unit_key else "0")
+        save_btn = dlg.locator('button[type="submit"].save, button.save')
+        if save_btn.count() > 0 and _click_locator(save_btn.first):
+            page.wait_for_timeout(700)
+            return True
+        page.keyboard.press("Escape")
+        return False
+
+    # Fallback: delete managed slot and re-add with updated troop count
+    del_btn = dlg.locator("button.delete")
+    if del_btn.count() == 0 or not _click_locator(del_btn.first):
+        page.keyboard.press("Escape")
+        return False
+    page.wait_for_timeout(500)
+    confirm = page.locator('.dialogWrapper button.green, .dialogV2 button.green, button.ok')
+    if confirm.count() > 0:
+        _click_locator(confirm.first)
+        page.wait_for_timeout(700)
+    return _add_slot_to_managed_list_ui(
+        page,
+        int(list_id),
+        list_name,
+        x=x,
+        y=y,
+        unit=unit_key,
+        troops=troops,
+        active=active,
+        list_prefix=list_prefix,
+    )
+
+
 def apply_tiered_sync_plan(
     page,
     village_id: int,
@@ -495,6 +573,7 @@ def apply_tiered_sync_plan(
 
     # Map existing managed slots for this village by (list_name, x, y) -> slot_id
     slot_id_by_key: dict[tuple[str, int, int], Any] = {}
+    slot_meta_by_key: dict[tuple[str, int, int], dict[str, Any]] = {}
     name_by_lid = {int(fl["id"]): str(fl.get("name") or "").strip() for fl in current_lists if fl.get("id") is not None}
     vid_by_lid = {
         int(fl["id"]): int(fl["village_id"])
@@ -512,7 +591,14 @@ def apply_tiered_sync_plan(
         if not is_managed_dead_farm_list(lname, prefix=list_prefix):
             continue
         if sl.get("x") is not None and sl.get("y") is not None and sl.get("slot_id") is not None:
-            slot_id_by_key[(lname, int(sl["x"]), int(sl["y"]))] = sl["slot_id"]
+            skey = (lname, int(sl["x"]), int(sl["y"]))
+            slot_id_by_key[skey] = sl["slot_id"]
+            raw_t = sl.get("troops")
+            if isinstance(raw_t, dict):
+                t_sum = sum(int(v or 0) for v in raw_t.values() if int(v or 0) > 0)
+            else:
+                t_sum = int(raw_t or 0)
+            slot_meta_by_key[skey] = {"active": bool(sl.get("active")), "troops": t_sum}
 
     # 2. Apply slot actions (strictly capped and strictly guarded)
     applied = 0
@@ -572,15 +658,34 @@ def apply_tiered_sync_plan(
                 summary["errors"].append(f"deactivate:{act.to_list}:{act.x}|{act.y}:{exc}")
         elif act.action == "update_troops" and act.active:
             lid = list_id_by_name.get(act.to_list)
-            sid = slot_id_by_key.get((act.to_list, act.x, act.y))
+            skey = (act.to_list, act.x, act.y)
+            sid = slot_id_by_key.get(skey)
+            meta = slot_meta_by_key.get(skey) or {}
             if lid is None or sid is None:
                 continue
             try:
-                if activate_slot(page, lid, sid):
-                    summary["activated"] = int(summary.get("activated", 0)) + 1
-                    applied += 1
+                cur_t = int(meta.get("troops") or 0)
+                if cur_t != int(act.troops or 0) and int(act.troops or 0) > 0:
+                    if _update_slot_troops_ui(
+                        page,
+                        lid,
+                        sid,
+                        act.to_list,
+                        x=act.x,
+                        y=act.y,
+                        unit=act.unit,
+                        troops=act.troops,
+                        active=act.active,
+                        list_prefix=list_prefix,
+                    ):
+                        summary["updated"] = int(summary.get("updated", 0)) + 1
+                        applied += 1
+                elif not meta.get("active"):
+                    if activate_slot(page, lid, sid):
+                        summary["activated"] = int(summary.get("activated", 0)) + 1
+                        applied += 1
             except Exception as exc:
-                summary["errors"].append(f"activate:{act.to_list}:{act.x}|{act.y}:{exc}")
+                summary["errors"].append(f"update:{act.to_list}:{act.x}|{act.y}:{exc}")
 
     return summary
 
@@ -818,8 +923,17 @@ def run_dead_farm_cycle(
     max_distance = float(get_param(config, "dead_farm.max_distance"))
     min_pop = int(get_param(config, "dead_farm.min_population"))
     max_pop = int(get_param(config, "dead_farm.max_population"))
-    excl_alliances = parse_csv_tokens(get_param(config, "dead_farm.excluded_alliances"))
-    excl_players = parse_csv_tokens(get_param(config, "dead_farm.excluded_players"))
+    raw_df_params = (config.get("params") or {}).get("dead_farm") or {}
+    excl_alliances = list(dict.fromkeys(
+        parse_csv_tokens(get_param(config, "dead_farm.excluded_alliances"))
+        + parse_csv_tokens(raw_df_params.get("exclude_alliances"))
+    ))
+    excl_players = list(dict.fromkeys(
+        parse_csv_tokens(get_param(config, "dead_farm.excluded_players"))
+        + parse_csv_tokens(raw_df_params.get("exclude_players"))
+    ))
+    max_probe_wave = int(get_param(config, "dead_farm.max_probe_wave_troops"))
+    max_wave = int(get_param(config, "dead_farm.max_wave_troops"))
     raid_villages_cfg = str(get_param(config, "dead_farm.raid_villages") or "")
     scout_villages_cfg = str(get_param(config, "dead_farm.scout_villages") or "")
     probe_list_name = str(get_param(config, "dead_farm.probe_list_name"))
@@ -865,7 +979,7 @@ def run_dead_farm_cycle(
     ingested_reports: list[dict[str, Any]] = []
     if page is not None:
         ingested_reports = fetch_and_ingest_scout_reports(
-            page, db, server, config=config, now=ts, limit=20
+            page, db, server, config=config, now=ts, limit=50
         )
 
     # 1. Discover dead-farm candidates around supplied villages (or origin 0|0)
@@ -904,8 +1018,10 @@ def run_dead_farm_cycle(
         db,
         server,
         now=ts,
-        limit=20,
+        limit=40,
         excluded_coords=all_existing_coords,
+        excluded_alliances=excl_alliances,
+        excluded_players=excl_players,
     )
     scout_dispatches: list[dict[str, Any]] = []
     for act in scout_actions:
@@ -977,7 +1093,134 @@ def run_dead_farm_cycle(
         max_expected_loss=float(get_param(config, "dead_farm.max_zero_loss_rate")),
         map_radius=map_radius,
         excluded_coords=external_coords,
+        max_probe_wave_troops=max_probe_wave,
+        max_wave_troops=max_wave,
+        excluded_alliances=excl_alliances,
+        excluded_players=excl_players,
     )
+
+    # 2b. 1-hour recent raid report fast-track & loss-pause (position_details.php)
+    from travian.modules.dead_farm_planner import DeadFarmOption, is_target_excluded
+    excluded_vids = {
+        int(t["village_id"])
+        for t in all_targets
+        if is_target_excluded(t, excl_alliances, excl_players)
+    }
+    fast_track_by_raider: dict[int, list[DeadFarmOption]] = {vid: [] for vid in per_village_plans}
+    raider_objs_ft = [v for v in villages_list if v.village_id in per_village_plans]
+    if page is not None and not effective_dry_run and raider_objs_ft:
+        from datetime import datetime as _dt
+        from urllib.parse import urljoin as _urljoin
+        from travian.modules.dead_farm_map import toroidal_distance as _tdist
+        from travian.modules.dead_farm_recent import (
+            evaluate_recent_reports,
+            map_prior_raid_troops,
+            parse_position_reports_html,
+            parse_shared_raid_report_html,
+        )
+        from travian.modules.dead_farm_scout import STATE_CANDIDATE, STATE_SCOUT_DEF_QUEUED
+        from travian.modules.patrol import _goto as _p_goto
+
+        # Prioritize scout-failed / scout_def_queued / nearest candidates (capped at 10 per cycle)
+        already_allocated = {
+            o.target_village_id
+            for vp in per_village_plans.values()
+            for o in (list(vp.probe_allocations) + list(vp.tiered_allocations))
+        }
+        ft_candidates = [
+            t for t in all_targets
+            if int(t["village_id"]) not in excluded_vids
+            and int(t["village_id"]) not in already_allocated
+            and (int(t["x"]), int(t["y"])) not in external_coords
+            and t.get("state") in {STATE_SCOUT_FAILED_INACTIVE, STATE_SCOUT_DEF_QUEUED, STATE_CANDIDATE}
+            and str(t.get("fail_reason") or "") != "recent_raid_loss"
+        ]
+        # Prefer recently scout-failed (like 01 -68|-117) then nearest
+        ft_candidates.sort(
+            key=lambda t: (
+                0 if t.get("state") == STATE_SCOUT_FAILED_INACTIVE else 1,
+                min(_tdist(r.x, r.y, int(t["x"]), int(t["y"]), map_radius=map_radius) for r in raider_objs_ft),
+            )
+        )
+        now_local = _dt.now()
+        for t in ft_candidates[:10]:
+            tx, ty = int(t["x"]), int(t["y"])
+            tvid = int(t["village_id"])
+            try:
+                pos_url = f"{server.rstrip('/')}/position_details.php?x={tx}&y={ty}"
+                _p_goto(page, pos_url)
+                page.wait_for_timeout(500)
+                pos_html = page.content() or ""
+                entries = parse_position_reports_html(pos_html, now_dt=now_local)
+                dec = evaluate_recent_reports(entries, max_age_minutes=60.0)
+                if dec.decision == "pause_loss":
+                    db.update_target(
+                        server,
+                        tvid,
+                        state=STATE_SCOUT_FAILED_INACTIVE,
+                        farm_list_name=failed_list_name,
+                        slot_active=0,
+                        fail_reason="recent_raid_loss",
+                        updated_at=ts,
+                    )
+                elif dec.decision == "fast_track" and dec.report_href:
+                    rep_url = _urljoin(server.rstrip("/") + "/", dec.report_href)
+                    _p_goto(page, rep_url)
+                    page.wait_for_timeout(500)
+                    intel = parse_shared_raid_report_html(page.content() or "")
+                    if intel is None:
+                        continue
+                    if intel.total_losses > 0:
+                        db.update_target(
+                            server,
+                            tvid,
+                            state=STATE_SCOUT_FAILED_INACTIVE,
+                            farm_list_name=failed_list_name,
+                            slot_active=0,
+                            fail_reason="recent_raid_loss",
+                            updated_at=ts,
+                        )
+                        continue
+                    nearest_r = min(
+                        raider_objs_ft,
+                        key=lambda r: (_tdist(r.x, r.y, tx, ty, map_radius=map_radius), r.village_id),
+                    )
+                    mapped = map_prior_raid_troops(
+                        intel,
+                        nearest_r.tribe,
+                        nearest_r.available_troops,
+                        max_wave_troops=max_probe_wave,
+                    )
+                    if mapped is None:
+                        continue
+                    u_name, u_cnt = mapped
+                    fast_track_by_raider[nearest_r.village_id].append(
+                        DeadFarmOption(
+                            target_village_id=tvid,
+                            target_x=tx,
+                            target_y=ty,
+                            source_village_id=nearest_r.village_id,
+                            source_village_name=nearest_r.name,
+                            tribe=nearest_r.tribe,
+                            unit=u_name,
+                            category="cavalry",
+                            n_min=u_cnt,
+                            wave_troops=u_cnt,
+                            waves_in_flight=1,
+                            committed_troops=u_cnt,
+                            distance=_tdist(nearest_r.x, nearest_r.y, tx, ty, map_radius=map_radius),
+                            round_trip_hr=1.0,
+                            tied_up_crop=float(u_cnt),
+                            expected_haul=float(dec.loot or dec.carry or u_cnt * 50),
+                            haul_source="recent_report_1h",
+                            efficiency_ratio=5.0,
+                            net_resources_per_hr=float(dec.loot or u_cnt * 50),
+                            marginal_yield_per_troop_hr=10.0,
+                            off_loss_rate=0.0,
+                        )
+                    )
+            except Exception as exc:
+                print(f"dead_farm: recent-report check failed for {tx}|{ty}: {exc}", flush=True)
 
     # Route scout-failed targets to their nearest enabled raiding village's auto-dead-failed list
     failed_by_raider: dict[int, set[int]] = {vid: set() for vid in per_village_plans}
@@ -1044,11 +1287,15 @@ def run_dead_farm_cycle(
 
     sync_plans: dict[int, TieredSyncPlan] = {}
     for vid, vplan in per_village_plans.items():
+        ft_opts = fast_track_by_raider.get(vid, [])
+        combined_probes = list(vplan.probe_allocations) + ft_opts
+        live_vids_here = set((effective_slots_by_village or {}).get(vid, {}).keys())
         relevant_ids = (
-            {o.target_village_id for o in vplan.probe_allocations}
+            {o.target_village_id for o in combined_probes}
             | {o.target_village_id for o in vplan.tiered_allocations}
             | set(vplan.unprofitable_village_ids)
-            | failed_by_raider.get(vid, set())
+            | (failed_by_raider.get(vid, set()) - excluded_vids)
+            | (live_vids_here & excluded_vids)
         )
         other_managed: set[tuple[int, int]] = set()
         for ovid, ocoords in managed_by_vid.items():
@@ -1058,7 +1305,7 @@ def run_dead_farm_cycle(
             db,
             server,
             allocations=vplan.tiered_allocations,
-            probe_allocations=vplan.probe_allocations,
+            probe_allocations=combined_probes,
             unprofitable_village_ids=vplan.unprofitable_village_ids,
             existing_list_names=lists_by_vid.get(vid, set()),
             existing_slots_by_vid=(
@@ -1071,6 +1318,7 @@ def run_dead_farm_cycle(
             target_village_ids=relevant_ids,
             excluded_coords=external_coords | other_managed,
             trust_live_slots=(live_slots_by_village is not None),
+            excluded_village_ids=excluded_vids,
         )
 
     # 4. Apply tiered sync plans to bot-managed auto-dead-* lists (never touches non-auto-dead-* lists)
@@ -1087,7 +1335,7 @@ def run_dead_farm_cycle(
                 slots=live_slots,
                 global_existing_coords=all_existing_coords,
                 dry_run=effective_dry_run,
-                max_actions=20,
+                max_actions=40,
             )
 
     scouts_sent = sum(1 for s in scout_dispatches if s.get("sent"))

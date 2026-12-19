@@ -86,6 +86,8 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
     ParamSpec("dead_farm.scout_villages", "dead_farm", "csv", ("params", "dead_farm", "scout_villages"), "", "指定偵察村莊(村名或ID，逗號分隔)"),
     ParamSpec("dead_farm.probe_list_name", "dead_farm", "str", ("params", "dead_farm", "probe_list_name"), "auto-dead-probe", "實測效率羊單名"),
     ParamSpec("dead_farm.probe_min_raids", "dead_farm", "int", ("params", "dead_farm", "probe_min_raids"), 2, "實測分級所需掠奪次數", 1, 20),
+    ParamSpec("dead_farm.max_probe_wave_troops", "dead_farm", "int", ("params", "dead_farm", "max_probe_wave_troops"), 50, "實測單波上限兵力", 2, 500),
+    ParamSpec("dead_farm.max_wave_troops", "dead_farm", "int", ("params", "dead_farm", "max_wave_troops"), 100, "正式單波上限兵力", 2, 1000),
     ParamSpec("dead_farm.world_speed", "dead_farm", "float", ("params", "dead_farm", "world_speed"), 1.0, "伺服器速度倍率", 1.0, 20.0),
     ParamSpec("dead_farm.troop_speed_multiplier", "dead_farm", "float", ("params", "dead_farm", "troop_speed_multiplier"), 1.0, "行軍速度倍率(含神器)", 0.5, 10.0),
     ParamSpec("dead_farm.wave_interval_minutes", "dead_farm", "float", ("params", "dead_farm", "wave_interval_minutes"), 60.0, "死羊波次間隔(分鐘)", 5.0, 1440.0),

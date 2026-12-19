@@ -99,6 +99,7 @@ def build_tiered_sync_plan(
     target_village_ids: set[int] | None = None,
     excluded_coords: set[tuple[int, int]] | None = None,
     trust_live_slots: bool = False,
+    excluded_village_ids: set[int] | None = None,
 ) -> TieredSyncPlan:
     """Compute deterministic farm-list create/add/move/update/deactivate diff plan."""
     alloc_by_vid = {opt.target_village_id: opt for opt in allocations}
@@ -119,6 +120,7 @@ def build_tiered_sync_plan(
         x, y = int(target["x"]), int(target["y"])
         if (x, y) in excl:
             continue
+        excl_vids = excluded_village_ids or set()
         state = str(target["state"])
         cur_slot = slots_map.get(vid)
         if has_live_slots:
@@ -131,6 +133,24 @@ def build_tiered_sync_plan(
             cur_active = bool(cur_slot.get("active")) if cur_slot is not None else (state == STATE_ACTIVE)
             cur_unit = cur_slot.get("unit") if cur_slot else target.get("assigned_unit")
             cur_troops = int(cur_slot.get("troops") or 0) if cur_slot else int(target.get("assigned_troops") or 0)
+
+        # 0. Excluded alliance/player -> deactivate if active in managed list, never add
+        if vid in excl_vids:
+            if cur_list and cur_active:
+                actions.append(TieredSlotAction(
+                    action="deactivate",
+                    village_id=vid,
+                    x=x,
+                    y=y,
+                    from_list=cur_list,
+                    to_list=cur_list,
+                    unit=cur_unit,
+                    troops=cur_troops,
+                    active=False,
+                    efficiency_ratio=None,
+                    reason="excluded_alliance_or_player",
+                ))
+            continue
 
         # 1. Failed scout / red or yellow sword -> auto-dead-failed (active=False)
         if state == STATE_SCOUT_FAILED_INACTIVE:

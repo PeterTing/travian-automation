@@ -314,6 +314,14 @@ class ZeroLossSolution:
     category: str
 
 
+def min_troops_for_unit(tribe: int, unit: str) -> int:
+    """Enforce minimum 2 troops for any unit whose base attack is strictly below 60."""
+    stats = get_unit_stats(tribe, unit)
+    if not stats:
+        return 1
+    return 2 if float(stats.get("attack") or 0.0) < 60.0 else 1
+
+
 def solve_min_zero_loss_troops(
     *,
     attacker_tribe: int,
@@ -359,8 +367,9 @@ def solve_min_zero_loss_troops(
         )
         return ok, sim
 
-    # Quick check for n=1..8 (most zero-wall dead farms are solved here).
-    for n in range(1, min(9, max_troops + 1)):
+    n_floor = min_troops_for_unit(attacker_tribe, unit)
+    # Quick check for n=n_floor..8 (most zero-wall dead farms are solved here).
+    for n in range(n_floor, min(9, max_troops + 1)):
         ok, sim = _is_safe(n)
         if ok:
             return ZeroLossSolution(

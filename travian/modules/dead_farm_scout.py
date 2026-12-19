@@ -421,6 +421,8 @@ def plan_next_scouts(
     now: float | None = None,
     limit: int = 20,
     excluded_coords: set[tuple[int, int]] | None = None,
+    excluded_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    excluded_players: str | list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> list[ScoutAction]:
     """Select targets needing Wave 1 (defense) or Wave 2 (resources) scouting."""
     ts = time.time() if now is None else float(now)
@@ -436,6 +438,10 @@ def plan_next_scouts(
         x, y = int(target["x"]), int(target["y"])
         if (x, y) in excl:
             continue
+        if excluded_alliances or excluded_players:
+            from travian.modules.dead_farm_planner import is_target_excluded
+            if is_target_excluded(target, excluded_alliances, excluded_players):
+                continue
 
         if state == STATE_CANDIDATE:
             store.update_target(server, vid, state=STATE_SCOUT_DEF_QUEUED, updated_at=ts)

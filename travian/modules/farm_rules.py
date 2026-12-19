@@ -439,7 +439,7 @@ def steady_troop_need(
     for key, disc in discrete.items():
         max_list = max((bag.get(key, 0) for bag in by_list.values()), default=0)
         # Rows are sent staggered across [600, 640]s rather than as one 100-row simultaneous burst.
-        burst = min(max_list, max(6, math.ceil(max_list * 0.12)))
+        burst = min(max_list, max(6, math.ceil(max_list * 0.15)))
         cont = math.ceil(exact.get(key, 0.0)) + burst
         out[key] = min(disc, cont)
     return out
