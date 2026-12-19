@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 
 from travian.automations import dead_farm as dead_farm_auto
 from travian.functions import dead_farm as dead_farm_func
-from travian.modules.dead_farm_map import DeadFarmStore, MapVillage, field_id_to_coords
+from travian.modules.dead_farm_map import DeadFarmCandidate, DeadFarmStore, MapVillage, field_id_to_coords
 from travian.modules.dead_farm_sync import build_tiered_sync_plan
 from travian.modules.dead_farm_scout import (
     SCOUT_MODE_DEFENSE,
@@ -305,19 +305,26 @@ class TestScoutRadioAndUISyncSafety(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = DeadFarmStore(Path(tmp) / "df.sqlite3")
             server = "https://rog.x1.asia.travian.com"
-            store.upsert_target(
+            store.upsert_candidate(
                 server,
-                village_id=6638,
-                x=98,
-                y=101,
-                tribe_id=7,
-                village_name="Gajeel Redfox",
-                player_id=1640,
-                player_name="Fairy Tail",
-                alliance_id=19,
-                alliance_name="ASI",
-                population=911,
-                inactive_days=3,
+                DeadFarmCandidate(
+                    village_id=6638,
+                    x=98,
+                    y=101,
+                    tribe_id=7,
+                    village_name="Gajeel Redfox",
+                    player_id=1640,
+                    player_name="Fairy Tail",
+                    alliance_id=19,
+                    alliance_name="ASI",
+                    population=911,
+                    inactive_days=3,
+                    distance=10.0,
+                ),
+            )
+            store.update_target(
+                server,
+                6638,
                 state="scout_failed_inactive",
                 farm_list_name="auto-dead-failed",
                 fail_reason="scout_losses",
