@@ -243,7 +243,7 @@ def load_live_dead_farm_context(
     """Read live account farm lists, slots (active & inactive), villages, and home troops."""
     from travian.modules.dead_farm_planner import parse_raid_village_specs, village_matches_selector
     from travian.modules.farm_list import fill_missing_rows, list_farm_lists, open_farm_lists
-    from travian.modules.patrol import read_player, red_sword_slots, village_on_form
+    from travian.modules.patrol import _home_troops, learn_village, read_player, red_sword_slots
 
     open_farm_lists(page, fresh=True)
     farm_lists = list_farm_lists(page)
@@ -317,8 +317,9 @@ def load_live_dead_farm_context(
         tribe = stub.tribe
         if not needed_tokens or village_matches_selector(stub, needed_tokens):
             try:
-                form_info = village_on_form(page, stub.village_id) or {}
-                troops = {str(k): int(v) for k, v in (form_info.get("home") or {}).items() if int(v or 0) > 0}
+                form_info = learn_village(page, stub.village_id) or {}
+                raw_home = _home_troops(page) or {}
+                troops = {str(k): int(v) for k, v in raw_home.items() if int(v or 0) > 0}
                 if form_info.get("tribe") is not None:
                     tribe = int(form_info["tribe"])
             except Exception as exc:
