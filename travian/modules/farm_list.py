@@ -1658,8 +1658,13 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             key = row_key(slot)
             # Out of the send lane from the clearing wave until its own single send is stamped.
             hold([key])
-            cap = int(patrol_state.get("count") or CLEAR_MAX_COUNT)
-            dynamic_count = cap
+            # patrol "count" is only the fallback wave size when the oasis cannot be read.
+            # The clearing cap is off unless patrol "clear_cap" is set to a positive number;
+            # clear_wave still keeps the farm-demand reserve (demand_reserve/steady_cap/follow_short).
+            fallback_count = int(patrol_state.get("count") or CLEAR_MAX_COUNT)
+            cap = patrol_state.get("clear_cap") or None
+            cap_text = "none" if cap is None else str(cap)
+            dynamic_count = fallback_count
             if not patrol_state.get("enabled"):
                 reason, result = "patrol_off", {}
             elif tribe is not None and tribe not in CLEAR_UNIT:
@@ -1713,7 +1718,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                             f"mode={sim.get('mode')} animals={sim['animals']} buffered={sim.get('buffered_animals')} "
                             f"travel_s={int(travel_s) if travel_s else 0} smithy={smithy_levels} "
                             f"farm_troops={sim.get('farm_troops')} min_n={sim['min_n']} "
-                            f"count={sim['count']} surv_at_min={sim.get('surv_at_min')} cap={cap} action={action_tag}",
+                            f"count={sim['count']} surv_at_min={sim.get('surv_at_min')} cap={cap_text} action={action_tag}",
                             flush=True,
                         )
                         if sim["over_cap"]:
@@ -1723,7 +1728,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 else:
                     print(
                         f"farm clear oasis unread {farm_list.get('name')} {slot['x']}|{slot['y']} "
-                        f"reason={oasis_info.get('reason')}; fallback count={cap}",
+                        f"reason={oasis_info.get('reason')}; fallback count={fallback_count}",
                         flush=True,
                     )
                 if pre_over_cap is not None:
@@ -1732,7 +1737,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     alerts.once(
                         "clear_over_cap",
                         f"{key}:{sig}",
-                        f"{_describe(farm_list, slot)}：{animals_text}，需 {pre_over_cap['count']} 隻，超過上限 {cap}",
+                        f"{_describe(farm_list, slot)}：{animals_text}，需 {pre_over_cap['count']} 隻，超過上限 {cap_text}",
                     )
                     if slot.get("active"):
                         blocked_open.append((slot, "over_cap"))
@@ -1771,7 +1776,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                             f"mode={sim2.get('mode')} animals={sim2['animals']} buffered={sim2.get('buffered_animals')} "
                             f"travel_s={int(travel_s2) if travel_s2 else 0} smithy={slevels} "
                             f"farm_troops={sim2.get('farm_troops')} min_n={sim2['min_n']} "
-                            f"count={sim2['count']} surv_at_min={sim2.get('surv_at_min')} cap={cap} action={action_tag2}",
+                            f"count={sim2['count']} surv_at_min={sim2.get('surv_at_min')} cap={cap_text} action={action_tag2}",
                             flush=True,
                         )
                         if sim2["over_cap"]:
@@ -1848,7 +1853,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 alerts.once(
                     "clear_over_cap",
                     f"{key}:{sig}",
-                    f"{_describe(farm_list, slot)}：{animals_text}，需 {need_n} 隻，超過上限 {cap}",
+                    f"{_describe(farm_list, slot)}：{animals_text}，需 {need_n} 隻，超過上限 {cap_text}",
                 )
                 if slot.get("active"):
                     blocked_open.append((slot, "over_cap"))

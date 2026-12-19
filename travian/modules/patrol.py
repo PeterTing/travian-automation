@@ -134,9 +134,14 @@ def normalize_patrol(raw: dict | None) -> dict:
         if tribe_id not in UNITS:
             tribe_id = None
         villages[str(key)] = {"name": name, "tribe": tribe_id}
+    clear_cap = _as_int(patrol.get("clear_cap"))
+    if clear_cap is not None and clear_cap < 1:
+        clear_cap = None
     return {
         "enabled": bool(patrol.get("enabled", True)),
         "count": count,
+        # Optional hard cap on one clearing wave. Unset/0 = no cap (Peter 2026-12-19).
+        "clear_cap": clear_cap,
         "unit": None,
         "tribe": account,
         "account_tribe": account,

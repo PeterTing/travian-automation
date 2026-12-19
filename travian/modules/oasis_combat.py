@@ -19,7 +19,7 @@ BASE_OASIS_DEF = 10.0
 LONE_ATTACKER_THRESHOLD = 84.5
 
 CLEAR_MIN_COUNT = 5
-CLEAR_MAX_COUNT = CLEAR_COUNT  # 200
+CLEAR_MAX_COUNT = CLEAR_COUNT  # 200: fallback wave size when the oasis cannot be read, not a cap
 CLEAR_SAFETY_MARGIN = 1.15
 
 # Nature animals in sprite order u31..u40 (from travian-tools backend/data/static/oases.json).
@@ -307,7 +307,7 @@ def solve_oasis_clear(
     smithy_level: int = 0,
     extra_unit: str | None = None,
     extra_smithy_level: int = 0,
-    cap: int = CLEAR_MAX_COUNT,
+    cap: int | None = None,
     floor: int = CLEAR_MIN_COUNT,
     margin: float = CLEAR_SAFETY_MARGIN,
     farm_troops: dict[str, int] | None = None,
@@ -319,7 +319,8 @@ def solve_oasis_clear(
     Unoccupied oases fight as raids. Stage 1: the clearing wave (clear_unit x n, plus
     +1 slowest cavalry when different) raids the animals. Stage 2: the row's own farm
     wave raids the survivors and must lose 0 troops. min_n is the smallest n that is
-    safe; count = max(floor, ceil(min_n * margin)); over_cap when count > cap.
+    safe; count = max(floor, ceil(min_n * margin)); over_cap when a positive cap is given
+    and count > cap. cap=None (default) means no cap: the home-troop reserve checks decide.
     With no farm_troops, stage 1 must wipe every animal under raid rules.
     """
     unit = clear_unit or CLEAR_UNIT.get(tribe)
@@ -330,7 +331,7 @@ def solve_oasis_clear(
         else norm_animals
     )
     total_animals = sum(norm_animals.values())
-    cap = max(1, int(cap or CLEAR_MAX_COUNT))
+    cap = int(cap) if cap is not None and int(cap) > 0 else None
     floor = max(1, int(floor or CLEAR_MIN_COUNT))
     farm = {str(k): int(v or 0) for k, v in (farm_troops or {}).items() if int(v or 0) > 0}
     base = {
@@ -345,10 +346,10 @@ def solve_oasis_clear(
     }
 
     if not unit or int(tribe or 0) not in UNIT_STATS or unit not in UNIT_STATS[int(tribe)]:
-        return {**base, "min_n": None, "count": cap, "over_cap": False, "surv_at_min": {}}
+        return {**base, "min_n": None, "count": cap or CLEAR_MAX_COUNT, "over_cap": False, "surv_at_min": {}}
 
     if total_animals == 0:
-        return {**base, "min_n": 0, "count": floor, "over_cap": floor > cap, "surv_at_min": {}}
+        return {**base, "min_n": 0, "count": floor, "over_cap": cap is not None and floor > cap, "surv_at_min": {}}
 
     levels = _clean_levels(smithy_levels)
     levels.setdefault(unit, max(0, min(20, int(smithy_level or 0))))
@@ -398,7 +399,7 @@ def solve_oasis_clear(
         **base,
         "min_n": ans,
         "count": count,
-        "over_cap": count > cap,
+        "over_cap": cap is not None and count > cap,
         "surv_at_min": stage(ans)[1],
         "smithy_levels": levels,
     }

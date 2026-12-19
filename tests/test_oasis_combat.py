@@ -83,6 +83,14 @@ class CombatSimulatorMath(unittest.TestCase):
         self.assertTrue(res["over_cap"])
         self.assertGreater(res["count"], 200)
 
+    def test_no_cap_by_default_is_never_over_cap(self):
+        res = oc.solve_oasis_clear(7, {"elephant": 40, "croc": 40}, smithy_level=0)
+        self.assertGreater(res["count"], 200)
+        self.assertFalse(res["over_cap"])
+        self.assertIsNone(res["cap"])
+        zero_cap = oc.solve_oasis_clear(7, {"elephant": 40, "croc": 40}, smithy_level=0, cap=0)
+        self.assertFalse(zero_cap["over_cap"])
+
     def test_animal_formatting_and_signature(self):
         text = oc.format_animals_zh({"rat": 5, "croc": 8, "elephant": 12})
         self.assertEqual(text, "象×12、鱷魚×8、鼠×5")

@@ -96,6 +96,8 @@ class RoundCase(unittest.TestCase):
             return {"ok": True, "dry": True, "duration": self.probe_seconds, "tribe": 7}
         decision = decide(7, dict(self.home))
         self.calls["clear"].append((x, decision))
+        if decision.get("skip"):
+            return {"ok": False, "reason": decision["skip"], "decision": decision, "tribe": 7}
         return {"ok": True, "tribe": 7, "units": decision["units"], "decision": decision, "player": {"villages": {}}}
 
     def fake_send_rows(self, page, list_id, slot_ids, *, allow_whole_list=False, timeout_ms=20_000):
@@ -111,7 +113,7 @@ class RoundCase(unittest.TestCase):
         return {"raids_sent": 99, "arrivals": []}
 
     def run_round(self, state=None, now=NOW, startup=False):
-        patrol = {"enabled": True, "count": 200, "villages": {"500": {"name": "09-3C", "tribe": 7}}}
+        patrol = dict(getattr(self, "patrol_override", None) or {"enabled": True, "count": 200, "villages": {"500": {"name": "09-3C", "tribe": 7}}})
         return module.start_due_farm_lists(
             FakePage(), last_sent={}, patrol=patrol, rules=state or {}, now=now, startup=startup, lane=self.lane
         )
@@ -697,6 +699,8 @@ class DynamicOasisClearing(RoundCase):
         self.assertEqual(self.smithy_calls, 1)
 
     def test_over_cap_closes_open_row_and_dedups_alert_without_blocking_next_candidate(self):
+        # Explicit cap (patrol clear_cap); without it the cap is off by default.
+        self.patrol_override = {"enabled": True, "count": 200, "clear_cap": 200, "villages": {"500": {"name": "09-3C", "tribe": 7}}}
         self.oasis_by_xy = {
             (11, 0): {"status": "ok", "animals": {"elephant": 40, "croc": 40}},
             (12, 0): {"status": "ok", "animals": {"elephant": 50}},
@@ -722,6 +726,58 @@ class DynamicOasisClearing(RoundCase):
         self.slots = [row(2, 10, 0), row(2, 12, 2, active=False)]
         res2 = self.run_round(state=state, now=NOW + 600)
         self.assertNotIn("超過清兵上限", res2["alert_text"])
+
+    def run_round_with_patrol(self, patrol, state=None, now=NOW):
+        return module.start_due_farm_lists(
+            FakePage(), last_sent={}, patrol=patrol, rules=state or {}, now=now, startup=False, lane=self.lane
+        )
+
+    def test_no_clear_cap_by_default_sends_wave_over_200_when_home_covers_reserve(self):
+        # patrol "count" 200 is the stored default; it is no longer a cap on the clearing wave.
+        self.oasis_by_xy = {
+            (11, 0): {"status": "ok", "animals": {"bear": 30}},
+            (12, 0): {"status": "ok", "animals": {"boar": 13, "wolf": 13, "bear": 6, "tiger": 13}},
+            (13, 0): {"status": "ok", "animals": {"rat": 10}},
+        }
+        self.home = {"t4": 2000, "t5": 300, "t6": 300}
+        res = self.run_round()
+        sent = {x: dec for x, dec in self.calls["clear"]}
+        self.assertGreater(sent[11]["units"]["t4"], 200)
+        self.assertGreater(sent[12]["units"]["t4"], 200)
+        # x=11 was already open (red) and stays open; closed candidate x=12 reopens after its wave.
+        self.assertNotIn("s211", self.calls["close"])
+        self.assertIn("s212", self.calls["open"])
+        self.assertNotIn("超過清兵上限", res["alert_text"])
+
+    def test_no_clear_cap_still_blocked_when_home_cannot_keep_reserve(self):
+        # Same big packs, but too few t4 at home: the wave or the reserve check must refuse it.
+        self.oasis_by_xy = {
+            (11, 0): {"status": "ok", "animals": {"bear": 30}},
+            (12, 0): {"status": "ok", "animals": {"boar": 13, "wolf": 13, "bear": 6, "tiger": 13}},
+            (13, 0): {"status": "ok", "animals": {"rat": 10}},
+        }
+        # x=11: fewer t4 at home than the wave. x=12: the wave fits, but not the farm reserve after it.
+        self.home = {"t4": 260, "t5": 300, "t6": 300}
+        self.run_round()
+        sent = {x: dec for x, dec in self.calls["clear"]}
+        for x in (11, 12):
+            self.assertIn("skip", sent[x])
+            self.assertIn(sent[x]["skip"], {"short_clear", "demand_reserve", "steady_cap", "follow_short"})
+        self.assertNotIn("s211", self.calls["open"])
+        self.assertNotIn("s212", self.calls["open"])
+
+    def test_explicit_clear_cap_still_limits_the_wave(self):
+        self.oasis_by_xy = {
+            (11, 0): {"status": "ok", "animals": {"bear": 30}},
+            (12, 0): {"status": "ok", "animals": {"boar": 13, "wolf": 13, "bear": 6, "tiger": 13}},
+            (13, 0): {"status": "ok", "animals": {"rat": 10}},
+        }
+        self.home = {"t4": 2000, "t5": 300, "t6": 300}
+        patrol = {"enabled": True, "count": 200, "clear_cap": 200, "villages": {"500": {"name": "09-3C", "tribe": 7}}}
+        res = self.run_round_with_patrol(patrol)
+        cleared_xs = [x for x, dec in self.calls["clear"] if not dec.get("skip")]
+        self.assertEqual(cleared_xs, [13])
+        self.assertIn("超過上限 200", res["alert_text"])
 
     def test_occupied_oasis_skips_clear_and_marks_ownership(self):
         self.oasis_by_xy = {
