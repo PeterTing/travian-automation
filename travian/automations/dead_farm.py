@@ -119,20 +119,50 @@ def send_scout_wave(
     from travian.modules.patrol import _click_locator, _goto, _send_url, _set_input
 
     _goto(page, _send_url(source_village_id))
-    _set_input(page.locator(f'input[name="troops[0][{scout_unit}]"]').first, str(max(1, int(scout_count))))
-    _set_input(page.locator('input[name="x"]').first, str(int(target_x)))
-    _set_input(page.locator('input[name="y"]').first, str(int(target_y)))
-    # Raid/Normal attack radio (c=4 raid or c=3 normal; scouts trigger spy options on confirm page)
-    _click_locator(page.locator('input[name="c"][value="4"]').first)
-    _click_locator(page.locator('button#btn_ok, button[type="submit"]').first)
-    page.wait_for_load_state("domcontentloaded")
-    # Spy option: value="1" resources & troops, value="2" defenses & troops
+    field = page.locator(f'input[name="{scout_unit}"], input[name$="[{scout_unit}]"]')
+    if field.count() == 0:
+        payload["error"] = f"scout unit input missing: {scout_unit}"
+        return payload
+    _set_input(field.first, str(max(1, int(scout_count))))
+    form = field.first.locator("xpath=ancestor::form[1]")
+    x_box = form.locator('input[name="x"], input[name="xCoord"]')
+    y_box = form.locator('input[name="y"], input[name="yCoord"]')
+    if x_box.count() == 0 or y_box.count() == 0:
+        payload["error"] = "coordinate inputs missing"
+        return payload
+    _set_input(x_box.first, str(int(target_x)))
+    _set_input(y_box.first, str(int(target_y)))
+    raid_radio = form.locator('input[name="eventType"][value="4"], input[name="c"][value="4"]')
+    if raid_radio.count() > 0:
+        raid_radio.first.check()
+    submit = form.locator("button#btn_ok, button.green, button[type=submit]")
+    if submit.count() == 0 or not _click_locator(submit.first):
+        payload["error"] = "send submit failed"
+        return payload
+    page.wait_for_timeout(800)
+    # Spy option on confirm page: value="1" resources & troops, value="2" defenses & troops
     spy_val = "2" if mode == SCOUT_MODE_DEFENSE else "1"
-    spy_radio = page.locator(f'input[name="spy"][value="{spy_val}"]').first
+    spy_radio = page.locator(f'input[name="spy"][value="{spy_val}"]')
     if spy_radio.count() > 0:
-        _click_locator(spy_radio)
-    _click_locator(page.locator('button#btn_ok, button[type="submit"]').first)
-    page.wait_for_load_state("domcontentloaded")
+        spy_radio.first.check()
+    confirm = page.locator("button#confirmSendTroops, button.rallyPointConfirm, button#btn_ok")
+    if confirm.count() == 0:
+        payload["error"] = "confirm button missing"
+        return payload
+    if not _click_locator(confirm.first):
+        payload["error"] = "confirm click failed"
+        return payload
+    page.wait_for_timeout(600)
+    error = page.locator(".error, .errorMessage")
+    if error.count() > 0:
+        try:
+            if error.first.is_visible():
+                msg = (error.first.inner_text() or "").strip()
+                if msg:
+                    payload["error"] = msg[:120]
+                    return payload
+        except Exception:
+            pass
     payload["sent"] = True
     return payload
 
