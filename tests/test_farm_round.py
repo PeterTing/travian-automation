@@ -915,3 +915,74 @@ class ZeroOpenOasisAutoOpenTests(DynamicOasisClearing):
         res = self.run_round()
         self.assertEqual(len(res["lists_skipped"]), 1)
         self.assertEqual(res["lists_skipped"][0]["farm_list"]["id"], 99)
+
+
+class BlockedPlannedOpenSubstitute(DynamicOasisClearing):
+    def test_blocked_planned_row_opens_later_candidate_that_fits_alone(self):
+        # 08 live: the planner wants one more row, but the next candidate (-145|130) needs a 178
+        # clearing wave and is refused by demand_reserve every round. Only one row fits, so the
+        # later candidates were never tried although -122|166 is nearly empty.
+        opened = [row(2, 10 + i, i, distance=12.0) for i in range(20)]
+        blocked = row(2, 90, 20, active=False, distance=12.0)
+        later = row(2, 91, 21, active=False, distance=12.0)
+        self.slots = opened + [blocked, later]
+        self.oasis_by_xy = {
+            (90, 0): {"status": "ok", "animals": {"boar": 5, "wolf": 5, "bear": 3}},
+            (91, 0): {"status": "ok", "animals": {}},
+        }
+        tribe = 7
+        base = [(s, rules.row_plan_need(s, tribe)) for s in opened]
+        need_one = rules.steady_troop_need(base + [(blocked, rules.row_plan_need(blocked, tribe))])
+        need_two = rules.steady_troop_need(
+            base + [(blocked, rules.row_plan_need(blocked, tribe)), (later, rules.row_plan_need(later, tribe))]
+        )
+        # Total that lets exactly one more row through the 1.5% reopen margin.
+        target = (need_one["t6"] / (1 - rules.REOPEN_HEADROOM) + need_two["t6"] / (1 - rules.REOPEN_HEADROOM)) / 2
+        waves_out = sum(rules.row_plan_need(s, tribe)["out"] for s in opened)
+        self.home = {"t4": 260, "t5": 300, "t6": int(target) - waves_out}
+        seen = []
+
+        def clear(page, *, village_id, x, y, decide, dry_run=False):
+            if dry_run:
+                return {"ok": True, "dry": True, "duration": None, "tribe": 7}
+            decision = decide(7, dict(self.home))
+            if x == 90:
+                decision = {"skip": "demand_reserve", "unit": "t4", "left": 15, "need": 160, "reserve": 160}
+            seen.append((x, decision.get("skip")))
+            self.calls["clear"].append((x, decision))
+            if decision.get("skip"):
+                return {"ok": False, "reason": decision["skip"], "decision": decision, "tribe": 7}
+            return {"ok": True, "tribe": 7, "units": decision["units"], "decision": decision, "player": {"villages": {}}}
+
+        module.send_clear_wave = clear
+        self.run_round(state={"planned_at": {"500": NOW - 2000}})
+        self.assertIn((90, "demand_reserve"), seen)
+        self.assertNotIn("s290", self.calls["open"])
+        self.assertIn("s291", self.calls["open"])
+        self.assertEqual(self.calls["open"], ["s291"])
+
+    def test_substitute_is_not_opened_when_it_does_not_fit_the_margin(self):
+        opened = [row(2, 10 + i, i, distance=12.0) for i in range(20)]
+        blocked = row(2, 90, 20, active=False, distance=12.0)
+        later = row(2, 91, 21, active=False, distance=60.0)
+        self.slots = opened + [blocked, later]
+        self.oasis_by_xy = {(90, 0): {"status": "ok", "animals": {}}, (91, 0): {"status": "ok", "animals": {}}}
+        base = [(s, rules.row_plan_need(s, 7)) for s in opened]
+        need_one = rules.steady_troop_need(base + [(blocked, rules.row_plan_need(blocked, 7))])
+        waves_out = sum(rules.row_plan_need(s, 7)["out"] for s in opened)
+        self.home = {"t4": 260, "t5": 300, "t6": int(need_one["t6"] / (1 - rules.REOPEN_HEADROOM)) + 1 - waves_out}
+
+        def clear(page, *, village_id, x, y, decide, dry_run=False):
+            if dry_run:
+                return {"ok": True, "dry": True, "duration": None, "tribe": 7}
+            decision = decide(7, dict(self.home))
+            if x == 90:
+                decision = {"skip": "demand_reserve", "unit": "t4", "left": 15, "need": 160, "reserve": 160}
+            self.calls["clear"].append((x, decision))
+            if decision.get("skip"):
+                return {"ok": False, "reason": decision["skip"], "decision": decision, "tribe": 7}
+            return {"ok": True, "tribe": 7, "units": decision["units"], "decision": decision, "player": {"villages": {}}}
+
+        module.send_clear_wave = clear
+        self.run_round(state={"planned_at": {"500": NOW - 2000}})
+        self.assertEqual(self.calls["open"], [])

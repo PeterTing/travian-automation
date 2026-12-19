@@ -1024,6 +1024,34 @@ def village_inflight_troops(
     return out
 
 
+def substitute_fits(
+    base_rows: list,
+    candidate: dict,
+    tribe,
+    total: dict,
+    *,
+    gap: float = PLAN_GAP_SECONDS,
+    world_speed: float = 1.0,
+    artifact: float = 1.0,
+    ts_level=0,
+) -> bool:
+    """Can candidate open in place of a blocked planned row without passing the reopen margin?
+
+    base_rows: oasis rows that are open now, including rows reopened earlier this round.
+    The blocked row itself is not included, so the candidate takes its place in the budget.
+    """
+    if tribe is None or not total:
+        return False
+    items = []
+    for slot in list(base_rows) + [candidate]:
+        plan = row_plan_need(slot, tribe, gap, world_speed, artifact, ts_level)
+        if plan is None:
+            return False
+        items.append((slot, plan))
+    need = steady_troop_need(items, gap=gap)
+    return all(value <= int(total.get(key, 0) or 0) * (1.0 - REOPEN_HEADROOM) for key, value in need.items())
+
+
 def plan_village(
     rows: list,
     tribe,

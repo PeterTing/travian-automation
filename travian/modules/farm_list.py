@@ -36,6 +36,7 @@ from travian.modules.farm_rules import (
     ownership_match,
     parse_ownership_notice,
     plan_village,
+    substitute_fits,
     record_clearing_wave,
     record_row_opened,
     refused_close_count,
@@ -1651,6 +1652,51 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         # the pending rows behind it: a later row may need a much smaller wave. Later pending rows are
         # skipped only when home cannot hold the smallest clearing wave (floor) any more.
         reopen_floor_short = False
+        # Planned opens blocked by their own clearing wave (animals, demand_reserve) leave the
+        # spare troops idle while the same row is planned again. Later candidates of this list that
+        # fit the same troop budget on their own may open instead, one per blocked planned row.
+        original_plan_open_ids = set(plan_open_ids)
+        substitute_ids: set[str] = set()
+        substitute_tried: set[str] = set()
+        substitute_budget = 0
+        list_candidates = [
+            item for item in rows
+            if not item.get("active") and actions.get(row_key(item)) == "candidate"
+        ]
+
+        def queue_substitute(blocked_slot) -> None:
+            nonlocal substitute_budget
+            if substitute_budget <= 0 or plan is None:
+                return
+            total = plan.get("total") or {}
+            if not total:
+                return
+            factor_, level_ = speed_inputs(state, village_key, now)
+            base = [item for item in village_rows if item.get("active")]
+            seen_ = {row_key(item) for item in base}
+            base += [item for item in opened if not item.get("active") and row_key(item) not in seen_]
+            queued = {row_key(item) for item in to_clear}
+            start = blocked_slot.get("order")
+            for cand in list_candidates:
+                ckey = row_key(cand)
+                if ckey in substitute_tried or ckey in queued or ckey in original_plan_open_ids:
+                    continue
+                if start is not None and cand.get("order") is not None and cand.get("order") <= start:
+                    continue
+                if not substitute_fits(base, cand, tribe_for_plan, total, world_speed=world_speed, artifact=factor_, ts_level=level_):
+                    continue
+                substitute_tried.add(ckey)
+                substitute_ids.add(ckey)
+                plan_open_ids.add(ckey)
+                to_clear.append(cand)
+                print(
+                    f"farm reopen substitute {farm_list.get('name')} {cand['x']}|{cand['y']} "
+                    f"for {blocked_slot['x']}|{blocked_slot['y']}",
+                    flush=True,
+                )
+                return
+
+        tribe_for_plan = tribe_of(village_key)
         for slot in to_clear:
             if reopen_floor_short and row_key(slot) in plan_open_ids:
                 print(f"farm reopen stopped {farm_list.get('name')} {slot['x']}|{slot['y']} floor_short", flush=True)
@@ -1686,6 +1732,11 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     alerts.once("ownership", key, f"{_describe(farm_list, slot)}（綠洲已被佔領，未派清兵）")
                     if slot.get("active"):
                         blocked_open.append((slot, "ownership"))
+                    elif key in original_plan_open_ids:
+                        substitute_budget += 1
+                        queue_substitute(slot)
+                    elif key in substitute_ids:
+                        queue_substitute(slot)
                     continue
                 pre_over_cap = None
                 if oasis_status == "ok":
@@ -1742,6 +1793,11 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     )
                     if slot.get("active"):
                         blocked_open.append((slot, "over_cap"))
+                    elif key in original_plan_open_ids:
+                        substitute_budget += 1
+                        queue_substitute(slot)
+                    elif key in substitute_ids:
+                        queue_substitute(slot)
                     continue
                 bag = pending_need.setdefault(village_key, {})
 
@@ -1818,6 +1874,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     bag[unit] = bag.get(unit, 0) + int(value or 0)
                 opened.append(slot)
                 stats["cleared"] += 1
+                if key in substitute_ids:
+                    substitute_budget -= 1
                 for unit_key, unit_value in (result.get("units") or {}).items():
                     clearing_out[unit_key] = clearing_out.get(unit_key, 0) + int(unit_value or 0)
                 units = result.get("units") or {}
@@ -1883,7 +1941,16 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             )
             if slot.get("active"):
                 blocked_open.append((slot, "no_clear"))
-            elif key in plan_open_ids and reason == "short_clear":
+            if key in original_plan_open_ids and not slot.get("active") and reason in {
+                "demand_reserve", "steady_cap", "short_clear", "over_cap", "follow_short", "missing_slowest",
+            }:
+                substitute_budget += 1
+                queue_substitute(slot)
+            elif key in substitute_ids and not slot.get("active") and reason in {
+                "demand_reserve", "steady_cap", "short_clear", "over_cap", "follow_short", "missing_slowest",
+            }:
+                queue_substitute(slot)
+            if key in plan_open_ids and reason == "short_clear":
                 # short_clear: home has fewer clearing troops than this row's wave. If home is under the
                 # floor, no pending row can be cleared; otherwise a cheaper row behind may still go.
                 if decision.get("have") is not None and int(decision["have"]) < CLEAR_MIN_COUNT:
