@@ -142,7 +142,11 @@ def send_scout_wave(
     page.wait_for_timeout(800)
     # Spy option on confirm page: value="1" resources & troops, value="2" defenses & troops
     spy_val = "2" if mode == SCOUT_MODE_DEFENSE else "1"
-    spy_radio = page.locator(f'input[name="spy"][value="{spy_val}"]')
+    spy_radio = page.locator(
+        f'input[name="troops[0][scoutTarget]"][value="{spy_val}"], '
+        f'input[name$="[scoutTarget]"][value="{spy_val}"], '
+        f'input[name="spy"][value="{spy_val}"]'
+    )
     if spy_radio.count() > 0:
         spy_radio.first.check()
     confirm = page.locator("button#confirmSendTroops, button.rallyPointConfirm, button#btn_ok")
@@ -196,10 +200,361 @@ def ingest_scout_reports_html(
             "village_id": trans.village_id,
             "previous_state": trans.previous_state,
             "new_state": trans.new_state,
-            "reason": trans.reason,
+            "reason": getattr(trans, "reason", None) or getattr(trans, "failure_reason", None) or getattr(trans, "note", ""),
         })
     return results
 
+
+
+
+
+def is_managed_dead_farm_list(list_name: str | None, *, prefix: str = "auto-dead") -> bool:
+    """Return True ONLY for bot-managed auto-dead-* farm lists.
+
+    Hard safety invariant: non-auto-dead-* lists (oasis, manual dead/fat/next target, etc.)
+    must NEVER be created, edited, deactivated, or deleted by dead-farm automation.
+    """
+    name = str(list_name or "").strip().lower()
+    base = str(prefix or "auto-dead").strip("-").lower() or "auto-dead"
+    return name.startswith(f"{base}-")
+
+
+def fetch_and_ingest_scout_reports(
+    page,
+    store: DeadFarmStore,
+    server: str,
+    *,
+    config: dict,
+    now: float | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Fetch unprocessed scout reports from /report/scouting and advance tracked targets.
+
+    Idempotent by report_id via DeadFarmStore.is_scout_report_processed / mark_scout_report_processed.
+    """
+    if page is None:
+        return []
+
+    from urllib.parse import urljoin
+    from travian.modules.patrol import _goto
+
+    ts = time.time() if now is None else float(now)
+    map_radius = int(get_param(config, "dead_farm.map_radius"))
+    cooldown = float(get_param(config, "dead_farm.rescout_cooldown_hours"))
+    pending_name = str(get_param(config, "dead_farm.pending_list_name"))
+    failed_name = str(get_param(config, "dead_farm.failed_list_name"))
+
+    scouting_url = f"{server.rstrip('/')}/report/scouting"
+    try:
+        _goto(page, scouting_url)
+        page.wait_for_timeout(800)
+        rows = page.evaluate(
+            """() => {
+                const out = [];
+                for (const tr of document.querySelectorAll("table#overview tbody tr")) {
+                    const cb = tr.querySelector("input[type=checkbox]");
+                    const a = tr.querySelector("a[href^='?id='], a[href*='report?id='], a[href*='berichte.php?id=']");
+                    if (!a) continue;
+                    const href = a.getAttribute("href") || "";
+                    let rid = cb ? String(cb.value || "").trim() : "";
+                    if (!rid) {
+                        const m = href.match(/[?&]id=([^&%|]+)/);
+                        rid = m ? m[1] : href;
+                    }
+                    out.push({ report_id: rid, href: href, text: (a.innerText || "").trim() });
+                }
+                return out;
+            }"""
+        ) or []
+    except Exception as exc:
+        print(f"dead_farm: failed reading scout reports list: {exc}", flush=True)
+        return []
+
+    targets_by_coord: dict[tuple[int, int], int] = {
+        (int(t["x"]), int(t["y"])): int(t["village_id"])
+        for t in store.list_targets(server)
+    }
+
+    ingested: list[dict[str, Any]] = []
+    opened = 0
+    for row in rows:
+        if opened >= limit:
+            break
+        rid = str(row.get("report_id") or "").strip()
+        href = str(row.get("href") or "").strip()
+        if not rid or not href:
+            continue
+        if store.is_scout_report_processed(server, rid):
+            continue
+        opened += 1
+        try:
+            detail_url = urljoin(scouting_url, href)
+            _goto(page, detail_url)
+            page.wait_for_timeout(600)
+            html = page.evaluate(
+                """() => {
+                    const root = document.querySelector("#reportWrapper, .report, #content .contentContainer, #content") || document.body;
+                    return root ? root.innerHTML : "";
+                }"""
+            ) or ""
+            parsed = parse_scout_report_html(html, report_id=rid, map_radius=map_radius)
+            matched_vid: int | None = None
+            if parsed.target_x is not None and parsed.target_y is not None:
+                matched_vid = targets_by_coord.get((int(parsed.target_x), int(parsed.target_y)))
+            if matched_vid is not None:
+                trans = apply_scout_report(
+                    store,
+                    server,
+                    matched_vid,
+                    parsed,
+                    now=ts,
+                    rescout_cooldown_hours=cooldown,
+                    pending_list_name=pending_name,
+                    failed_list_name=failed_name,
+                )
+                ingested.append({
+                    "report_id": rid,
+                    "village_id": trans.village_id,
+                    "previous_state": trans.previous_state,
+                    "new_state": trans.new_state,
+                    "reason": getattr(trans, "reason", None) or getattr(trans, "failure_reason", None) or getattr(trans, "note", ""),
+                })
+            store.mark_scout_report_processed(server, rid, target_village_id=matched_vid, now=ts)
+        except Exception as exc:
+            print(f"dead_farm: failed parsing scout report {rid}: {exc}", flush=True)
+
+    return ingested
+
+
+def _create_managed_farm_list_ui(page, village_id: int, list_name: str, *, list_prefix: str = "auto-dead") -> bool:
+    """Create a new bot-managed auto-dead-* farm list via the game dialog."""
+    if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
+        raise ValueError(f"Refusing to create non-managed farm list: {list_name!r}")
+    from travian.modules.patrol import _click_locator, _set_input
+
+    btn = page.locator("button.createFarmList")
+    if btn.count() == 0 or not _click_locator(btn.first):
+        return False
+    page.wait_for_timeout(600)
+    dlg = page.locator(".dialogWrapper, .dialogV2, .dialog").first
+    name_inp = dlg.locator('input[name="listName"]')
+    vid_sel = dlg.locator('select[name="villageId"]')
+    save_btn = dlg.locator('button[type="submit"].save, button.save')
+    if name_inp.count() == 0 or vid_sel.count() == 0 or save_btn.count() == 0:
+        page.keyboard.press("Escape")
+        return False
+    _set_input(name_inp.first, list_name)
+    vid_sel.first.select_option(str(int(village_id)))
+    if not _click_locator(save_btn.first):
+        page.keyboard.press("Escape")
+        return False
+    page.wait_for_timeout(800)
+    return True
+
+
+def _add_slot_to_managed_list_ui(
+    page,
+    list_id: int,
+    list_name: str,
+    *,
+    x: int,
+    y: int,
+    unit: str | None,
+    troops: int,
+    active: bool,
+    list_prefix: str = "auto-dead",
+) -> bool:
+    """Add a single target row to a bot-managed auto-dead-* farm list via the game dialog."""
+    if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
+        raise ValueError(f"Refusing to add slot to non-managed farm list: {list_name!r}")
+    from travian.modules.farm_list import _farm_list_wrapper
+    from travian.modules.patrol import _click_locator, _set_input
+
+    wrapper = _farm_list_wrapper(page, int(list_id))
+    add_btn = wrapper.locator("td.addTarget")
+    if add_btn.count() == 0:
+        add_btn = page.locator("td.addTarget")
+    if add_btn.count() == 0 or not _click_locator(add_btn.first):
+        return False
+    page.wait_for_timeout(600)
+    dlg = page.locator(".dialogWrapper, .dialogV2, .dialog").first
+    list_sel = dlg.locator('select[name="listId"]')
+    x_inp = dlg.locator('input[name="x"]')
+    y_inp = dlg.locator('input[name="y"]')
+    save_btn = dlg.locator('button[type="submit"].save, button.save')
+    if x_inp.count() == 0 or y_inp.count() == 0 or save_btn.count() == 0:
+        page.keyboard.press("Escape")
+        return False
+    if list_sel.count() > 0:
+        list_sel.first.select_option(str(int(list_id)))
+    _set_input(x_inp.first, str(int(x)))
+    _set_input(y_inp.first, str(int(y)))
+    unit_key = str(unit or "t1")
+    unit_inp = dlg.locator(f'input[name="{unit_key}"]')
+    if unit_inp.count() > 0:
+        _set_input(unit_inp.first, str(max(1, int(troops or 1))))
+    active_cb = dlg.locator('input[type="checkbox"][name="isActive"]')
+    if active_cb.count() > 0:
+        if active:
+            active_cb.first.check()
+        else:
+            active_cb.first.uncheck()
+    if not _click_locator(save_btn.first):
+        page.keyboard.press("Escape")
+        return False
+    page.wait_for_timeout(700)
+    return True
+
+
+def apply_tiered_sync_plan(
+    page,
+    village_id: int,
+    sync_plan: TieredSyncPlan,
+    *,
+    farm_lists: list[dict] | None = None,
+    slots: list[dict] | None = None,
+    global_existing_coords: set[tuple[int, int]] | None = None,
+    dry_run: bool = True,
+    max_actions: int = 20,
+    list_prefix: str = "auto-dead",
+) -> dict[str, Any]:
+    """Apply a TieredSyncPlan to bot-managed auto-dead-* farm lists in-game.
+
+    Hard safety invariants:
+    1. NEVER creates, modifies, or deactivates any non-auto-dead-* farm list.
+    2. NEVER adds any coordinate (x, y) already present in global_existing_coords
+       (across ALL farm lists of ALL villages, active or inactive).
+    3. Performs zero UI mutations when dry_run=True or page is None.
+    """
+    summary: dict[str, Any] = {
+        "dry_run": bool(dry_run),
+        "created_lists": [],
+        "added": 0,
+        "deactivated": 0,
+        "skipped_non_managed": 0,
+        "skipped_dedupe": 0,
+        "errors": [],
+    }
+    if dry_run or page is None:
+        return summary
+
+    from travian.modules.farm_list import deactivate_slot, list_farm_lists, open_farm_lists
+
+    existing_coords = global_existing_coords if global_existing_coords is not None else set()
+    open_farm_lists(page, fresh=True)
+    current_lists = list(farm_lists) if farm_lists is not None else list_farm_lists(page)
+    list_id_by_name: dict[str, int] = {
+        str(fl.get("name") or "").strip(): int(fl["id"])
+        for fl in current_lists
+        if fl.get("village_id") == int(village_id) and fl.get("id") is not None and fl.get("name")
+    }
+
+    # 1. Create missing managed auto-dead-* lists
+    for lname in sync_plan.lists_to_create:
+        if not is_managed_dead_farm_list(lname, prefix=list_prefix):
+            summary["skipped_non_managed"] += 1
+            continue
+        if lname in list_id_by_name:
+            continue
+        try:
+            if _create_managed_farm_list_ui(page, int(village_id), lname, list_prefix=list_prefix):
+                summary["created_lists"].append(lname)
+                open_farm_lists(page, fresh=True)
+                current_lists = list_farm_lists(page)
+                list_id_by_name = {
+                    str(fl.get("name") or "").strip(): int(fl["id"])
+                    for fl in current_lists
+                    if fl.get("village_id") == int(village_id) and fl.get("id") is not None and fl.get("name")
+                }
+        except Exception as exc:
+            summary["errors"].append(f"create:{lname}:{exc}")
+
+    # Map existing managed slots for this village by (list_name, x, y) -> slot_id
+    slot_id_by_key: dict[tuple[str, int, int], Any] = {}
+    name_by_lid = {int(fl["id"]): str(fl.get("name") or "").strip() for fl in current_lists if fl.get("id") is not None}
+    for sl in slots or []:
+        if sl.get("village_id") != int(village_id):
+            continue
+        lname = str(sl.get("list_name") or name_by_lid.get(int(sl.get("list_id") or 0), "")).strip()
+        if not is_managed_dead_farm_list(lname, prefix=list_prefix):
+            continue
+        if sl.get("x") is not None and sl.get("y") is not None and sl.get("slot_id") is not None:
+            slot_id_by_key[(lname, int(sl["x"]), int(sl["y"]))] = sl["slot_id"]
+
+    # 2. Apply slot actions (strictly capped and strictly guarded)
+    applied = 0
+    for act in sync_plan.actions:
+        if applied >= max_actions:
+            break
+        if act.action == "noop":
+            continue
+        if not is_managed_dead_farm_list(act.to_list, prefix=list_prefix):
+            summary["skipped_non_managed"] += 1
+            continue
+        if act.from_list and not is_managed_dead_farm_list(act.from_list, prefix=list_prefix):
+            summary["skipped_non_managed"] += 1
+            continue
+
+        coord = (int(act.x), int(act.y))
+        if act.action == "add":
+            if coord in existing_coords:
+                summary["skipped_dedupe"] += 1
+                continue
+            lid = list_id_by_name.get(act.to_list)
+            if lid is None:
+                continue
+            try:
+                ok = _add_slot_to_managed_list_ui(
+                    page,
+                    lid,
+                    act.to_list,
+                    x=act.x,
+                    y=act.y,
+                    unit=act.unit,
+                    troops=act.troops,
+                    active=act.active,
+                    list_prefix=list_prefix,
+                )
+                if ok:
+                    existing_coords.add(coord)
+                    summary["added"] += 1
+                    applied += 1
+            except Exception as exc:
+                summary["errors"].append(f"add:{act.to_list}:{act.x}|{act.y}:{exc}")
+        elif act.action == "deactivate":
+            lid = list_id_by_name.get(act.to_list)
+            sid = slot_id_by_key.get((act.to_list, act.x, act.y))
+            if lid is None or sid is None:
+                continue
+            try:
+                deactivate_slot(page, lid, sid)
+                summary["deactivated"] += 1
+                applied += 1
+            except Exception as exc:
+                summary["errors"].append(f"deactivate:{act.to_list}:{act.x}|{act.y}:{exc}")
+
+    return summary
+
+
+def to_telegram_message(result: dict, now: float | None = None) -> str:
+    """Format a dead_farm automation cycle result for Telegram notifications."""
+    if not isinstance(result, dict):
+        return "死羊自動化完成。"
+    if result.get("skipped"):
+        return f"死羊自動化略過：{result.get('reason', '未啟用')}"
+    mode = "乾跑" if result.get("dry_run") else "實跑"
+    scouts = result.get("scout_dispatches") or []
+    scouts_sent = sum(1 for s in scouts if isinstance(s, dict) and s.get("sent"))
+    reports = len(result.get("ingested_reports") or [])
+    ui = result.get("ui_sync_results") or {}
+    added = sum(int(v.get("added", 0)) for v in ui.values() if isinstance(v, dict))
+    created = sum(len(v.get("created_lists", [])) for v in ui.values() if isinstance(v, dict))
+    return (
+        f"死羊自動化（{mode}）完成：新偵測 {result.get('discovered_candidates', 0)} 村、"
+        f"全域去重排除 {result.get('excluded_by_dedupe', 0)} 村、"
+        f"戰報解析 {reports} 筆、偵察發兵 {scouts_sent}/{len(scouts)} 波、"
+        f"羊單新建 {created} 張／新增 {added} 格。"
+    )
 
 
 def collect_farm_list_dedupe_state(
@@ -369,6 +724,8 @@ def load_live_dead_farm_context(
         "villages": villages_out,
         "own_player_ids": own_player_ids,
         "own_village_ids": set(merged_meta.keys()),
+        "farm_lists": farm_lists,
+        "slots": slots,
         **dedupe,
     }
 
@@ -438,6 +795,8 @@ def run_dead_farm_cycle(
     all_existing_coords: set[tuple[int, int]] = set(global_existing_coords or set())
     managed_by_vid: dict[int, set[tuple[int, int]]] = dict(managed_coords_by_village or {})
     lists_by_vid: dict[int, set[str]] = dict(existing_lists_by_village or {})
+    live_farm_lists: list[dict] | None = None
+    live_slots: list[dict] | None = None
 
     if page is not None and not villages_list and global_existing_coords is None:
         live = load_live_dead_farm_context(
@@ -450,6 +809,15 @@ def run_dead_farm_cycle(
         all_existing_coords = set(live["all_existing_coords"])
         managed_by_vid = dict(live["managed_coords_by_village"])
         lists_by_vid = dict(live["existing_lists_by_village"])
+        live_farm_lists = live.get("farm_lists")
+        live_slots = live.get("slots")
+
+    # 0. Ingest any newly arrived scout reports (idempotent by report_id)
+    ingested_reports: list[dict[str, Any]] = []
+    if page is not None:
+        ingested_reports = fetch_and_ingest_scout_reports(
+            page, db, server, config=config, now=ts, limit=20
+        )
 
     # 1. Discover dead-farm candidates around supplied villages (or origin 0|0)
     discovered = 0
@@ -589,13 +957,33 @@ def run_dead_farm_cycle(
             excluded_coords=external_coords | other_managed,
         )
 
+    # 4. Apply tiered sync plans to bot-managed auto-dead-* lists (never touches non-auto-dead-* lists)
+    ui_sync_results: dict[int, dict[str, Any]] = {}
+    if page is not None and not effective_dry_run:
+        for vid, splan in sync_plans.items():
+            if not splan.lists_to_create and not any(a.action != "noop" for a in splan.actions):
+                continue
+            ui_sync_results[vid] = apply_tiered_sync_plan(
+                page,
+                vid,
+                splan,
+                farm_lists=live_farm_lists,
+                slots=live_slots,
+                global_existing_coords=all_existing_coords,
+                dry_run=effective_dry_run,
+                max_actions=20,
+            )
+
     scouts_sent = sum(1 for s in scout_dispatches if s.get("sent"))
+    ui_added = sum(int(v.get("added", 0)) for v in ui_sync_results.values())
+    ui_created = sum(len(v.get("created_lists", [])) for v in ui_sync_results.values())
     print(
         f"dead_farm: dry_run={effective_dry_run} map_synced={map_synced} "
+        f"reports_ingested={len(ingested_reports)} "
         f"discovered={discovered} excluded_dedupe={excluded_by_dedupe} "
         f"existing_coords={len(all_existing_coords)} "
         f"scouts_sent={scouts_sent}/{len(scout_dispatches)} "
-        f"raiders={len(per_village_plans)}",
+        f"raiders={len(per_village_plans)} ui_created={ui_created} ui_added={ui_added}",
         flush=True,
     )
 
@@ -603,10 +991,12 @@ def run_dead_farm_cycle(
         "skipped": False,
         "dry_run": effective_dry_run,
         "map_synced": map_synced,
+        "ingested_reports": ingested_reports,
         "discovered_candidates": discovered,
         "excluded_by_dedupe": excluded_by_dedupe,
         "existing_coords_count": len(all_existing_coords),
         "scout_dispatches": scout_dispatches,
         "per_village_plans": per_village_plans,
         "sync_plans": sync_plans,
+        "ui_sync_results": ui_sync_results,
     }

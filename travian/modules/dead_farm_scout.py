@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 
-from travian.modules.dead_farm_map import DeadFarmStore
+from travian.modules.dead_farm_map import DeadFarmStore, field_id_to_coords
 
 STATE_CANDIDATE = "candidate"
 STATE_SCOUT_DEF_QUEUED = "scout_def_queued"
@@ -41,6 +41,9 @@ _PALACE_PATTERNS = (
 _COMMAND_CENTER_PATTERNS = (
     re.compile(r"(?:command center|指揮中心|指挥中心)\s*(?:level|lv\.?|等級|等级)?\s*(\d+)", re.IGNORECASE),
 )
+_CRANNY_PATTERNS = (
+    re.compile(r"(?:cranny|山洞|藏兵洞)[^0-9]{0,20}(?:level|lvl|lv\.?|等級|等级)?\s*(\d+)", re.IGNORECASE),
+)
 _NO_DEFENSE_PATTERN = re.compile(
     r"no defensive buildings|沒有防禦建築|没有防御建筑|無防禦建築|无防御建筑",
     re.IGNORECASE,
@@ -64,6 +67,10 @@ class ParsedScoutReport:
     iron: int | None = None
     crop: int | None = None
     total_resources: int | None = None
+    cranny_level: int | None = None
+    target_x: int | None = None
+    target_y: int | None = None
+    target_field_id: int | None = None
     report_id: str | None = None
 
 
@@ -112,6 +119,8 @@ class _ScoutReportHTMLParser(HTMLParser):
         super().__init__()
         self.section: str | None = None  # "attacker" | "defender" | None
         self.section_depth: int = 0
+        self.last_role: str | None = None  # modern T4.6 sibling <div class="role attacker/defender">
+        self.in_units_tbody = False
         self.in_tr = False
         self.in_cell = False
         self.cell_buf: list[str] = []
@@ -119,10 +128,15 @@ class _ScoutReportHTMLParser(HTMLParser):
         self.current_row_class: str = ""
         self.attacker_rows: list[tuple[str, list[str]]] = []
         self.defender_rows: list[tuple[str, list[str]]] = []
+        self.attacker_links: list[str] = []
+        self.defender_links: list[str] = []
         self.resources: dict[str, int] = {}
         self._capture_res_key: str | None = None
         self._res_buf: list[str] = []
         self.text_chunks: list[str] = []
+
+    def _active_role(self) -> str | None:
+        return self.section or self.last_role
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = {k.lower(): (v or "") for k, v in attrs}
@@ -137,14 +151,29 @@ class _ScoutReportHTMLParser(HTMLParser):
             if "attacker" in combined:
                 self.section = "attacker"
                 self.section_depth = 1
+                self.last_role = "attacker"
             elif "defender" in combined:
                 self.section = "defender"
                 self.section_depth = 1
+                self.last_role = "defender"
 
-        if tag == "tr" and self.section is not None:
+        if tag == "tbody" and "units" in cls.lower():
+            self.in_units_tbody = True
+
+        if tag == "a":
+            href = attr_map.get("href", "")
+            if href and any(tok in href for tok in ("/map?d=", "karte.php", "position_details")):
+                cur = self._active_role()
+                if cur == "defender":
+                    self.defender_links.append(href)
+                elif cur == "attacker":
+                    self.attacker_links.append(href)
+
+        active = self._active_role()
+        if tag == "tr" and active is not None:
             self.in_tr = True
             self.current_row = []
-            self.current_row_class = cls.lower()
+            self.current_row_class = (f"{cls} {'units_row' if self.in_units_tbody else ''}").strip().lower()
         elif tag in {"td", "th"} and self.in_tr:
             self.in_cell = True
             self.cell_buf = []
@@ -165,11 +194,14 @@ class _ScoutReportHTMLParser(HTMLParser):
             self.in_cell = False
             self.current_row.append("".join(self.cell_buf).strip())
             self.cell_buf = []
+        elif tag == "tbody":
+            self.in_units_tbody = False
         elif tag == "tr" and self.in_tr:
             self.in_tr = False
-            if self.section == "attacker":
+            active = self._active_role()
+            if active == "attacker":
                 self.attacker_rows.append((self.current_row_class, self.current_row))
-            elif self.section == "defender":
+            elif active == "defender":
                 self.defender_rows.append((self.current_row_class, self.current_row))
             self.current_row = []
             self.current_row_class = ""
@@ -220,6 +252,8 @@ def _extract_troop_row_numbers(rows: list[tuple[str, list[str]]]) -> tuple[list[
             or "loss" in label
             or "陣亡" in label
             or "阵亡" in label
+            or "傷亡" in label
+            or "伤亡" in label
             or "損失" in label
             or "损失" in label
             or "casualt" in row_cls
@@ -234,26 +268,35 @@ def _extract_troop_row_numbers(rows: list[tuple[str, list[str]]]) -> tuple[list[
             or "部队" in label
             or "units" in row_cls
         )
-        if not is_casualties and not is_troops:
+        is_units_row = "units_row" in row_cls
+        if not is_casualties and not is_troops and not is_units_row:
             continue
         parsed: list[int] = []
+        row_has_q = False
         for cell in data_cells:
             stripped = cell.strip()
             if "?" in stripped:
                 has_unknown = True
+                row_has_q = True
                 continue
             num = _parse_int_token(stripped)
             if num is not None:
                 parsed.append(num)
+        if not parsed and not row_has_q:
+            continue
         if is_casualties:
             casualties = parsed
-        elif is_troops:
+        elif is_troops and not is_units_row:
             troops = parsed
+        elif not troops:
+            troops = parsed
+        elif not casualties:
+            casualties = parsed
 
     return troops, casualties, has_unknown
 
 
-def parse_scout_report_html(html: str, *, report_id: str | None = None) -> ParsedScoutReport:
+def parse_scout_report_html(html: str, *, report_id: str | None = None, map_radius: int = 200) -> ParsedScoutReport:
     """Parse a Travian T4.6 scout report HTML snippet into structured intel."""
     parser = _ScoutReportHTMLParser()
     parser.feed(html)
@@ -305,6 +348,21 @@ def parse_scout_report_html(html: str, *, report_id: str | None = None) -> Parse
     else:
         scout_type = SCOUT_MODE_DEFENSE
 
+    cranny_level = _extract_level(full_text, _CRANNY_PATTERNS)
+    target_x: int | None = None
+    target_y: int | None = None
+    target_field_id: int | None = None
+    for href in parser.defender_links:
+        m_xy = re.search(r"[?&]x=(-?\d+)&y=(-?\d+)", href)
+        if m_xy:
+            target_x, target_y = int(m_xy.group(1)), int(m_xy.group(2))
+            break
+        m_d = re.search(r"[?&]d=(\d+)", href)
+        if m_d:
+            target_field_id = int(m_d.group(1))
+            target_x, target_y = field_id_to_coords(target_field_id, map_radius=map_radius)
+            break
+
     return ParsedScoutReport(
         scout_type=scout_type,
         scout_sent=scout_sent,
@@ -321,6 +379,10 @@ def parse_scout_report_html(html: str, *, report_id: str | None = None) -> Parse
         iron=iron,
         crop=crop,
         total_resources=total_resources,
+        cranny_level=cranny_level,
+        target_x=target_x,
+        target_y=target_y,
+        target_field_id=target_field_id,
         report_id=report_id,
     )
 

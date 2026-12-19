@@ -293,6 +293,15 @@ def parse_map_sql(sql_content: str) -> list[MapVillage]:
     return villages
 
 
+def field_id_to_coords(field_id: int, *, map_radius: int = 200) -> tuple[int, int]:
+    """Convert Travian map field_id (d=...) into (x, y) coordinates."""
+    span = 2 * int(map_radius) + 1
+    zero = int(field_id) - 1
+    row = zero // span
+    col = zero % span
+    return col - int(map_radius), int(map_radius) - row
+
+
 def toroidal_distance(
     x1: int,
     y1: int,
@@ -425,6 +434,14 @@ CREATE TABLE IF NOT EXISTS raid_history (
 
 CREATE INDEX IF NOT EXISTS idx_raid_history_vid_time
     ON raid_history (server, village_id, raided_at);
+
+CREATE TABLE IF NOT EXISTS processed_scout_reports (
+    server TEXT NOT NULL,
+    report_id TEXT NOT NULL,
+    target_village_id INTEGER,
+    processed_at REAL NOT NULL,
+    PRIMARY KEY (server, report_id)
+);
 """
 
 
@@ -927,6 +944,40 @@ class DeadFarmStore:
                 [server, latest, *ids],
             ).fetchall()
         return {int(r["village_id"]): dict(r) for r in rows}
+
+    def is_scout_report_processed(self, server: str, report_id: str) -> bool:
+        """Return True if this scout report_id has already been ingested."""
+        rid = str(report_id or "").strip()
+        if not rid:
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM processed_scout_reports WHERE server = ? AND report_id = ?",
+                (server, rid),
+            ).fetchone()
+        return row is not None
+
+    def mark_scout_report_processed(
+        self,
+        server: str,
+        report_id: str,
+        *,
+        target_village_id: int | None = None,
+        now: float | None = None,
+    ) -> None:
+        """Record a scout report_id as processed for idempotency."""
+        rid = str(report_id or "").strip()
+        if not rid:
+            return
+        ts = time.time() if now is None else float(now)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO processed_scout_reports (server, report_id, target_village_id, processed_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (server, rid, int(target_village_id) if target_village_id is not None else None, ts),
+            )
 
     def list_targets(self, server: str, *, state: str | None = None) -> list[dict]:
         with self._connect() as conn:
