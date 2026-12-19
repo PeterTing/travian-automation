@@ -245,6 +245,8 @@ def save_send_state(state: dict, notes: dict, stamped: set[str], refused: bool =
         clocks = merge_clocks(current, state)
         current["row_sent"] = clocks["row_sent"]
         current["row_target"] = clocks["row_target"]
+        current["row_sends"] = clocks["row_sends"]
+        current["meta"] = clocks["meta"]
         grace = dict(current.get("grace") or {})
         for key in stamped:
             mine = state["grace"].get(key)

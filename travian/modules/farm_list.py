@@ -37,6 +37,7 @@ from travian.modules.farm_rules import (
     parse_ownership_notice,
     plan_village,
     record_clearing_wave,
+    record_row_opened,
     refused_close_count,
     refused_deficit,
     position_link,
@@ -1047,6 +1048,8 @@ def _save_rules(state: dict) -> None:
         out = dict(state)
         out["row_sent"] = clocks["row_sent"]
         out["row_target"] = clocks["row_target"]
+        out["row_sends"] = clocks["row_sends"]
+        out["meta"] = clocks["meta"]
         grace = dict(state.get("grace") or {})
         for key, theirs in (current.get("grace") or {}).items():
             mine = grace.get(key)
@@ -1400,6 +1403,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             ts_level=level,
             open_limit=0 if startup else None,
             inflight=inflight,
+            state=state,
+            now=now,
         )
         if plan.get("unread"):
             alerts.every("plan_unread", village_key, f"{village_name(village_key)}：有列讀不到兵數或距離，暫不規劃")
@@ -1817,7 +1822,9 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     )
                 clear_legs[key] = (departed, None if leg is None else float(leg), dict(units), tribe)
                 if leg is not None and float(leg) > 0:
-                    record_clearing_wave(state, village_key, key, units, departed, 2.0 * float(leg))
+                    record_clearing_wave(
+                        state, village_key, key, units, departed, 2.0 * float(leg), reopened=not slot.get("active")
+                    )
                 if oasis_info.get("status") == "ok":
                     state.setdefault("clear_meta", {})[key] = {
                         "animals": dict(oasis_info.get("animals") or {}),
@@ -1890,6 +1897,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     alerts.every("close_failed", key, f"清兵後打不開：{_describe(farm_list, slot)}")
                     continue
                 state["closed"].pop(key, None)
+                record_row_opened(state, key, time.time())
                 stats["opened"] += 1
                 if key in plan_open_keys:
                     alerts.always("plan", f"兵力足夠，清兵後打開 {farm_list.get('name')} ({slot['x']}|{slot['y']})")

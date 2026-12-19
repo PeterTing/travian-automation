@@ -536,3 +536,160 @@ class InflightTroopsTests(unittest.TestCase):
         with_inf = rules.plan_village(rows, 7, home, inflight=inflight)
         self.assertEqual(with_inf["close"], [])
         self.assertEqual(with_inf["total"]["t4"], 1 + 12 + 6 + 5)
+
+
+    def test_newly_opened_long_travel_rows_do_not_inflate_total_or_over_open(self):
+        # Simulate village 08: 83 steady-state oasis-1 rows (trip ~4800s, out=8, need=9)
+        # + 93 candidate oasis-2 rows (distance=28, ts=20 -> long round trip, out=14, need=15).
+        # True village total: t4=1909, t5=1746, t6=1624.
+        now = 100_000.0
+        oasis1 = [
+            {
+                "list_id": 483, "x": i, "y": 1, "order": i, "active": True,
+                "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 12.0,
+            }
+            for i in range(83)
+        ]
+        oasis2 = [
+            {
+                "list_id": 707, "x": i, "y": 2, "order": i, "active": False,
+                "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 28.0,
+            }
+            for i in range(93)
+        ]
+        rows = oasis1 + oasis2
+        # Steady-state oasis-1 has out waves on the road; compute true home before opening oasis-2.
+        o1_out = sum(rules.row_plan_need(s, 7, ts_level=20)["out"] for s in oasis1)
+        true_total = {"t4": 1909, "t5": 1746, "t6": 1624}
+        home = {u: true_total[u] - o1_out for u in true_total}
+        state = rules.normalize_rules({})
+        # First plan: opens only what fits with 5% headroom.
+        first = rules.plan_village(rows, 7, home, ts_level=20, state=state, now=now)
+        self.assertEqual(first["total"], true_total)
+        opened_count = len(first["open"])
+        self.assertGreater(opened_count, 30)
+        self.assertLess(opened_count, 70)
+
+        # Now actually open those rows, send 1 clearing wave (t4:5, t6:1) + 1 follow-up wave each.
+        home_after = dict(home)
+        for slot in first["open"]:
+            slot["active"] = True
+            k = rules.row_key(slot)
+            rules.record_row_opened(state, k, now)
+            p_slot = rules.row_plan_need(slot, 7, ts_level=20)
+            rules.record_clearing_wave(state, "17314", k, {"t4": 5, "t6": 1}, now, p_slot["trip"], reopened=True)
+            home_after["t4"] -= 5
+            home_after["t6"] -= 1
+            rules.record_sent(state, [k], now + 10.0)
+            for u in ("t4", "t5", "t6"):
+                home_after[u] -= 1
+
+        # 5 minutes later: plan again. Without the fix, total would jump by +13*opened_count and open the rest!
+        t2 = now + 300.0
+        inflight = rules.village_inflight_troops(rows, state, "17314", 7, t2, ts_level=20)
+        second = rules.plan_village(rows, 7, home_after, ts_level=20, inflight=inflight, state=state, now=t2)
+        self.assertEqual(second["total"], true_total)
+        self.assertEqual(second["open"], [])
+        self.assertEqual(second["close"], [])
+
+    def test_cold_start_steady_state_rows_do_not_undercount_then_switch_to_actual_sends(self):
+        # distance=7 => trip=3600s, out=6.
+        slot = {
+            "list_id": 483, "x": 1, "y": 1, "order": 0, "active": True,
+            "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 7.0,
+        }
+        now = 50_000.0
+        state = rules.normalize_rules({})
+        # Cold restart: no row_opened_at, no sends_tracked_since -> falls back to steady-state out=6.
+        p1 = rules.plan_village([slot], 7, {"t4": 10, "t5": 10, "t6": 10}, state=state, now=now)
+        self.assertEqual(p1["total"]["t4"], 16)
+
+        # Tracking starts at now, only 2 sends recorded within first 1200s (< trip=3600s) -> still steady-state out=6.
+        rules.record_sent(state, [rules.row_key(slot)], now)
+        rules.record_sent(state, [rules.row_key(slot)], now + 600.0)
+        p2 = rules.plan_village([slot], 7, {"t4": 10, "t5": 10, "t6": 10}, state=state, now=now + 1200.0)
+        self.assertEqual(p2["total"]["t4"], 16)
+
+        # Once tracking has run for >= trip (3600s), actual sends in (now-trip, now] are used.
+        rules.record_sent(state, [rules.row_key(slot)], now + 2400.0)
+        rules.record_sent(state, [rules.row_key(slot)], now + 3000.0)
+        # At now + 3600: sends at now+600, now+2400, now+3000 are in (now, now+3600] => 3 waves.
+        p3 = rules.plan_village([slot], 7, {"t4": 10, "t5": 10, "t6": 10}, state=state, now=now + 3600.0)
+        self.assertEqual(p3["total"]["t4"], 13)
+
+    def test_legacy_clearing_wave_caps_inflight_and_active_red_clear_does_not_reset(self):
+        # Legacy clearing wave (no row_key/reopened fields) from before restart on a long-trip oasis-2 row.
+        slot = {
+            "list_id": 707, "x": -132, "y": 164, "order": 0, "active": True,
+            "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 28.0,
+        }
+        plan = rules.row_plan_need(slot, 7, ts_level=20)
+        self.assertGreaterEqual(plan["out"], 10)
+        sent_at = 100_000.0
+        now = sent_at + 1800.0  # 30 minutes since clear -> at most floor(1800/600)+1 = 4 waves
+        state = rules.normalize_rules({
+            "clearing_waves": {
+                f"17314:707:-132:164:{int(sent_at * 1000)}": {
+                    "village": "17314",
+                    "units": {"t4": 5, "t6": 1},
+                    "sent_at": sent_at,
+                    "return_at": sent_at + plan["trip"],
+                }
+            }
+        })
+        waves = rules.open_row_inflight_waves(slot, plan, state, now)
+        self.assertEqual(waves, 4)
+
+        # In contrast, a new clearing wave with reopened=False (red sword on already-active row) must NOT cap it.
+        state2 = rules.normalize_rules({})
+        rules.record_clearing_wave(state2, "17314", rules.row_key(slot), {"t4": 5, "t6": 1}, sent_at, plan["trip"], reopened=False)
+        self.assertEqual(rules.open_row_inflight_waves(slot, plan, state2, now), plan["out"])
+
+    def test_closed_row_before_steady_state_is_capped_in_closed_rows_inflight(self):
+        # distance=28, ts=20 -> long trip (~14+ waves steady state).
+        slot = {
+            "list_id": 707, "x": 10, "y": 20, "order": 0, "active": False,
+            "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 28.0,
+        }
+        plan = rules.row_plan_need(slot, 7, ts_level=20)
+        k = rules.row_key(slot)
+        t0 = 100_000.0
+        # Case 1: with row_sends tracking, opened at t0, sent 3 waves, closed right after.
+        state = rules.normalize_rules({})
+        rules.record_row_opened(state, k, t0)
+        rules.record_sent(state, [k], t0)
+        rules.record_sent(state, [k], t0 + 600.0)
+        rules.record_sent(state, [k], t0 + 1200.0)
+        inf = rules.closed_rows_inflight([slot], state, 7, t0 + 1300.0, ts_level=20)
+        self.assertEqual(inf, {"t4": 3, "t5": 3, "t6": 3})
+
+        # Case 2: legacy migration without row_sends (clearing wave at t0, last row_sent at t0 + 1800).
+        legacy = rules.normalize_rules({
+            "row_sent": {k: t0 + 1800.0},
+            "clearing_waves": {
+                f"17314:{k}:{int(t0 * 1000)}": {
+                    "village": "17314",
+                    "units": {"t4": 5, "t6": 1},
+                    "sent_at": t0,
+                    "return_at": t0 + plan["trip"],
+                }
+            },
+        })
+        inf2 = rules.closed_rows_inflight([slot], legacy, 7, t0 + 2000.0, ts_level=20)
+        # Span from t0 to t0+1800 is 1800s -> floor(1800/600) + 1 = 4 waves (not full steady-state 14+).
+        self.assertEqual(inf2, {"t4": 4, "t5": 4, "t6": 4})
+
+    def test_merge_clocks_and_prune_rules_handle_row_sends_and_meta(self):
+        t0 = 100_000.0
+        a = rules.normalize_rules({})
+        b = rules.normalize_rules({})
+        rules.record_sent(a, ["1:1:1"], t0)
+        rules.record_sent(b, ["1:1:1"], t0 + 600.0)
+        rules.record_row_opened(a, "1:1:1", t0)
+        merged = rules.merge_clocks(a, b)
+        self.assertEqual(merged["row_sends"]["1:1:1"], [t0, t0 + 600.0])
+        self.assertEqual(merged["meta"]["sends_tracked_since"], t0)
+        a["row_sends"] = merged["row_sends"]
+        rules.prune_rules(a, t0 + rules.ROW_SENDS_KEEP_SECONDS + 100.0)
+        self.assertEqual(a["row_sends"], {"1:1:1": [t0 + 600.0]})
+        self.assertEqual(a["row_opened_at"], {})

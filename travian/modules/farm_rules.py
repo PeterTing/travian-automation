@@ -41,6 +41,7 @@ GRACE_MAX_SECONDS = 3 * 3600
 REOPEN_HEADROOM = 0.05
 PLAN_INTERVAL_SECONDS = 20 * 60
 NOTE_KEEP_SECONDS = 7 * 24 * 3600
+ROW_SENDS_KEEP_SECONDS = 6 * 3600
 COOLDOWN_SECONDS = {
     "overdue": 30 * 60,
     "skipped": 30 * 60,
@@ -122,7 +123,7 @@ def normalize_rules(raw: dict | None) -> dict:
     for name in (
         "row_sent", "row_target", "grace", "closed", "ownership", "notified", "alerted", "planned_at", "speed",
         "smithy", "follow_after", "refused_rows", "close_retry", "reopen_after", "plan_total", "open_pending",
-        "allow_yellow", "reopened_red", "clearing_waves", "clear_meta",
+        "allow_yellow", "reopened_red", "clearing_waves", "clear_meta", "row_sends", "row_opened_at", "meta",
     ):
         value = raw.get(name)
         state[name] = dict(value) if isinstance(value, dict) else {}
@@ -152,6 +153,19 @@ def prune_rules(state: dict, now: float) -> None:
         key: meta
         for key, meta in (state.get("clear_meta") or {}).items()
         if isinstance(meta, dict) and now - float(meta.get("at") or 0) < GRACE_MAX_SECONDS + NOTE_KEEP_SECONDS
+    }
+    pruned_sends: dict[str, list[float]] = {}
+    for key, stamps in (state.get("row_sends") or {}).items():
+        if not isinstance(stamps, list):
+            continue
+        kept = [float(ts) for ts in stamps if now - float(ts or 0) < ROW_SENDS_KEEP_SECONDS]
+        if kept:
+            pruned_sends[key] = kept
+    state["row_sends"] = pruned_sends
+    state["row_opened_at"] = {
+        key: float(stamp)
+        for key, stamp in (state.get("row_opened_at") or {}).items()
+        if now - float(stamp or 0) < ROW_SENDS_KEEP_SECONDS
     }
 
 
@@ -751,6 +765,11 @@ def refused_close_count(kept: list, partial: int, deficit: dict, whole_refused: 
     return min(count, len(kept))
 
 
+def record_row_opened(state: dict, key: str, opened_at: float) -> None:
+    """Remember when an oasis row was activated so plan_village does not assume steady-state waves yet."""
+    state.setdefault("row_opened_at", {})[str(key)] = float(opened_at)
+
+
 def record_clearing_wave(
     state: dict,
     village_key: str,
@@ -758,6 +777,8 @@ def record_clearing_wave(
     units: dict,
     sent_at: float,
     round_trip: float | None,
+    *,
+    reopened: bool = False,
 ) -> None:
     """Remember an in-flight clearing wave so plan_village counts it until it returns home."""
     clean = {str(u): int(v or 0) for u, v in (units or {}).items() if int(v or 0) > 0}
@@ -767,10 +788,92 @@ def record_clearing_wave(
     wave_key = f"{village_key}:{row_k}:{int(stamp * 1000)}"
     state.setdefault("clearing_waves", {})[wave_key] = {
         "village": str(village_key),
+        "row_key": str(row_k),
+        "reopened": bool(reopened),
         "units": clean,
         "sent_at": stamp,
         "return_at": stamp + float(round_trip),
     }
+
+
+def _clearing_wave_row_key(wave_key: str, wave: dict) -> str | None:
+    if wave.get("row_key"):
+        return str(wave["row_key"])
+    parts = str(wave_key).split(":", 1)
+    if len(parts) == 2 and ":" in parts[1]:
+        return parts[1].rsplit(":", 1)[0]
+    return None
+
+
+def _sends_tracked_since(state: dict | None) -> float | None:
+    if not isinstance(state, dict):
+        return None
+    val = (state.get("meta") or {}).get("sends_tracked_since")
+    try:
+        return float(val) if val is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _sends_in_window(state: dict, key: str, window_start: float, now: float) -> int:
+    stamps = (state.get("row_sends") or {}).get(key) or []
+    hi = float(now) + 60.0
+    return sum(1 for ts in stamps if window_start < float(ts) <= hi)
+
+
+def effective_opened_at(state: dict, key: str, now: float, trip: float) -> float | None:
+    """When this row was most recently opened if still within its round-trip ramp-up window."""
+    raw = (state.get("row_opened_at") or {}).get(key)
+    best: float | None = float(raw) if raw is not None else None
+    for wave_key, wave in (state.get("clearing_waves") or {}).items():
+        if not isinstance(wave, dict):
+            continue
+        if "reopened" in wave and not wave["reopened"]:
+            continue
+        if _clearing_wave_row_key(wave_key, wave) != key:
+            continue
+        sent_at = float(wave.get("sent_at") or 0)
+        if sent_at > 0 and (best is None or sent_at > best):
+            best = sent_at
+    if best is None or float(now) - best >= float(trip):
+        return None
+    return best
+
+
+def open_row_inflight_waves(
+    slot: dict,
+    plan: dict,
+    state: dict | None,
+    now: float | None,
+    *,
+    gap: float = PLAN_GAP_SECONDS,
+) -> int:
+    """In-flight wave count for an active oasis row without inflating newly opened rows.
+
+    - Newly opened row (opened within round_trip): use actual recorded sends if send tracking
+      covers since opening; otherwise cap by elapsed-time waves since opening.
+    - Steady-state row when send tracking has run for >= round_trip: use actual recorded sends
+      in (now - round_trip, now] (capped at steady-state out).
+    - Cold-start steady-state row (no recent open, tracking not yet >= round_trip): fall back
+      to steady-state plan["out"] so restarts do not undercount steady-state lists.
+    """
+    steady_out = int(plan["out"])
+    if state is None or now is None or steady_out <= 0:
+        return steady_out
+    key = row_key(slot)
+    now_f = float(now)
+    trip = float(plan["trip"])
+    window_start = now_f - trip
+    tracked_since = _sends_tracked_since(state)
+    opened_at = effective_opened_at(state, key, now_f, trip)
+    if opened_at is not None:
+        if tracked_since is not None and tracked_since <= opened_at + 60.0:
+            return min(steady_out, _sends_in_window(state, key, window_start, now_f))
+        elapsed = max(0.0, now_f - opened_at)
+        return min(steady_out, math.floor(elapsed / gap) + 1)
+    if tracked_since is not None and (now_f - tracked_since) >= trip:
+        return min(steady_out, _sends_in_window(state, key, window_start, now_f))
+    return steady_out
 
 
 def closed_rows_inflight(
@@ -786,23 +889,44 @@ def closed_rows_inflight(
 ) -> dict[str, int]:
     """Troops still on the road from recently closed oasis rows (within their return window)."""
     row_sent = state.get("row_sent") or {}
+    tracked_since = _sends_tracked_since(state)
+    now_f = float(now)
     out: dict[str, int] = {}
     for slot in rows or []:
         if slot.get("active"):
             continue
-        sent = row_sent.get(row_key(slot))
+        key = row_key(slot)
+        sent = row_sent.get(key)
         if sent is None:
             continue
         plan = row_plan_need(slot, tribe, gap, world_speed, artifact, ts_level)
         if plan is None:
             continue
-        age = float(now) - float(sent)
-        if age < -60.0 or age >= plan["trip"]:
+        trip = float(plan["trip"])
+        age = now_f - float(sent)
+        if age < -60.0 or age >= trip:
             continue
-        remaining = plan["trip"] - max(0.0, age)
+        remaining = trip - max(0.0, age)
         if remaining <= 0:
             continue
-        waves_out = min(plan["out"] or 1, math.ceil(remaining / gap))
+        window_start = now_f - trip
+        opened_at = effective_opened_at(state, key, now_f, trip)
+        cap = plan["out"] or 1
+        if tracked_since is not None and (
+            tracked_since <= window_start
+            or (opened_at is not None and tracked_since <= opened_at + 60.0)
+        ):
+            waves_out = min(cap, _sends_in_window(state, key, window_start, now_f))
+            if waves_out <= 0:
+                continue
+        else:
+            waves_out = min(cap, math.ceil(remaining / gap))
+            if opened_at is not None:
+                span_start = max(opened_at, window_start)
+                if float(sent) < span_start - 60.0:
+                    continue
+                span = max(0.0, float(sent) - span_start)
+                waves_out = min(waves_out, math.floor(span / gap) + 1)
         for unit, value in plan["per_wave"].items():
             out[unit] = out.get(unit, 0) + value * waves_out
     return out
@@ -856,6 +980,8 @@ def plan_village(
     artifact: float = 1.0,
     ts_level=0,
     inflight: dict | None = None,
+    state: dict | None = None,
+    now: float | None = None,
 ) -> dict:
     """Which oasis rows of one village fit the troops.
 
@@ -875,8 +1001,9 @@ def plan_village(
     total = {key: int(value or 0) for key, value in (home or {}).items()}
     for slot, plan in plans:
         if slot.get("active"):
+            waves_out = open_row_inflight_waves(slot, plan, state, now, gap=gap)
             for key, value in plan["per_wave"].items():
-                total[key] = total.get(key, 0) + value * plan["out"]
+                total[key] = total.get(key, 0) + value * waves_out
     for key, value in (inflight or {}).items():
         if int(value or 0) > 0:
             total[key] = total.get(key, 0) + int(value)
@@ -1010,10 +1137,27 @@ def pick_send_target(sent_at: float, rng=random) -> float:
     return float(sent_at) + rng.uniform(SEND_EARLIEST_SECONDS, SEND_TARGET_LATEST_SECONDS)
 
 
-def record_sent(state: dict, keys, sent_at: float, rng=random) -> None:
+def _append_send_stamp(stamps: list, sent_at: float) -> list[float]:
+    cutoff = sent_at - ROW_SENDS_KEEP_SECONDS
+    cleaned = sorted(float(ts) for ts in stamps if float(ts) > cutoff)
+    if not any(abs(ts - sent_at) < 0.5 for ts in cleaned):
+        cleaned.append(sent_at)
+        cleaned.sort()
+    return cleaned
+
+
+def record_sent(state: dict, keys, sent_at: float, rng=random, *, track_send: bool = True) -> None:
+    stamp = float(sent_at)
+    if track_send and keys:
+        meta = state.setdefault("meta", {})
+        if "sends_tracked_since" not in meta:
+            meta["sends_tracked_since"] = stamp
+    sends_map = state.setdefault("row_sends", {}) if track_send else None
     for key in keys:
-        state["row_sent"][key] = float(sent_at)
-        state["row_target"][key] = pick_send_target(sent_at, rng)
+        state["row_sent"][key] = stamp
+        state["row_target"][key] = pick_send_target(stamp, rng)
+        if sends_map is not None:
+            sends_map[key] = _append_send_stamp(sends_map.get(key) or [], stamp)
 
 
 def seed_row_clock(state: dict, rows_by_list: dict, list_last_sent: dict, now: float, rng=random) -> None:
@@ -1029,7 +1173,7 @@ def seed_row_clock(state: dict, rows_by_list: dict, list_last_sent: dict, now: f
         for slot in rows:
             key = row_key(slot)
             if slot.get("active") and key not in state["row_sent"]:
-                record_sent(state, [key], stamp, rng)
+                record_sent(state, [key], stamp, rng, track_send=False)
 
 
 def _row_times(state: dict, key: str) -> tuple[float | None, float | None]:
@@ -1181,7 +1325,38 @@ def merge_clocks(current: dict, ours: dict) -> dict:
             grace[key] = value
         elif float(value.get("sent_at") or 0) == float(old.get("sent_at") or 0) and old.get("pending") and not value.get("pending"):
             grace[key] = value
-    return {"row_sent": merged_sent, "row_target": merged_target, "grace": grace}
+    merged_sends: dict[str, list[float]] = {}
+    all_send_keys = set((current.get("row_sends") or {}).keys()) | set((ours.get("row_sends") or {}).keys())
+    for key in all_send_keys:
+        combined = list((current.get("row_sends") or {}).get(key) or []) + list((ours.get("row_sends") or {}).get(key) or [])
+        if not combined:
+            continue
+        floats = sorted(float(ts) for ts in combined)
+        cutoff = floats[-1] - ROW_SENDS_KEEP_SECONDS
+        dedup: list[float] = []
+        for ts in floats:
+            if ts <= cutoff:
+                continue
+            if not dedup or ts - dedup[-1] >= 0.5:
+                dedup.append(ts)
+        if dedup:
+            merged_sends[key] = dedup
+    merged_meta = dict(current.get("meta") or {})
+    ours_meta = ours.get("meta") or {}
+    for k, v in ours_meta.items():
+        if k == "sends_tracked_since":
+            if v is not None:
+                old_v = merged_meta.get(k)
+                merged_meta[k] = float(v) if old_v is None else min(float(old_v), float(v))
+        elif k not in merged_meta:
+            merged_meta[k] = v
+    return {
+        "row_sent": merged_sent,
+        "row_target": merged_target,
+        "grace": grace,
+        "row_sends": merged_sends,
+        "meta": merged_meta,
+    }
 
 
 def stamp_grace_sends(state: dict, keys, sent_at: float, arrivals: dict) -> None:
