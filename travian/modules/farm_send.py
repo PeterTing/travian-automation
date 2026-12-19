@@ -270,12 +270,19 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     from travian.store import load
 
     farm.open_farm_lists(page, fresh=True)
-    lists = {str(item["id"]): item for item in farm.list_farm_lists(page)}
+    _never_send = {"auto-dead-failed", "auto-dead-pending"}
+    lists = {
+        str(item["id"]): item
+        for item in farm.list_farm_lists(page)
+        if str(item.get("name") or "").strip().lower() not in _never_send
+    }
     slots = red_sword_slots(page)
     slots = farm.fill_missing_rows(page, list(lists.values()), slots)
     rows_by_list: dict[str, list] = {}
     for slot in slots:
-        rows_by_list.setdefault(str(slot.get("list_id")), []).append(slot)
+        lid = str(slot.get("list_id"))
+        if lid in lists:
+            rows_by_list.setdefault(lid, []).append(slot)
     auto = load()["automations"]["farm_list"]
     state = normalize_rules(auto.get("rules"))
     notes = normalize_rules(auto.get("send_notes"))

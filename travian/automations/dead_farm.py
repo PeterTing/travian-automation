@@ -406,6 +406,27 @@ def _add_slot_to_managed_list_ui(
         page.keyboard.press("Escape")
         return False
     page.wait_for_timeout(700)
+    if not active:
+        try:
+            from travian.modules.farm_list import deactivate_slot, fill_missing_rows, list_farm_lists
+            from travian.modules.patrol import red_sword_slots
+
+            fls = [f for f in list_farm_lists(page) if int(f.get("id") or 0) == int(list_id)]
+            cur_slots = fill_missing_rows(page, fls, red_sword_slots(page))
+            for sl in cur_slots:
+                if (
+                    int(sl.get("list_id") or 0) == int(list_id)
+                    and sl.get("x") is not None
+                    and sl.get("y") is not None
+                    and int(sl["x"]) == int(x)
+                    and int(sl["y"]) == int(y)
+                    and sl.get("active")
+                    and sl.get("slot_id") is not None
+                ):
+                    deactivate_slot(page, int(list_id), sl["slot_id"])
+                    break
+        except Exception as exc:
+            print(f"dead_farm: failed post-add deactivate for {list_name} {x}|{y}: {exc}", flush=True)
     return True
 
 
