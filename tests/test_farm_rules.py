@@ -402,6 +402,64 @@ class Deactivate(unittest.TestCase):
         self.assertEqual(module._deactivate_row(None, row), {"slot_id": "77", "already": True})
 
 
+
+
+class InflightWaveTruncationRegressionTests(unittest.TestCase):
+    def test_open_row_inflight_waves_preserves_ceil_phase_sends(self):
+        # trip=11935s, gap=610s -> floor=19, ceil=20; 20 sends in (now-trip, now] must NOT truncate to 19.
+        slot = {"list_id": 2210, "x": 67, "y": 16, "active": True, "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 152.0}
+        plan = {"trip": 11935.0, "out": 19, "per_wave": {"t4": 1, "t5": 1, "t6": 1}, "need": {"t4": 20, "t5": 20, "t6": 20}}
+        now = 200_000.0
+        stamps = [now - 10.0 - i * 610.0 for i in range(20)]  # oldest is now - 11600s > now - 11935s
+        state = {
+            "meta": {"sends_tracked_since": now - 20_000.0},
+            "row_sends": {rules.row_key(slot): list(reversed(stamps))},
+        }
+        self.assertEqual(rules.open_row_inflight_waves(slot, plan, state, now, gap=610.0), 20)
+
+    def test_open_row_inflight_waves_counts_short_trip_below_gap(self):
+        # trip=400s < gap=610s -> floor=0, but 1 wave just left 100s ago is genuinely in flight.
+        slot = {"list_id": 483, "x": 1, "y": 1, "active": True, "troops": {"t4": 1}, "distance": 1.0}
+        plan = {"trip": 400.0, "out": 0, "per_wave": {"t4": 1}, "need": {"t4": 1}}
+        now = 100_000.0
+        state = {
+            "meta": {"sends_tracked_since": now - 5_000.0},
+            "row_sends": {rules.row_key(slot): [now - 100.0]},
+        }
+        self.assertEqual(rules.open_row_inflight_waves(slot, plan, state, now, gap=610.0), 1)
+
+    def test_plan_village_total_conserved_when_ceil_wave_leaves_home(self):
+        # Before send: 19 waves out, home=21 -> total=40.
+        # Right after send: 20 waves out, home=20 -> total MUST remain 40 (no false close).
+        slot = {"list_id": 2210, "x": 67, "y": 16, "active": True, "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 152.0}
+        plan_need = rules.row_plan_need(slot, 7, gap=610.0, world_speed=1.0, artifact=2.0, ts_level=20)
+        trip = plan_need["trip"]
+        out_floor = plan_need["out"]
+        now = 200_000.0
+        stamps_before = [now - 600.0 - i * 610.0 for i in range(out_floor)]
+        state_before = {
+            "meta": {"sends_tracked_since": now - trip - 1000.0},
+            "row_sends": {rules.row_key(slot): list(reversed(stamps_before))},
+        }
+        p_before = rules.plan_village(
+            [slot], 7, {"t4": 21, "t5": 21, "t6": 21},
+            gap=610.0, world_speed=1.0, artifact=2.0, ts_level=20, state=state_before, now=now,
+        )
+        # Send fires 10s later: home drops by 1, new send timestamp added inside window
+        now_after = now + 10.0
+        stamps_after = list(reversed(stamps_before)) + [now_after - 1.0]
+        state_after = {
+            "meta": {"sends_tracked_since": now - trip - 1000.0},
+            "row_sends": {rules.row_key(slot): stamps_after},
+        }
+        p_after = rules.plan_village(
+            [slot], 7, {"t4": 20, "t5": 20, "t6": 20},
+            gap=610.0, world_speed=1.0, artifact=2.0, ts_level=20, state=state_after, now=now_after,
+        )
+        self.assertEqual(p_before["total"]["t5"], p_after["total"]["t5"])
+        self.assertEqual(len(p_after["close"]), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
 
