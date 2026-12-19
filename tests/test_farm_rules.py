@@ -261,14 +261,30 @@ class TroopPlan(unittest.TestCase):
         roomy = rules.plan_village(rows, 7, {"t4": 12, "t5": 12, "t6": 12})
         self.assertEqual([item["x"] for item in roomy["open"]], [1])
 
-    def test_reopen_margin_is_three_percent(self):
-        self.assertEqual(rules.REOPEN_HEADROOM, 0.03)
+    def test_reopen_margin_is_one_point_five_percent(self):
+        self.assertEqual(rules.REOPEN_HEADROOM, 0.015)
+        self.assertEqual(rules.PLAN_GAP_SECONDS, 610)
+        self.assertEqual(rules.CLEAR_STEADY_MARGIN, 0.0)
         # All rows off, distance 1.0 => 1 wave, need 1 t5 per row.
-        # Home 100 t5: 3% margin => 97 usable => 97 rows (5% would give only 95).
+        # Home 100 t5: 1.5% margin => 98.5 usable => 98 rows.
         rows = [slot(list_id=1, x=i, y=0, order=i, active=False, troops={"t5": 1}, distance=1.0) for i in range(110)]
-        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 100})["open"]), 97)
-        # Home 98 t5: 3% margin => 95.06 usable => 95 rows (5% would give 93).
-        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 98})["open"]), 95)
+        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 100})["open"]), 98)
+        # Home 98 t5: 1.5% margin => 96.53 usable => 96 rows.
+        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 98})["open"]), 96)
+
+    def test_multi_list_steady_need_removes_cross_list_rounding_waste(self):
+        # Simulate a 2-list village like 08: 83 rows in list 483 + 54 rows in list 707,
+        # each with trip/gap ~ 9.2 (discrete floor+1 = 10 -> 1370 total, while exact + max_list = 1261 + 83 = 1344).
+        # With distance=11.0 (Hun t6 speed=14 -> trip=5657.14s, 5657.14/610 = 9.274 -> discrete 10).
+        l1 = [slot(list_id=483, x=i, y=1, order=i, active=True, troops={"t4": 1, "t5": 1, "t6": 1}, distance=11.0) for i in range(83)]
+        l2 = [slot(list_id=707, x=i, y=2, order=i, active=True, troops={"t4": 1, "t5": 1, "t6": 1}, distance=11.0) for i in range(54)]
+        items = [(s, rules.row_plan_need(s, 7)) for s in l1 + l2]
+        discrete = sum(pl["need"]["t6"] for _, pl in items)
+        steady = rules.steady_troop_need(items)
+        self.assertEqual(discrete, 1370)
+        # Continuous exact + largest single list wave (83) is strictly tighter than naive discrete sum
+        self.assertLess(steady["t6"], discrete)
+        self.assertEqual(steady["t6"], math.ceil(137 * (5657.142857142857 / 610.0)) + 83)
 
     def test_no_reopen_while_closing(self):
         rows = self.rows([True, True, True, False])
@@ -426,10 +442,28 @@ class ClearDemandReserve(unittest.TestCase):
         rows = self.oasis(30, {"t4": 10, "t5": 1, "t6": 1})
         demand = rules.clear_demand(7, rows, [], 600)
         demand["window"] = {"t4": 0}
-        demand["total"] = {"t4": 1500}
+        demand["total"] = {"t4": 1490}
         demand["clearing_out"] = {"t4": 400}
         wave = rules.clear_wave(7, {"t4": 10}, {"t4": 1400, "t5": 900, "t6": 900}, ["t4"], demand=demand)
         self.assertEqual(wave["skip"], "steady_cap")
+
+    def test_steady_cap_does_not_deadlock_plan_village_reopen_for_village_08(self):
+        # Reproduce 08 (17314) deadlock: plan_village approves opening oasis-2 rows with REOPEN_HEADROOM,
+        # and clear_wave must NOT block them with steady_cap when remaining total >= steady.
+        oasis1 = [slot(list_id=483, x=i, y=1, order=i, active=True, troops={"t4": 1, "t5": 1, "t6": 1}, distance=11.0) for i in range(83)]
+        oasis2_open = [slot(list_id=707, x=i, y=2, order=i, active=True, troops={"t4": 1, "t5": 1, "t6": 1}, distance=14.0) for i in range(54)]
+        oasis2_off = [slot(list_id=707, x=100 + i, y=2, order=54 + i, active=False, troops={"t4": 1, "t5": 1, "t6": 1}, distance=14.0) for i in range(5)]
+        rows = oasis1 + oasis2_open + oasis2_off
+        # Give enough home so plan_village wants to open at least 1 candidate row.
+        plan = rules.plan_village(rows, 7, {"t4": 500, "t5": 480, "t6": 300})
+        self.assertTrue(plan["open"])
+        cand = plan["open"][0]
+        demand = rules.clear_demand(7, oasis1 + oasis2_open + [cand], [], 2 * 5174)
+        demand["total"] = plan["total"]
+        demand["clearing_out"] = {}
+        wave = rules.clear_wave(7, cand["troops"], {"t4": 500, "t5": 480, "t6": 300}, ["t4", "t5", "t6"], count=22, demand=demand)
+        self.assertNotIn("skip", wave)
+        self.assertEqual(wave["units"], {"t4": 22, "t6": 1})
 
     def test_non_oasis_rows_count_one_home_wave_in_steady_capacity(self):
         # 08: the plan total is home + oasis waves on the road, not the non-oasis waves
@@ -506,9 +540,9 @@ class InflightTroopsTests(unittest.TestCase):
         now = 10_000.0
         state = rules.normalize_rules({"row_sent": {rules.row_key(slot): now - 100.0}})
         # Just sent 100s ago -> remaining 3500s -> capped at out=6
-        self.assertEqual(rules.closed_rows_inflight([slot], state, 7, now), {"t4": 6, "t5": 6, "t6": 6})
+        self.assertEqual(rules.closed_rows_inflight([slot], state, 7, now, gap=600), {"t4": 6, "t5": 6, "t6": 6})
         # Halfway back (1800s elapsed -> 1800s remaining -> 3 waves still out)
-        self.assertEqual(rules.closed_rows_inflight([slot], state, 7, now + 1700.0), {"t4": 3, "t5": 3, "t6": 3})
+        self.assertEqual(rules.closed_rows_inflight([slot], state, 7, now + 1700.0, gap=600), {"t4": 3, "t5": 3, "t6": 3})
         # Fully returned (3600s elapsed -> 0 waves out, no double count with home)
         self.assertEqual(rules.closed_rows_inflight([slot], state, 7, now + 3500.0), {})
         # Active rows are ignored here (already counted in plan_village)
@@ -537,12 +571,12 @@ class InflightTroopsTests(unittest.TestCase):
         ]
         # Suppose 2 active rows need 14, and home currently has only 1 because 6 are on the closed row + 5 on a clearing wave.
         home = {"t4": 1, "t5": 1, "t6": 1}
-        without = rules.plan_village(rows, 7, home)
+        without = rules.plan_village(rows, 7, home, gap=600)
         self.assertEqual(len(without["close"]), 1)  # false drop spiral!
         state = rules.normalize_rules({"row_sent": {rules.row_key(rows[2]): 9900.0}})
         rules.record_clearing_wave(state, "17314", "1:3|1", {"t4": 5, "t6": 1}, 9900.0, 3600.0)
-        inflight = rules.village_inflight_troops(rows, state, "17314", 7, 10_000.0)
-        with_inf = rules.plan_village(rows, 7, home, inflight=inflight)
+        inflight = rules.village_inflight_troops(rows, state, "17314", 7, 10_000.0, gap=600)
+        with_inf = rules.plan_village(rows, 7, home, gap=600, inflight=inflight)
         self.assertEqual(with_inf["close"], [])
         self.assertEqual(with_inf["total"]["t4"], 1 + 12 + 6 + 5)
 
@@ -610,20 +644,20 @@ class InflightTroopsTests(unittest.TestCase):
         now = 50_000.0
         state = rules.normalize_rules({})
         # Cold restart: no row_opened_at, no sends_tracked_since -> falls back to steady-state out=6.
-        p1 = rules.plan_village([slot], 7, {"t4": 10, "t5": 10, "t6": 10}, state=state, now=now)
+        p1 = rules.plan_village([slot], 7, {"t4": 10, "t5": 10, "t6": 10}, gap=600, state=state, now=now)
         self.assertEqual(p1["total"]["t4"], 16)
 
         # Tracking starts at now, only 2 sends recorded within first 1200s (< trip=3600s) -> still steady-state out=6.
         rules.record_sent(state, [rules.row_key(slot)], now)
         rules.record_sent(state, [rules.row_key(slot)], now + 600.0)
-        p2 = rules.plan_village([slot], 7, {"t4": 10, "t5": 10, "t6": 10}, state=state, now=now + 1200.0)
+        p2 = rules.plan_village([slot], 7, {"t4": 10, "t5": 10, "t6": 10}, gap=600, state=state, now=now + 1200.0)
         self.assertEqual(p2["total"]["t4"], 16)
 
         # Once tracking has run for >= trip (3600s), actual sends in (now-trip, now] are used.
         rules.record_sent(state, [rules.row_key(slot)], now + 2400.0)
         rules.record_sent(state, [rules.row_key(slot)], now + 3000.0)
         # At now + 3600: sends at now+600, now+2400, now+3000 are in (now, now+3600] => 3 waves.
-        p3 = rules.plan_village([slot], 7, {"t4": 10, "t5": 10, "t6": 10}, state=state, now=now + 3600.0)
+        p3 = rules.plan_village([slot], 7, {"t4": 10, "t5": 10, "t6": 10}, gap=600, state=state, now=now + 3600.0)
         self.assertEqual(p3["total"]["t4"], 13)
 
     def test_legacy_clearing_wave_caps_inflight_and_active_red_clear_does_not_reset(self):
@@ -646,7 +680,7 @@ class InflightTroopsTests(unittest.TestCase):
                 }
             }
         })
-        waves = rules.open_row_inflight_waves(slot, plan, state, now)
+        waves = rules.open_row_inflight_waves(slot, plan, state, now, gap=600)
         self.assertEqual(waves, 4)
 
         # In contrast, a new clearing wave with reopened=False (red sword on already-active row) must NOT cap it.
@@ -684,7 +718,7 @@ class InflightTroopsTests(unittest.TestCase):
                 }
             },
         })
-        inf2 = rules.closed_rows_inflight([slot], legacy, 7, t0 + 2000.0, ts_level=20)
+        inf2 = rules.closed_rows_inflight([slot], legacy, 7, t0 + 2000.0, gap=600, ts_level=20)
         # Span from t0 to t0+1800 is 1800s -> floor(1800/600) + 1 = 4 waves (not full steady-state 14+).
         self.assertEqual(inf2, {"t4": 4, "t5": 4, "t6": 4})
 

@@ -103,7 +103,7 @@ class PlanClosesEverything(unittest.TestCase):
         rows = [{"list_id": 1, "x": i, "y": 0, "order": i, "active": False, "troops": {"t5": 1}, "distance": 1.0}
                 for i in range(6)]
         self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 50})["open"]), 6)
-        # Only as many as the troops cover, with the 3% margin.
+        # Only as many as the troops cover, with the 1.5% margin.
         self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 3})["open"]), 2)
 
 

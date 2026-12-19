@@ -32,13 +32,14 @@ ROW_LIMIT_SECONDS = 11 * 60
 SEND_EARLIEST_SECONDS = 10 * 60
 SEND_TARGET_LATEST_SECONDS = 10 * 60 + 40
 SEND_HARD_SECONDS = 10 * 60 + 50
-# The plan uses the shortest gap, so it never counts fewer waves on the road than there are.
-PLAN_GAP_SECONDS = SEND_EARLIEST_SECONDS
+# Actual send cadence is randomized in [600, 640]s (live median ~610s, mean ~612s).
+# Using 610s avoids cliff-edge +1 wave overcounts on ~100 min outer oases while staying below the mean.
+PLAN_GAP_SECONDS = SEND_EARLIEST_SECONDS + 10
 GRACE_SLACK_SECONDS = 90
 # The follow-up wave must land at least this long after the clearing wave.
 FOLLOW_MARGIN_SECONDS = 30
 GRACE_MAX_SECONDS = 3 * 3600
-REOPEN_HEADROOM = 0.03
+REOPEN_HEADROOM = 0.015
 PLAN_INTERVAL_SECONDS = 20 * 60
 NOTE_KEEP_SECONDS = 7 * 24 * 3600
 ROW_SENDS_KEEP_SECONDS = 6 * 3600
@@ -403,9 +404,43 @@ def rainbow_units(tribe, rows: list) -> list[str]:
 
 
 CLEAR_DEMAND_BUFFER = 1.10
-CLEAR_STEADY_MARGIN = 0.05
+CLEAR_STEADY_MARGIN = 0.0
 CLEAR_SEND_ROUND_SECONDS = 600.0
 REOPEN_RETRY_SECONDS = 5 * 60
+
+
+def steady_troop_need(
+    items: list[tuple[dict, dict]],
+    *,
+    gap: float = PLAN_GAP_SECONDS,
+) -> dict[str, int]:
+    """Aggregate steady-state troops needed for a set of (slot, row_plan_need) pairs.
+
+    For each unit, caps the naive per-row discrete sum sum(floor(trip/gap) + 1) by the
+    continuous Little's Law demand plus one full wave of the largest single farm list:
+      min(discrete_sum, ceil(sum(per_wave * trip / gap)) + max_list_wave)
+    This preserves exact worst-case coverage for single lists and simultaneous bursts while
+    eliminating ~0.5 wave/row cross-list rounding waste on multi-list villages.
+    """
+    discrete: dict[str, int] = {}
+    exact: dict[str, float] = {}
+    by_list: dict[object, dict[str, int]] = {}
+    for slot, plan in items:
+        lid = slot.get("list_id")
+        list_bag = by_list.setdefault(lid, {})
+        trip_waves = float(plan["trip"]) / float(gap)
+        for key, value in plan["need"].items():
+            discrete[key] = discrete.get(key, 0) + int(value)
+        for key, value in plan["per_wave"].items():
+            v = int(value)
+            exact[key] = exact.get(key, 0.0) + v * trip_waves
+            list_bag[key] = list_bag.get(key, 0) + v
+    out: dict[str, int] = {}
+    for key, disc in discrete.items():
+        max_list = max((bag.get(key, 0) for bag in by_list.values()), default=0)
+        cont = math.ceil(exact.get(key, 0.0)) + max_list
+        out[key] = min(disc, cont)
+    return out
 
 
 def clear_demand(
@@ -438,17 +473,20 @@ def clear_demand(
             if value > 0:
                 target[key] = target.get(key, 0) + value * times
 
+    planned_oasis: list[tuple[dict, dict]] = []
     for slot in oasis_rows:
         plan = row_plan_need(slot, tribe, gap, world_speed, artifact, ts_level)
         troops = {key: int(value or 0) for key, value in (slot.get("troops") or {}).items()}
         if plan is not None:
-            add(steady, plan["need"], 1)
+            planned_oasis.append((slot, plan))
             sends = max(1, min(math.ceil(span / CLEAR_SEND_ROUND_SECONDS), math.ceil(plan["trip"] / CLEAR_SEND_ROUND_SECONDS)))
         else:
             add(steady, troops, 1)
             sends = max(1, math.ceil(span / CLEAR_SEND_ROUND_SECONDS))
         add(window, troops, sends)
         add(burst, troops, 1)
+    if planned_oasis:
+        add(steady, steady_troop_need(planned_oasis, gap=gap), 1)
     for slot in farm_rows:
         troops = {key: int(value or 0) for key, value in (slot.get("troops") or {}).items()}
         trip = round_trip_seconds(slot.get("distance"), tribe, troops, world_speed, artifact, ts_level)
@@ -988,7 +1026,7 @@ def plan_village(
     rows: open rows and candidate rows in list order, then row order. Owned troops
     are estimated as home + the waves of every open row that are on the road.
     Rows are added in order until one does not fit; that row and every row after it
-    are over the limit and all of them close at once. Candidate rows need a 3% margin
+    are over the limit and all of them close at once. Candidate rows need a 1.5% margin
     so a row is not opened and closed again on small changes; open_limit=0 opens none.
     There is no per-round cap: every off row that fits the troops with the margin opens (open_limit=None).
     """
@@ -1008,22 +1046,18 @@ def plan_village(
         if int(value or 0) > 0:
             total[key] = total.get(key, 0) + int(value)
     used: dict[str, int] = {}
+    kept_plans: list[tuple[dict, dict]] = []
     keep, close, opened = [], [], []
-
-    def add(base: dict, plan: dict) -> dict:
-        trial = dict(base)
-        for key, value in plan["need"].items():
-            trial[key] = trial.get(key, 0) + value
-        return trial
 
     # Open rows first, in order. The first that does not fit and every open row after it close.
     over = False
     for slot, plan in plans:
         if not slot.get("active"):
             continue
-        trial = add(used, plan)
+        trial = steady_troop_need(kept_plans + [(slot, plan)], gap=gap)
         if not over and all(value <= total.get(key, 0) for key, value in trial.items()):
             used = trial
+            kept_plans.append((slot, plan))
             keep.append(slot)
         else:
             over = True
@@ -1033,10 +1067,11 @@ def plan_village(
         for slot, plan in plans:
             if slot.get("active") or (open_limit is not None and len(opened) >= open_limit):
                 continue
-            trial = add(used, plan)
+            trial = steady_troop_need(kept_plans + [(slot, plan)], gap=gap)
             if not all(value <= total.get(key, 0) * (1.0 - REOPEN_HEADROOM) for key, value in trial.items()):
                 break
             used = trial
+            kept_plans.append((slot, plan))
             opened.append(slot)
             keep.append(slot)
     keep.sort(key=lambda slot: rows.index(slot))

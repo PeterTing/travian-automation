@@ -1797,8 +1797,10 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     open_oasis += [item for item in opened if not item.get("active") and row_key(item) not in seen]
                     if not slot.get("active"):
                         open_oasis = open_oasis + [slot]
+                    # Non-oasis lists (dead/fat/next target) must not inflate oasis clearing reserves
+                    # or steady_cap; oasis clearing protects oasis steady-state and burst demand only.
                     demand = clear_demand(
-                        form_tribe, open_oasis, farm_rows_here, None if leg is None else 2 * leg,
+                        form_tribe, open_oasis, [], None if leg is None else 2 * leg,
                         world_speed=world_speed, artifact=speed_factor, ts_level=speed_level,
                     )
                     demand["total"] = (state.get("plan_total") or {}).get(village_key) or None
