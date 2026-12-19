@@ -331,9 +331,11 @@ def plan_next_scouts(
     *,
     now: float | None = None,
     limit: int = 20,
+    excluded_coords: set[tuple[int, int]] | None = None,
 ) -> list[ScoutAction]:
     """Select targets needing Wave 1 (defense) or Wave 2 (resources) scouting."""
     ts = time.time() if now is None else float(now)
+    excl = {(int(cx), int(cy)) for cx, cy in (excluded_coords or set())}
     actions: list[ScoutAction] = []
     targets = store.list_targets(server)
 
@@ -343,6 +345,8 @@ def plan_next_scouts(
         state = target["state"]
         vid = int(target["village_id"])
         x, y = int(target["x"]), int(target["y"])
+        if (x, y) in excl:
+            continue
 
         if state == STATE_CANDIDATE:
             store.update_target(server, vid, state=STATE_SCOUT_DEF_QUEUED, updated_at=ts)

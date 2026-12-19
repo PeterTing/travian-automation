@@ -28,7 +28,7 @@ from travian.modules.dead_farm_scout import (
     parse_scout_report_html,
     plan_next_scouts,
 )
-from travian.modules.dead_farm_sync import TieredSyncPlan, build_tiered_sync_plan
+from travian.modules.dead_farm_sync import TieredSyncPlan, build_tiered_sync_plan, efficiency_bucket_names
 from travian.modules.runtime_config import get_param
 from travian.store import update
 
@@ -171,6 +171,177 @@ def ingest_scout_reports_html(
     return results
 
 
+
+def collect_farm_list_dedupe_state(
+    farm_lists: list[dict],
+    slots: list[dict],
+    *,
+    managed_list_names: set[str] | None = None,
+) -> dict[str, Any]:
+    """Collect global cross-village, cross-list deduplication coordinates from ALL farm lists.
+
+    Any (x, y) present in ANY farm list of ANY village on the account (oasis, dead, dead-h,
+    fat, next target, manual, auto-dead-*, active OR inactive) is captured in
+    all_existing_coords. Coordinates in any non-managed list are captured in
+    external_existing_coords and must NEVER be scouted or added to any dead-farm list.
+    """
+    managed = {str(n).strip().lower() for n in (managed_list_names or set()) if str(n).strip()}
+    list_meta: dict[Any, dict] = {}
+    existing_lists_by_village: dict[int, set[str]] = {}
+
+    for fl in farm_lists or []:
+        lid = fl.get("id")
+        lname = str(fl.get("name") or "").strip()
+        vid_raw = fl.get("village_id")
+        vid = int(vid_raw) if vid_raw is not None else None
+        if lid is not None:
+            list_meta[lid] = {"name": lname, "village_id": vid}
+            list_meta[str(lid)] = {"name": lname, "village_id": vid}
+        if vid is not None and lname:
+            existing_lists_by_village.setdefault(vid, set()).add(lname)
+
+    all_existing_coords: set[tuple[int, int]] = set()
+    external_existing_coords: set[tuple[int, int]] = set()
+    managed_coords_by_village: dict[int, set[tuple[int, int]]] = {}
+
+    for slot in slots or []:
+        sx = slot.get("x")
+        sy = slot.get("y")
+        if sx is None or sy is None:
+            continue
+        coord = (int(sx), int(sy))
+        all_existing_coords.add(coord)
+
+        lid = slot.get("list_id")
+        meta = list_meta.get(lid) or list_meta.get(str(lid)) or {}
+        lname = str(slot.get("list_name") or meta.get("name") or "").strip()
+        vid_raw = slot.get("village_id") if slot.get("village_id") is not None else meta.get("village_id")
+        vid = int(vid_raw) if vid_raw is not None else None
+
+        if lname and lname.lower() in managed:
+            if vid is not None:
+                managed_coords_by_village.setdefault(vid, set()).add(coord)
+        else:
+            external_existing_coords.add(coord)
+
+    return {
+        "all_existing_coords": all_existing_coords,
+        "external_existing_coords": external_existing_coords,
+        "existing_lists_by_village": existing_lists_by_village,
+        "managed_coords_by_village": managed_coords_by_village,
+    }
+
+
+def load_live_dead_farm_context(
+    page,
+    config: dict,
+    store: DeadFarmStore,
+    server: str,
+    *,
+    managed_list_names: set[str] | None = None,
+) -> dict[str, Any]:
+    """Read live account farm lists, slots (active & inactive), villages, and home troops."""
+    from travian.modules.dead_farm_planner import parse_raid_village_specs, village_matches_selector
+    from travian.modules.farm_list import fill_missing_rows, list_farm_lists, open_farm_lists
+    from travian.modules.patrol import read_player, red_sword_slots, village_on_form
+
+    open_farm_lists(page, fresh=True)
+    farm_lists = list_farm_lists(page)
+    slots = red_sword_slots(page)
+    slots = fill_missing_rows(page, farm_lists, slots)
+    dedupe = collect_farm_list_dedupe_state(farm_lists, slots, managed_list_names=managed_list_names)
+
+    player = read_player(page) or {}
+    saved_villages = (
+        config.get("automations", {})
+        .get("farm_list", {})
+        .get("patrol", {})
+        .get("villages", {})
+    ) or {}
+    merged_meta: dict[int, dict[str, Any]] = {}
+    for raw_vid, info in saved_villages.items():
+        try:
+            vid = int(raw_vid)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(info, dict):
+            merged_meta[vid] = {"name": str(info.get("name") or ""), "tribe": info.get("tribe")}
+    for raw_vid, info in (player.get("villages") or {}).items():
+        try:
+            vid = int(raw_vid)
+        except (TypeError, ValueError):
+            continue
+        cur = merged_meta.setdefault(vid, {"name": "", "tribe": None})
+        if info.get("name"):
+            cur["name"] = str(info["name"])
+        if info.get("tribe") is not None:
+            cur["tribe"] = info["tribe"]
+
+    map_rows = store.latest_villages_by_ids(server, list(merged_meta.keys()))
+    own_player_ids = {
+        int(r["player_id"])
+        for r in map_rows.values()
+        if r.get("player_id") is not None
+    }
+
+    # Build initial VillageSupply stubs so we can resolve which villages actually need troop reads
+    stub_villages: list[VillageSupply] = []
+    for vid, meta in sorted(merged_meta.items()):
+        mrow = map_rows.get(vid)
+        if not mrow:
+            continue
+        tribe = meta.get("tribe") or mrow.get("tribe_id") or player.get("account") or 1
+        stub_villages.append(
+            VillageSupply(
+                village_id=vid,
+                name=meta.get("name") or str(mrow.get("village_name") or vid),
+                x=int(mrow["x"]),
+                y=int(mrow["y"]),
+                tribe=int(tribe),
+                available_troops={},
+            )
+        )
+
+    raid_cfg = str(get_param(config, "dead_farm.raid_villages") or "")
+    scout_cfg = str(get_param(config, "dead_farm.scout_villages") or "")
+    needed_tokens: list[str] = []
+    for r_tok, s_tok in parse_raid_village_specs(raid_cfg):
+        needed_tokens.append(r_tok)
+        if s_tok:
+            needed_tokens.append(s_tok)
+    needed_tokens.extend(parse_csv_tokens(scout_cfg))
+
+    villages_out: list[VillageSupply] = []
+    for stub in stub_villages:
+        troops: dict[str, int] = {}
+        tribe = stub.tribe
+        if not needed_tokens or village_matches_selector(stub, needed_tokens):
+            try:
+                form_info = village_on_form(page, stub.village_id) or {}
+                troops = {str(k): int(v) for k, v in (form_info.get("home") or {}).items() if int(v or 0) > 0}
+                if form_info.get("tribe") is not None:
+                    tribe = int(form_info["tribe"])
+            except Exception as exc:
+                print(f"dead_farm: failed reading troops for {stub.name} ({stub.village_id}): {exc}", flush=True)
+        villages_out.append(
+            VillageSupply(
+                village_id=stub.village_id,
+                name=stub.name,
+                x=stub.x,
+                y=stub.y,
+                tribe=tribe,
+                available_troops=troops,
+            )
+        )
+
+    return {
+        "villages": villages_out,
+        "own_player_ids": own_player_ids,
+        "own_village_ids": set(merged_meta.keys()),
+        **dedupe,
+    }
+
+
 def run_dead_farm_cycle(
     page,
     config: dict,
@@ -183,6 +354,8 @@ def run_dead_farm_cycle(
     sync_map_sql: bool = True,
     existing_lists_by_village: dict[int, set[str]] | None = None,
     existing_slots_by_village: dict[int, dict[int, dict]] | None = None,
+    global_existing_coords: set[tuple[int, int]] | None = None,
+    managed_coords_by_village: dict[int, set[tuple[int, int]]] | None = None,
 ) -> dict[str, Any]:
     """Execute one guarded dead-farm discovery, scouting, probing, and tier-sync cycle."""
     ts = time.time() if now is None else float(now)
@@ -220,9 +393,37 @@ def run_dead_farm_cycle(
     buckets = str(get_param(config, "dead_farm.efficiency_buckets"))
     haul_window = float(get_param(config, "dead_farm.haul_window_hours"))
 
+    managed_names = {
+        pending_list_name,
+        probe_list_name,
+        failed_list_name,
+        *efficiency_bucket_names(buckets),
+    }
+
+    villages_list = list(villages)
+    own_player_ids: set[int] = set()
+    own_village_ids: set[int] = {v.village_id for v in villages_list}
+    external_coords: set[tuple[int, int]] = set(global_existing_coords or set())
+    all_existing_coords: set[tuple[int, int]] = set(global_existing_coords or set())
+    managed_by_vid: dict[int, set[tuple[int, int]]] = dict(managed_coords_by_village or {})
+    lists_by_vid: dict[int, set[str]] = dict(existing_lists_by_village or {})
+
+    if page is not None and not villages_list and global_existing_coords is None:
+        live = load_live_dead_farm_context(
+            page, config, db, server, managed_list_names=managed_names
+        )
+        villages_list = live["villages"]
+        own_player_ids = set(live["own_player_ids"])
+        own_village_ids = set(live["own_village_ids"])
+        external_coords = set(live["external_existing_coords"])
+        all_existing_coords = set(live["all_existing_coords"])
+        managed_by_vid = dict(live["managed_coords_by_village"])
+        lists_by_vid = dict(live["existing_lists_by_village"])
+
     # 1. Discover dead-farm candidates around supplied villages (or origin 0|0)
     discovered = 0
-    origins = [(v.x, v.y) for v in villages] or [(0, 0)]
+    excluded_by_dedupe = 0
+    origins = [(v.x, v.y) for v in villages_list] or [(0, 0)]
     seen_vids: set[int] = set()
     for ox, oy in origins:
         cands = db.detect_dead_farms(
@@ -237,17 +438,29 @@ def run_dead_farm_cycle(
             map_radius=map_radius,
         )
         for cand in cands:
-            if cand.village_id not in seen_vids:
-                seen_vids.add(cand.village_id)
-                db.upsert_candidate(server, cand, pending_list_name=pending_list_name, now=ts)
-                discovered += 1
+            if cand.village_id in seen_vids:
+                continue
+            seen_vids.add(cand.village_id)
+            if cand.village_id in own_village_ids or (
+                cand.player_id is not None and int(cand.player_id) in own_player_ids
+            ):
+                continue
+            if (int(cand.x), int(cand.y)) in all_existing_coords:
+                excluded_by_dedupe += 1
+                continue
+            db.upsert_candidate(server, cand, pending_list_name=pending_list_name, now=ts)
+            discovered += 1
 
     # 2. Plan & optionally dispatch scouts ONLY from configured scout villages
-    scout_actions = plan_next_scouts(db, server, now=ts, limit=20)
+    scout_actions = plan_next_scouts(
+        db,
+        server,
+        now=ts,
+        limit=20,
+        excluded_coords=all_existing_coords,
+    )
     scout_dispatches: list[dict[str, Any]] = []
-    villages_list = list(villages)
     for act in scout_actions:
-        # Pair against nearest raiding village if villages are provided
         if villages_list:
             nearest_raider = min(
                 villages_list,
@@ -273,17 +486,28 @@ def run_dead_farm_cycle(
             })
             continue
         sv, scout_unit = chosen
-        scout_dispatches.append(
-            send_scout_wave(
-                page,
-                source_village_id=sv.village_id,
-                target_x=act.x,
-                target_y=act.y,
-                scout_unit=scout_unit,
-                mode=act.mode,
-                dry_run=effective_dry_run,
+        try:
+            scout_dispatches.append(
+                send_scout_wave(
+                    page,
+                    source_village_id=sv.village_id,
+                    target_x=act.x,
+                    target_y=act.y,
+                    scout_unit=scout_unit,
+                    mode=act.mode,
+                    dry_run=effective_dry_run,
+                )
             )
-        )
+        except Exception as exc:
+            scout_dispatches.append({
+                "target_village_id": act.village_id,
+                "source_village_id": sv.village_id,
+                "target_x": act.x,
+                "target_y": act.y,
+                "mode": act.mode,
+                "sent": False,
+                "error": str(exc),
+            })
 
     # 3. Per-village probe-first & efficiency-tiered allocation + diff plans
     all_targets = db.list_targets(server)
@@ -304,6 +528,7 @@ def run_dead_farm_cycle(
         wave_interval_minutes=float(get_param(config, "dead_farm.wave_interval_minutes")),
         max_expected_loss=float(get_param(config, "dead_farm.max_zero_loss_rate")),
         map_radius=map_radius,
+        excluded_coords=external_coords,
     )
 
     sync_plans: dict[int, TieredSyncPlan] = {}
@@ -313,26 +538,43 @@ def run_dead_farm_cycle(
             | {o.target_village_id for o in vplan.tiered_allocations}
             | set(vplan.unprofitable_village_ids)
         )
+        other_managed: set[tuple[int, int]] = set()
+        for ovid, ocoords in managed_by_vid.items():
+            if ovid != vid:
+                other_managed.update(ocoords)
         sync_plans[vid] = build_tiered_sync_plan(
             db,
             server,
             allocations=vplan.tiered_allocations,
             probe_allocations=vplan.probe_allocations,
             unprofitable_village_ids=vplan.unprofitable_village_ids,
-            existing_list_names=(existing_lists_by_village or {}).get(vid, set()),
+            existing_list_names=lists_by_vid.get(vid, set()),
             existing_slots_by_vid=(existing_slots_by_village or {}).get(vid, {}),
             efficiency_buckets=buckets,
             pending_list_name=pending_list_name,
             probe_list_name=probe_list_name,
             failed_list_name=failed_list_name,
             target_village_ids=relevant_ids if relevant_ids else None,
+            excluded_coords=external_coords | other_managed,
         )
+
+    scouts_sent = sum(1 for s in scout_dispatches if s.get("sent"))
+    print(
+        f"dead_farm: dry_run={effective_dry_run} map_synced={map_synced} "
+        f"discovered={discovered} excluded_dedupe={excluded_by_dedupe} "
+        f"existing_coords={len(all_existing_coords)} "
+        f"scouts_sent={scouts_sent}/{len(scout_dispatches)} "
+        f"raiders={len(per_village_plans)}",
+        flush=True,
+    )
 
     return {
         "skipped": False,
         "dry_run": effective_dry_run,
         "map_synced": map_synced,
         "discovered_candidates": discovered,
+        "excluded_by_dedupe": excluded_by_dedupe,
+        "existing_coords_count": len(all_existing_coords),
         "scout_dispatches": scout_dispatches,
         "per_village_plans": per_village_plans,
         "sync_plans": sync_plans,

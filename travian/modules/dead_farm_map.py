@@ -905,6 +905,29 @@ class DeadFarmStore:
             ).fetchone()
         return dict(row) if row is not None else None
 
+
+    def latest_villages_by_ids(self, server: str, village_ids: list[int] | set[int]) -> dict[int, dict]:
+        """Look up village rows from the latest map snapshot for the given village_ids."""
+        ids = sorted({int(v) for v in village_ids if v is not None})
+        if not ids:
+            return {}
+        dates = self.snapshot_dates(server)
+        if not dates:
+            return {}
+        latest = dates[-1]
+        placeholders = ",".join("?" for _ in ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT village_id, x, y, tribe_id, village_name, player_id, player_name,
+                       alliance_id, alliance_name, population, is_capital
+                FROM village_snapshots
+                WHERE server = ? AND snapshot_date = ? AND village_id IN ({placeholders})
+                """,
+                [server, latest, *ids],
+            ).fetchall()
+        return {int(r["village_id"]): dict(r) for r in rows}
+
     def list_targets(self, server: str, *, state: str | None = None) -> list[dict]:
         with self._connect() as conn:
             if state is not None:

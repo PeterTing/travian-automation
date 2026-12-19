@@ -87,19 +87,25 @@ class VillageSupply:
     population: float = 100.0
 
 
-def village_matches_selector(village: VillageSupply, selectors: list[str]) -> bool:
-    """Check if a village matches any configured selector by village_id or village name."""
-    if not selectors:
-        return True
+def _village_token_match_score(village: VillageSupply, token: str) -> int:
+    """Score how well a village matches a selector token (2=exact, 1=prefix boundary, 0=none)."""
+    tok = str(token or "").strip().lower()
+    if not tok:
+        return 0
     vid_str = str(village.village_id).strip().lower()
     name_str = str(village.name or "").strip().lower()
-    for sel in selectors:
-        s = sel.strip().lower()
-        if not s:
-            continue
-        if s == vid_str or s == name_str:
-            return True
-    return False
+    if tok == vid_str or tok == name_str:
+        return 2
+    if name_str.startswith(tok) and len(name_str) > len(tok) and not name_str[len(tok)].isalnum():
+        return 1
+    return 0
+
+
+def village_matches_selector(village: VillageSupply, selectors: list[str]) -> bool:
+    """Check if a village matches any configured selector by village_id, exact name, or prefix token."""
+    if not selectors:
+        return True
+    return any(_village_token_match_score(village, sel) > 0 for sel in selectors)
 
 
 def select_scout_village(
@@ -330,6 +336,7 @@ def plan_dead_farm_allocations(
     map_radius: int = 200,
     min_history_raids: int = 3,
     scout_capture_ratio: float = 0.5,
+    excluded_coords: set[tuple[int, int]] | None = None,
 ) -> AllocationPlan:
     """Allocate per-village surplus infantry/cavalry across scouted dead farms.
 
@@ -343,9 +350,11 @@ def plan_dead_farm_allocations(
         v.village_id: {u: max(0, int(c)) for u, c in v.available_troops.items() if int(c or 0) > 0}
         for v in villages
     }
+    excl = {(int(cx), int(cy)) for cx, cy in (excluded_coords or set())}
     eligible_targets = [
         t for t in targets
         if t.get("state") in (STATE_SCOUTED_READY, STATE_ACTIVE)
+        and (int(t["x"]), int(t["y"])) not in excl
     ]
 
     options_by_target: dict[int, list[DeadFarmOption]] = {}
@@ -463,10 +472,16 @@ def _find_village_by_token(villages: list[VillageSupply], token: str) -> Village
     tok = token.strip().lower()
     if not tok:
         return None
+    best: VillageSupply | None = None
+    best_score = 0
     for v in villages:
-        if str(v.village_id).strip().lower() == tok or str(v.name or "").strip().lower() == tok:
-            return v
-    return None
+        score = _village_token_match_score(v, tok)
+        if score > best_score:
+            best = v
+            best_score = score
+            if score == 2:
+                return v
+    return best
 
 
 def resolve_raid_village_pairs(
@@ -571,6 +586,7 @@ def plan_per_village_dead_farms(
     max_expected_loss: float = DEFAULT_MAX_EXPECTED_LOSS,
     map_radius: int = 200,
     scout_capture_ratio: float = 0.5,
+    excluded_coords: set[tuple[int, int]] | None = None,
 ) -> dict[int, PerVillagePlan]:
     """Optimize dead-farm probe & efficiency-tiered allocations per enabled raiding village.
 
@@ -596,9 +612,11 @@ def plan_per_village_dead_farms(
     enabled_raiders = [raider for raider, _ in pairs]
     scout_by_raider = {raider.village_id: scout for raider, scout in pairs}
 
+    excl = {(int(cx), int(cy)) for cx, cy in (excluded_coords or set())}
     eligible_targets = [
         t for t in targets
         if t.get("state") in (STATE_SCOUTED_READY, STATE_ACTIVE)
+        and (int(t["x"]), int(t["y"])) not in excl
     ]
 
     # Assign each target to its nearest enabled raiding village so two villages do not

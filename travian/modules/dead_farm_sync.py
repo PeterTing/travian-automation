@@ -97,6 +97,7 @@ def build_tiered_sync_plan(
     failed_list_name: str = "auto-dead-failed",
     list_prefix: str = "auto-dead",
     target_village_ids: set[int] | None = None,
+    excluded_coords: set[tuple[int, int]] | None = None,
 ) -> TieredSyncPlan:
     """Compute deterministic farm-list create/add/move/update/deactivate diff plan."""
     alloc_by_vid = {opt.target_village_id: opt for opt in allocations}
@@ -104,6 +105,7 @@ def build_tiered_sync_plan(
     unprofitable_set = {int(v) for v in unprofitable_village_ids}
     existing_lists = {str(n) for n in existing_list_names}
     slots_map = existing_slots_by_vid or {}
+    excl = {(int(cx), int(cy)) for cx, cy in (excluded_coords or set())}
 
     needed_lists: set[str] = set()
     actions: list[TieredSlotAction] = []
@@ -113,6 +115,8 @@ def build_tiered_sync_plan(
         if target_village_ids is not None and vid not in target_village_ids:
             continue
         x, y = int(target["x"]), int(target["y"])
+        if (x, y) in excl:
+            continue
         state = str(target["state"])
         cur_slot = slots_map.get(vid)
         cur_list = (cur_slot.get("list_name") if cur_slot else None) or target.get("farm_list_name")
