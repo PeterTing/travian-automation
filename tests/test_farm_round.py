@@ -1028,9 +1028,19 @@ class DuplicateClearingWave(RoundCase):
         waves = [w for w in self.saved_state["clearing_waves"].values() if w["row_key"] == "2:58:21"]
         self.assertEqual(len(waves), 1)
 
-    def test_reopen_after_earlier_clearing_wave_landed_clears_normally(self):
+    def test_reopen_while_earlier_clearing_wave_is_returning_sends_no_second_wave(self):
         now = time.time()
+        # Sent 7000s ago with 6069s leg -> landed 931s ago, still returning for 5138s.
         state = {"planned_at": {"500": NOW - 2000}, "clearing_waves": self.wave(now - 7000, 6069.0),
+                 "closed": {"2:58:21": {"reason": "plan", "at": now - 6000}}}
+        self.run_round(state=state)
+        self.assertNotIn(58, self.cleared_x())
+        self.assertIn(self.target["slot_id"], self.calls["open"])
+
+    def test_reopen_after_earlier_clearing_wave_returned_clears_normally(self):
+        now = time.time()
+        # Sent 13000s ago with 6069s leg (12138s round trip) -> already returned home.
+        state = {"planned_at": {"500": NOW - 2000}, "clearing_waves": self.wave(now - 13000, 6069.0),
                  "closed": {"2:58:21": {"reason": "plan", "at": now - 6000}}}
         self.run_round(state=state)
         self.assertIn(58, self.cleared_x())
@@ -1067,6 +1077,8 @@ class DuplicateClearingWave(RoundCase):
         hit = rules.outbound_clearing_wave({"clearing_waves": waves}, "2:58:21", now)
         self.assertIsNotNone(hit)
         self.assertAlmostEqual(hit["lands_at"], now - 1000 + 3000.0)
-        # Landed (but still returning) -> not outbound any more.
-        self.assertIsNone(rules.outbound_clearing_wave({"clearing_waves": self.wave(now - 3500, 3000.0)}, "2:58:21", now))
+        # Landed and still returning -> still outstanding so reopening does not send a duplicate wave.
+        self.assertIsNotNone(rules.outbound_clearing_wave({"clearing_waves": self.wave(now - 3500, 3000.0)}, "2:58:21", now))
+        # Returned home -> expired.
+        self.assertIsNone(rules.outbound_clearing_wave({"clearing_waves": self.wave(now - 6500, 3000.0)}, "2:58:21", now))
         self.assertIsNone(rules.outbound_clearing_wave({"clearing_waves": waves}, "2:72:4", now))

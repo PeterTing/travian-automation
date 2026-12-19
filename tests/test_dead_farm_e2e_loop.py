@@ -150,6 +150,47 @@ class TestLiveT46ReportParsingAndIdempotency(unittest.TestCase):
             self.assertEqual(second, [])
 
 
+
+    def test_header_level_map_links_extract_target_coords_outside_role_div(self):
+        # Matches live Travian Legends T4.6 where both /map?d=... links appear outside <div class="role defender">
+        html = """
+        <div id="content">
+          <div class="header">
+            <a href="/map?d=35139">12-S-2C</a> vs <a href="/map?d=43605">DEMIRDEN</a>
+          </div>
+          <div class="role attacker"></div>
+          <table><tbody class="units">
+            <tr><th></th><td>0</td><td>0</td><td>0</td><td>1</td></tr>
+            <tr><th></th><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+          </tbody></table>
+          <div class="role defender"></div>
+          <table><tbody class="units">
+            <tr><th></th><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+            <tr><th></th><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+          </tbody></table>
+        </div>
+        """
+        parsed = parse_scout_report_html(html, report_id="156299201")
+        self.assertEqual(parsed.target_field_id, 43605)
+        self.assertEqual((parsed.target_x, parsed.target_y), field_id_to_coords(43605, map_radius=200))
+        self.assertEqual(parsed.scout_sent, 1)
+        self.assertEqual(parsed.scout_lost, 0)
+
+    def test_parse_failure_missing_coords_does_not_mark_report_processed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DeadFarmStore(Path(tmp) / "dead.sqlite3")
+            fake_page = MagicMock()
+            fake_page.evaluate.side_effect = [
+                [{"report_id": "999999", "href": "?id=999999&s=1", "text": "broken report"}],
+                "<div id='content'>empty broken html</div>",
+            ]
+            cfg = {"params": {"dead_farm": {"enabled": True}}}
+            with patch("travian.modules.patrol._goto"):
+                res = dead_farm_auto.fetch_and_ingest_scout_reports(fake_page, db, SERVER, config=cfg)
+            self.assertEqual(res, [])
+            self.assertFalse(db.is_scout_report_processed(SERVER, "999999"))
+
+
 class TestScoutRadioAndUISyncSafety(unittest.TestCase):
     def test_send_scout_wave_selects_scoutTarget_radio_by_mode(self):
         captured_selectors: list[str] = []

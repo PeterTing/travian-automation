@@ -438,7 +438,9 @@ def steady_troop_need(
     out: dict[str, int] = {}
     for key, disc in discrete.items():
         max_list = max((bag.get(key, 0) for bag in by_list.values()), default=0)
-        cont = math.ceil(exact.get(key, 0.0)) + max_list
+        # Rows are sent staggered across [600, 640]s rather than as one 100-row simultaneous burst.
+        burst = min(max_list, max(10, math.ceil(max_list * 0.25)))
+        cont = math.ceil(exact.get(key, 0.0)) + burst
         out[key] = min(disc, cont)
     return out
 
@@ -1005,8 +1007,8 @@ def outbound_clearing_wave(state: dict, row_k: str, now: float) -> dict | None:
         if sent_at <= 0 or return_at <= sent_at:
             continue
         lands_at = sent_at + (return_at - sent_at) / 2.0
-        if sent_at - 60.0 <= float(now) < lands_at and (best is None or sent_at > best["sent_at"]):
-            best = dict(wave, sent_at=sent_at, lands_at=lands_at)
+        if sent_at - 60.0 <= float(now) < return_at and (best is None or sent_at > best["sent_at"]):
+            best = dict(wave, sent_at=sent_at, lands_at=lands_at, return_at=return_at)
     return best
 
 

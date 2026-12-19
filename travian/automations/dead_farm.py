@@ -24,6 +24,7 @@ from travian.modules.dead_farm_planner import (
 from travian.modules.dead_farm_scout import (
     SCOUT_MODE_DEFENSE,
     SCOUT_MODE_RESOURCES,
+    STATE_SCOUT_FAILED_INACTIVE,
     apply_scout_report,
     parse_scout_report_html,
     plan_next_scouts,
@@ -298,9 +299,10 @@ def fetch_and_ingest_scout_reports(
                 }"""
             ) or ""
             parsed = parse_scout_report_html(html, report_id=rid, map_radius=map_radius)
-            matched_vid: int | None = None
-            if parsed.target_x is not None and parsed.target_y is not None:
-                matched_vid = targets_by_coord.get((int(parsed.target_x), int(parsed.target_y)))
+            if parsed.target_x is None or parsed.target_y is None:
+                print(f"dead_farm: scout report {rid} missing target coords, will retry later", flush=True)
+                continue
+            matched_vid: int | None = targets_by_coord.get((int(parsed.target_x), int(parsed.target_y)))
             if matched_vid is not None:
                 trans = apply_scout_report(
                     store,
@@ -367,9 +369,10 @@ def _add_slot_to_managed_list_ui(
     """Add a single target row to a bot-managed auto-dead-* farm list via the game dialog."""
     if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
         raise ValueError(f"Refusing to add slot to non-managed farm list: {list_name!r}")
-    from travian.modules.farm_list import _farm_list_wrapper
+    from travian.modules.farm_list import _ensure_farm_list_expanded, _farm_list_wrapper
     from travian.modules.patrol import _click_locator, _set_input
 
+    _ensure_farm_list_expanded(page, int(list_id))
     wrapper = _farm_list_wrapper(page, int(list_id))
     add_btn = wrapper.locator("td.addTarget")
     if add_btn.count() == 0:
@@ -930,12 +933,29 @@ def run_dead_farm_cycle(
         excluded_coords=external_coords,
     )
 
+    # Route scout-failed targets to their nearest enabled raiding village's auto-dead-failed list
+    failed_by_raider: dict[int, set[int]] = {vid: set() for vid in per_village_plans}
+    raider_objs = [v for v in villages_list if v.village_id in per_village_plans]
+    if raider_objs:
+        from travian.modules.dead_farm_map import toroidal_distance
+        for t in all_targets:
+            if t.get("state") == STATE_SCOUT_FAILED_INACTIVE:
+                tx, ty = int(t["x"]), int(t["y"])
+                if (tx, ty) in external_coords:
+                    continue
+                nearest = min(
+                    raider_objs,
+                    key=lambda r: (toroidal_distance(r.x, r.y, tx, ty, map_radius=map_radius), r.village_id),
+                )
+                failed_by_raider[nearest.village_id].add(int(t["village_id"]))
+
     sync_plans: dict[int, TieredSyncPlan] = {}
     for vid, vplan in per_village_plans.items():
         relevant_ids = (
             {o.target_village_id for o in vplan.probe_allocations}
             | {o.target_village_id for o in vplan.tiered_allocations}
             | set(vplan.unprofitable_village_ids)
+            | failed_by_raider.get(vid, set())
         )
         other_managed: set[tuple[int, int]] = set()
         for ovid, ocoords in managed_by_vid.items():
@@ -953,7 +973,7 @@ def run_dead_farm_cycle(
             pending_list_name=pending_list_name,
             probe_list_name=probe_list_name,
             failed_list_name=failed_list_name,
-            target_village_ids=relevant_ids if relevant_ids else None,
+            target_village_ids=relevant_ids,
             excluded_coords=external_coords | other_managed,
         )
 
@@ -977,15 +997,18 @@ def run_dead_farm_cycle(
     scouts_sent = sum(1 for s in scout_dispatches if s.get("sent"))
     ui_added = sum(int(v.get("added", 0)) for v in ui_sync_results.values())
     ui_created = sum(len(v.get("created_lists", [])) for v in ui_sync_results.values())
+    ui_errors = [err for v in ui_sync_results.values() for err in (v.get("errors") or [])]
     print(
         f"dead_farm: dry_run={effective_dry_run} map_synced={map_synced} "
         f"reports_ingested={len(ingested_reports)} "
         f"discovered={discovered} excluded_dedupe={excluded_by_dedupe} "
         f"existing_coords={len(all_existing_coords)} "
         f"scouts_sent={scouts_sent}/{len(scout_dispatches)} "
-        f"raiders={len(per_village_plans)} ui_created={ui_created} ui_added={ui_added}",
+        f"raiders={len(per_village_plans)} ui_created={ui_created} ui_added={ui_added} ui_errors={len(ui_errors)}",
         flush=True,
     )
+    if ui_errors:
+        print(f"dead_farm: ui_errors sample={ui_errors[:3]}", flush=True)
 
     return {
         "skipped": False,

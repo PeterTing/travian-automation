@@ -130,6 +130,7 @@ class _ScoutReportHTMLParser(HTMLParser):
         self.defender_rows: list[tuple[str, list[str]]] = []
         self.attacker_links: list[str] = []
         self.defender_links: list[str] = []
+        self.all_map_links: list[str] = []
         self.resources: dict[str, int] = {}
         self._capture_res_key: str | None = None
         self._res_buf: list[str] = []
@@ -163,6 +164,8 @@ class _ScoutReportHTMLParser(HTMLParser):
         if tag == "a":
             href = attr_map.get("href", "")
             if href and any(tok in href for tok in ("/map?d=", "karte.php", "position_details")):
+                if href not in self.all_map_links:
+                    self.all_map_links.append(href)
                 cur = self._active_role()
                 if cur == "defender":
                     self.defender_links.append(href)
@@ -352,7 +355,8 @@ def parse_scout_report_html(html: str, *, report_id: str | None = None, map_radi
     target_x: int | None = None
     target_y: int | None = None
     target_field_id: int | None = None
-    for href in parser.defender_links:
+    candidate_links = parser.defender_links or (parser.all_map_links[1:] if len(parser.all_map_links) >= 2 else parser.all_map_links)
+    for href in candidate_links:
         m_xy = re.search(r"[?&]x=(-?\d+)&y=(-?\d+)", href)
         if m_xy:
             target_x, target_y = int(m_xy.group(1)), int(m_xy.group(2))

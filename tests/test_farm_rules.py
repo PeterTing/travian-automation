@@ -284,7 +284,7 @@ class TroopPlan(unittest.TestCase):
         self.assertEqual(discrete, 1370)
         # Continuous exact + largest single list wave (83) is strictly tighter than naive discrete sum
         self.assertLess(steady["t6"], discrete)
-        self.assertEqual(steady["t6"], math.ceil(137 * (5657.142857142857 / 610.0)) + 83)
+        self.assertEqual(steady["t6"], math.ceil(137 * (5657.142857142857 / 610.0)) + 21)
 
     def test_no_reopen_while_closing(self):
         rows = self.rows([True, True, True, False])
@@ -500,7 +500,7 @@ class ClearDemandReserve(unittest.TestCase):
         rows = self.oasis(30, {"t4": 10, "t5": 1, "t6": 1})
         demand = rules.clear_demand(7, rows, [], 600)
         demand["window"] = {"t4": 0}
-        demand["total"] = {"t4": 1490}
+        demand["total"] = {"t4": 1200}
         demand["clearing_out"] = {"t4": 400}
         wave = rules.clear_wave(7, {"t4": 10}, {"t4": 1400, "t5": 900, "t6": 900}, ["t4"], demand=demand)
         self.assertEqual(wave["skip"], "steady_cap")
