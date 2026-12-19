@@ -1,0 +1,654 @@
+"""Crop-upkeep efficiency floor, multi-village infantry/cavalry allocator, and scout village selector.
+
+Protects oasis steady-state troop reserves completely by operating strictly on
+per-village surplus troops.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+from travian.modules.dead_farm_combat import (
+    DEFAULT_MAX_EXPECTED_LOSS,
+    TRIBE_UNITS,
+    get_unit_stats,
+    scout_unit_for_tribe,
+    solve_min_zero_loss_troops,
+)
+from travian.modules.dead_farm_map import RaidMetrics, toroidal_distance
+from travian.modules.dead_farm_scout import STATE_ACTIVE, STATE_SCOUTED_READY
+
+
+def parse_csv_tokens(raw: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    """Parse comma-separated identifiers (e.g. village names or IDs) cleanly."""
+    if raw is None:
+        return []
+    items = raw if isinstance(raw, (list, tuple)) else str(raw).split(",")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        tok = str(item).strip()
+        if not tok:
+            continue
+        key = tok.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(tok)
+    return out
+
+
+def round_trip_hours(
+    distance: float,
+    unit_speed: float,
+    *,
+    world_speed: float = 1.0,
+    troop_speed_multiplier: float = 1.0,
+    tournament_square_level: int = 0,
+) -> float:
+    """Round-trip travel time in hours (T4.6 Tournament Square applies beyond 20 fields)."""
+    dist = max(0.0, float(distance))
+    if dist <= 0.0:
+        return 0.0
+    base_speed = max(1e-6, float(unit_speed) * max(0.1, float(world_speed)) * max(0.1, float(troop_speed_multiplier)))
+    ts_lvl = max(0, min(20, int(tournament_square_level or 0)))
+    if dist <= 20.0 or ts_lvl == 0:
+        one_way = dist / base_speed
+    else:
+        ts_speed = base_speed * (1.0 + 0.20 * ts_lvl)
+        one_way = (20.0 / base_speed) + ((dist - 20.0) / ts_speed)
+    return 2.0 * one_way
+
+
+def compute_surplus_troops(
+    home_troops: dict[str, int],
+    oasis_reserved_troops: dict[str, int] | None = None,
+) -> dict[str, int]:
+    """Return troops available for dead farms after strictly protecting oasis reserves."""
+    reserved = oasis_reserved_troops or {}
+    surplus: dict[str, int] = {}
+    for unit, count in home_troops.items():
+        avail = max(0, int(count or 0) - max(0, int(reserved.get(unit, 0) or 0)))
+        if avail > 0:
+            surplus[str(unit)] = avail
+    return surplus
+
+
+@dataclass(frozen=True)
+class VillageSupply:
+    village_id: int
+    name: str
+    x: int
+    y: int
+    tribe: int
+    available_troops: dict[str, int] = field(default_factory=dict)
+    smithy_levels: dict[str, int] = field(default_factory=dict)
+    tournament_square: int = 0
+    population: float = 100.0
+
+
+def village_matches_selector(village: VillageSupply, selectors: list[str]) -> bool:
+    """Check if a village matches any configured selector by village_id or village name."""
+    if not selectors:
+        return True
+    vid_str = str(village.village_id).strip().lower()
+    name_str = str(village.name or "").strip().lower()
+    for sel in selectors:
+        s = sel.strip().lower()
+        if not s:
+            continue
+        if s == vid_str or s == name_str:
+            return True
+    return False
+
+
+def select_scout_village(
+    target_x: int,
+    target_y: int,
+    villages: list[VillageSupply],
+    *,
+    configured_scout_villages: str | list[str] | tuple[str, ...] = "",
+    map_radius: int = 200,
+) -> tuple[VillageSupply, str] | None:
+    """Select the nearest eligible village with available scouts.
+
+    When configured_scout_villages is non-empty (e.g. "12" or "12,08"), ONLY
+    villages matching by village_id or village name are eligible — unconfigured
+    villages are never used even if they happen to have scouts.
+    When configured_scout_villages is empty, falls back to any village that has
+    at least 1 scout available.
+    """
+    selectors = parse_csv_tokens(configured_scout_villages)
+    best: tuple[float, int, VillageSupply, str] | None = None
+
+    for village in villages:
+        if selectors and not village_matches_selector(village, selectors):
+            continue
+        scout_unit = scout_unit_for_tribe(village.tribe)
+        if not scout_unit:
+            continue
+        if int(village.available_troops.get(scout_unit, 0) or 0) < 1:
+            continue
+        dist = toroidal_distance(village.x, village.y, target_x, target_y, map_radius=map_radius)
+        cand = (dist, village.village_id, village, scout_unit)
+        if best is None or (cand[0], cand[1]) < (best[0], best[1]):
+            best = cand
+
+    if best is None:
+        return None
+    return best[2], best[3]
+
+
+def estimate_raw_haul(
+    target: dict,
+    raid_metrics: RaidMetrics | None = None,
+    *,
+    min_history_raids: int = 3,
+    scout_capture_ratio: float = 0.5,
+) -> tuple[float, str]:
+    """Estimate expected per-wave haul before carry-capacity capping.
+
+    Prefers 24h rolling avg_haul from raid_history once sufficient raids exist;
+    otherwise uses a conservative fraction of Stage-2 scouted resources.
+    """
+    if (
+        raid_metrics is not None
+        and raid_metrics.raid_count >= min_history_raids
+        and raid_metrics.avg_haul > 0.0
+    ):
+        return float(raid_metrics.avg_haul), "raid_history_24h"
+
+    scouted = float(target.get("scouted_resources") or 0.0)
+    if scouted > 0.0:
+        return scouted * max(0.05, min(1.0, float(scout_capture_ratio))), "scout_estimate"
+    return 0.0, "none"
+
+
+@dataclass(frozen=True)
+class DeadFarmOption:
+    target_village_id: int
+    target_x: int
+    target_y: int
+    source_village_id: int
+    source_village_name: str
+    tribe: int
+    unit: str
+    category: str
+    n_min: int
+    wave_troops: int
+    waves_in_flight: int
+    committed_troops: int
+    distance: float
+    round_trip_hr: float
+    tied_up_crop: float
+    expected_haul: float
+    haul_source: str
+    efficiency_ratio: float
+    net_resources_per_hr: float
+    marginal_yield_per_troop_hr: float
+    off_loss_rate: float
+
+
+@dataclass(frozen=True)
+class AllocationPlan:
+    allocations: list[DeadFarmOption]
+    unprofitable_village_ids: list[int]
+    skipped_no_troops_ids: list[int]
+    remaining_surplus: dict[int, dict[str, int]]
+
+
+def evaluate_village_unit_option(
+    target: dict,
+    village: VillageSupply,
+    unit: str,
+    *,
+    raid_metrics: RaidMetrics | None = None,
+    min_efficiency_ratio: float = 1.05,
+    world_speed: float = 1.0,
+    troop_speed_multiplier: float = 1.0,
+    wave_interval_minutes: float = 60.0,
+    max_expected_loss: float = DEFAULT_MAX_EXPECTED_LOSS,
+    map_radius: int = 200,
+    min_history_raids: int = 3,
+    scout_capture_ratio: float = 0.5,
+    max_wave_troops: int | None = None,
+) -> DeadFarmOption | None:
+    """Evaluate a single (source_village, unit) option for raiding a dead farm."""
+    stats = get_unit_stats(village.tribe, unit)
+    if not stats or stats["attack"] <= 0 or stats["carry"] <= 0 or stats["category"] == "scout":
+        return None
+
+    tx, ty = int(target["x"]), int(target["y"])
+    dist = toroidal_distance(village.x, village.y, tx, ty, map_radius=map_radius)
+    if dist <= 0.0:
+        return None
+
+    sol = solve_min_zero_loss_troops(
+        attacker_tribe=village.tribe,
+        unit=unit,
+        smithy_level=int(village.smithy_levels.get(unit, 0) or 0),
+        defender_tribe=int(target.get("tribe") or 1),
+        wall_level=int(target.get("scouted_wall_level") or 0),
+        residence_level=int(target.get("scouted_residence_level") or 0),
+        attacker_pop=float(village.population or 100.0),
+        defender_pop=float(target.get("population") or 10.0),
+        max_expected_loss=max_expected_loss,
+    )
+    if sol is None:
+        return None
+
+    rt_hr = round_trip_hours(
+        dist,
+        stats["speed"],
+        world_speed=world_speed,
+        troop_speed_multiplier=troop_speed_multiplier,
+        tournament_square_level=village.tournament_square,
+    )
+    if rt_hr <= 0.0:
+        return None
+
+    raw_haul, haul_source = estimate_raw_haul(
+        target,
+        raid_metrics,
+        min_history_raids=min_history_raids,
+        scout_capture_ratio=scout_capture_ratio,
+    )
+    if raw_haul <= 0.0:
+        return None
+
+    carry_per_unit = int(stats["carry"])
+    upkeep_per_unit = float(stats["upkeep"])
+    interval_hr = max(5.0, float(wave_interval_minutes)) / 60.0
+    waves_in_flight = max(1, math.ceil(rt_hr / interval_hr))
+
+    # Minimum efficiency floor is strictly > 1.0 (never raid below crop upkeep).
+    eff_floor = max(1.0, float(min_efficiency_ratio))
+
+    # Size wave n >= n_min: either n_min or enough to carry raw_haul, picking
+    # the size with higher net resources/hour that still clears eff_floor.
+    needed_for_haul = max(sol.n_min, math.ceil(raw_haul / carry_per_unit))
+    candidates = [sol.n_min]
+    if needed_for_haul > sol.n_min:
+        candidates.append(needed_for_haul)
+    if max_wave_troops is not None:
+        candidates = [min(c, max(sol.n_min, int(max_wave_troops))) for c in candidates if sol.n_min <= int(max_wave_troops)]
+
+    best_opt: DeadFarmOption | None = None
+    for n in dict.fromkeys(candidates):
+        expected_haul = min(raw_haul, float(n * carry_per_unit))
+        tied_up_crop = n * upkeep_per_unit * rt_hr
+        if tied_up_crop <= 0.0:
+            continue
+        efficiency = expected_haul / tied_up_crop
+        if efficiency <= eff_floor:
+            continue
+        net_per_hr = (expected_haul - tied_up_crop) / interval_hr
+        committed = n * waves_in_flight
+        marginal = net_per_hr / max(1, committed)
+        opt = DeadFarmOption(
+            target_village_id=int(target["village_id"]),
+            target_x=tx,
+            target_y=ty,
+            source_village_id=village.village_id,
+            source_village_name=village.name,
+            tribe=village.tribe,
+            unit=unit,
+            category=str(stats["category"]),
+            n_min=sol.n_min,
+            wave_troops=n,
+            waves_in_flight=waves_in_flight,
+            committed_troops=committed,
+            distance=dist,
+            round_trip_hr=rt_hr,
+            tied_up_crop=tied_up_crop,
+            expected_haul=expected_haul,
+            haul_source=haul_source,
+            efficiency_ratio=efficiency,
+            net_resources_per_hr=net_per_hr,
+            marginal_yield_per_troop_hr=marginal,
+            off_loss_rate=sol.off_loss_rate,
+        )
+        if best_opt is None or (opt.net_resources_per_hr, opt.efficiency_ratio) > (
+            best_opt.net_resources_per_hr,
+            best_opt.efficiency_ratio,
+        ):
+            best_opt = opt
+
+    return best_opt
+
+
+def plan_dead_farm_allocations(
+    targets: list[dict],
+    villages: list[VillageSupply],
+    *,
+    raid_metrics_by_vid: dict[int, RaidMetrics] | None = None,
+    min_efficiency_ratio: float = 1.05,
+    world_speed: float = 1.0,
+    troop_speed_multiplier: float = 1.0,
+    wave_interval_minutes: float = 60.0,
+    max_expected_loss: float = DEFAULT_MAX_EXPECTED_LOSS,
+    map_radius: int = 200,
+    min_history_raids: int = 3,
+    scout_capture_ratio: float = 0.5,
+) -> AllocationPlan:
+    """Allocate per-village surplus infantry/cavalry across scouted dead farms.
+
+    1. Evaluates all eligible (village, unit) pairs for every scouted_ready/active target.
+    2. Targets with no pair above min_efficiency_ratio are marked unprofitable (never raided).
+    3. Profitable targets are greedily allocated in descending marginal net yield per
+       committed troop-hour until each village's surplus pool is exhausted.
+    """
+    metrics_map = raid_metrics_by_vid or {}
+    remaining: dict[int, dict[str, int]] = {
+        v.village_id: {u: max(0, int(c)) for u, c in v.available_troops.items() if int(c or 0) > 0}
+        for v in villages
+    }
+    eligible_targets = [
+        t for t in targets
+        if t.get("state") in (STATE_SCOUTED_READY, STATE_ACTIVE)
+    ]
+
+    options_by_target: dict[int, list[DeadFarmOption]] = {}
+    unprofitable: list[int] = []
+
+    for target in eligible_targets:
+        vid = int(target["village_id"])
+        metrics = metrics_map.get(vid)
+        opts: list[DeadFarmOption] = []
+        for village in villages:
+            tribe_units = TRIBE_UNITS.get(village.tribe, {})
+            for unit, stats in tribe_units.items():
+                if stats["category"] == "scout" or stats["attack"] <= 0 or stats["carry"] <= 0:
+                    continue
+                if remaining.get(village.village_id, {}).get(unit, 0) <= 0:
+                    continue
+                opt = evaluate_village_unit_option(
+                    target,
+                    village,
+                    unit,
+                    raid_metrics=metrics,
+                    min_efficiency_ratio=min_efficiency_ratio,
+                    world_speed=world_speed,
+                    troop_speed_multiplier=troop_speed_multiplier,
+                    wave_interval_minutes=wave_interval_minutes,
+                    max_expected_loss=max_expected_loss,
+                    map_radius=map_radius,
+                    min_history_raids=min_history_raids,
+                    scout_capture_ratio=scout_capture_ratio,
+                )
+                if opt is not None:
+                    opts.append(opt)
+
+        if not opts:
+            unprofitable.append(vid)
+        else:
+            opts.sort(
+                key=lambda o: (o.net_resources_per_hr, o.efficiency_ratio, -o.distance),
+                reverse=True,
+            )
+            options_by_target[vid] = opts
+
+    # Rank targets by best marginal yield per committed troop-hour.
+    ranked_vids = sorted(
+        options_by_target.keys(),
+        key=lambda vid: (
+            options_by_target[vid][0].marginal_yield_per_troop_hr,
+            options_by_target[vid][0].net_resources_per_hr,
+            options_by_target[vid][0].efficiency_ratio,
+        ),
+        reverse=True,
+    )
+
+    allocations: list[DeadFarmOption] = []
+    skipped_no_troops: list[int] = []
+
+    for vid in ranked_vids:
+        chosen: DeadFarmOption | None = None
+        for opt in options_by_target[vid]:
+            avail = remaining.get(opt.source_village_id, {}).get(opt.unit, 0)
+            if avail >= opt.committed_troops:
+                chosen = opt
+                break
+        if chosen is None:
+            skipped_no_troops.append(vid)
+            continue
+        remaining[chosen.source_village_id][chosen.unit] -= chosen.committed_troops
+        allocations.append(chosen)
+
+    return AllocationPlan(
+        allocations=allocations,
+        unprofitable_village_ids=unprofitable,
+        skipped_no_troops_ids=skipped_no_troops,
+        remaining_surplus=remaining,
+    )
+
+
+def parse_raid_village_specs(
+    raw: str | list[str] | tuple[str, ...] | None,
+) -> list[tuple[str, str | None]]:
+    """Parse per-village raiding & scout pairing specs.
+
+    Examples:
+      "08:12,09:09" -> [("08", "12"), ("09", "09")]
+      "08,09"       -> [("08", None), ("09", None)]
+      ""            -> []
+    Raises ValueError on malformed tokens like ":12" or "08:" or "08:12:99".
+    """
+    if raw is None:
+        return []
+    tokens = raw if isinstance(raw, (list, tuple)) else str(raw).split(",")
+    out: list[tuple[str, str | None]] = []
+    seen: set[str] = set()
+    for item in tokens:
+        tok = str(item).strip()
+        if not tok:
+            continue
+        if ":" in tok:
+            parts = tok.split(":")
+            if len(parts) != 2 or not parts[0].strip() or not parts[1].strip():
+                raise ValueError(f"Invalid raid_villages entry: {tok!r} (expected 'raider' or 'raider:scout')")
+            raider = parts[0].strip()
+            scout: str | None = parts[1].strip()
+        else:
+            raider = tok
+            scout = None
+        key = raider.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append((raider, scout))
+    return out
+
+
+def _find_village_by_token(villages: list[VillageSupply], token: str) -> VillageSupply | None:
+    tok = token.strip().lower()
+    if not tok:
+        return None
+    for v in villages:
+        if str(v.village_id).strip().lower() == tok or str(v.name or "").strip().lower() == tok:
+            return v
+    return None
+
+
+def resolve_raid_village_pairs(
+    villages: list[VillageSupply],
+    *,
+    raid_villages: str | list[str] | tuple[str, ...] = "",
+    scout_villages: str | list[str] | tuple[str, ...] = "",
+    map_radius: int = 200,
+) -> list[tuple[VillageSupply, VillageSupply | None]]:
+    """Resolve enabled raiding villages and each one's paired scout village.
+
+    - If raid_villages is empty, all provided villages are enabled.
+    - If an entry has an explicit :scout (e.g. "08:12" or "09:09"), that exact
+      scout village is paired (only if it currently has >= 1 scout).
+    - If :scout is omitted (e.g. "08"), falls back to the nearest eligible village
+      in scout_villages (or nearest village with scouts if scout_villages is empty).
+    """
+    specs = parse_raid_village_specs(raid_villages)
+    pairs: list[tuple[VillageSupply, VillageSupply | None]] = []
+
+    if not specs:
+        for v in villages:
+            sel = select_scout_village(
+                v.x, v.y, villages, configured_scout_villages=scout_villages, map_radius=map_radius
+            )
+            pairs.append((v, sel[0] if sel else None))
+        return pairs
+
+    for raider_tok, scout_tok in specs:
+        raider = _find_village_by_token(villages, raider_tok)
+        if raider is None:
+            continue
+        if scout_tok is not None:
+            sv = _find_village_by_token(villages, scout_tok)
+            if sv is not None:
+                su = scout_unit_for_tribe(sv.tribe)
+                if su and int(sv.available_troops.get(su, 0) or 0) >= 1:
+                    pairs.append((raider, sv))
+                    continue
+            pairs.append((raider, None))
+        else:
+            sel = select_scout_village(
+                raider.x, raider.y, villages, configured_scout_villages=scout_villages, map_radius=map_radius
+            )
+            pairs.append((raider, sel[0] if sel else None))
+    return pairs
+
+
+def select_scout_village_for_raider(
+    raider_village: VillageSupply,
+    target_x: int,
+    target_y: int,
+    villages: list[VillageSupply],
+    *,
+    raid_villages: str | list[str] | tuple[str, ...] = "",
+    scout_villages: str | list[str] | tuple[str, ...] = "",
+    map_radius: int = 200,
+) -> tuple[VillageSupply, str] | None:
+    """Pick the scout village for a given raiding village, respecting explicit raider:scout pairing."""
+    specs = parse_raid_village_specs(raid_villages)
+    for raider_tok, scout_tok in specs:
+        if village_matches_selector(raider_village, [raider_tok]):
+            if scout_tok is not None:
+                sv = _find_village_by_token(villages, scout_tok)
+                if sv is None:
+                    return None
+                su = scout_unit_for_tribe(sv.tribe)
+                if su and int(sv.available_troops.get(su, 0) or 0) >= 1:
+                    return sv, su
+                return None
+            break
+    return select_scout_village(
+        target_x, target_y, villages, configured_scout_villages=scout_villages, map_radius=map_radius
+    )
+
+
+@dataclass(frozen=True)
+class PerVillagePlan:
+    source_village_id: int
+    source_village_name: str
+    scout_village_id: int | None
+    scout_village_name: str | None
+    probe_allocations: list[DeadFarmOption]
+    tiered_allocations: list[DeadFarmOption]
+    unprofitable_village_ids: list[int]
+    skipped_no_troops_ids: list[int]
+    remaining_surplus: dict[str, int]
+
+
+def plan_per_village_dead_farms(
+    targets: list[dict],
+    villages: list[VillageSupply],
+    *,
+    raid_villages: str | list[str] | tuple[str, ...] = "",
+    scout_villages: str | list[str] | tuple[str, ...] = "",
+    raid_metrics_by_vid: dict[int, RaidMetrics] | None = None,
+    probe_min_raids: int = 2,
+    min_efficiency_ratio: float = 1.05,
+    world_speed: float = 1.0,
+    troop_speed_multiplier: float = 1.0,
+    wave_interval_minutes: float = 60.0,
+    max_expected_loss: float = DEFAULT_MAX_EXPECTED_LOSS,
+    map_radius: int = 200,
+    scout_capture_ratio: float = 0.5,
+) -> dict[int, PerVillagePlan]:
+    """Optimize dead-farm probe & efficiency-tiered allocations per enabled raiding village.
+
+    - Only villages enabled in raid_villages (or all villages if empty) raid dead farms.
+    - Each raiding village optimizes strictly within its own surplus troop pool (protecting
+      oasis steady reserves).
+    - Targets with fewer than probe_min_raids recorded raids are placed into
+      probe_allocations first (using n_min / Stage-2 estimate) to measure real haul.
+    - Once a target has >= probe_min_raids raids, real 24h avg_haul determines whether
+      it graduates to tiered_allocations or is deactivated in unprofitable_village_ids.
+    """
+    metrics_map = raid_metrics_by_vid or {}
+    min_raids = max(1, int(probe_min_raids))
+    pairs = resolve_raid_village_pairs(
+        villages,
+        raid_villages=raid_villages,
+        scout_villages=scout_villages,
+        map_radius=map_radius,
+    )
+    if not pairs:
+        return {}
+
+    enabled_raiders = [raider for raider, _ in pairs]
+    scout_by_raider = {raider.village_id: scout for raider, scout in pairs}
+
+    eligible_targets = [
+        t for t in targets
+        if t.get("state") in (STATE_SCOUTED_READY, STATE_ACTIVE)
+    ]
+
+    # Assign each target to its nearest enabled raiding village so two villages do not
+    # duplicate the same dead farm slot.
+    targets_by_raider: dict[int, list[dict]] = {r.village_id: [] for r in enabled_raiders}
+    for target in eligible_targets:
+        tx, ty = int(target["x"]), int(target["y"])
+        nearest = min(
+            enabled_raiders,
+            key=lambda r: (toroidal_distance(r.x, r.y, tx, ty, map_radius=map_radius), r.village_id),
+        )
+        targets_by_raider[nearest.village_id].append(target)
+
+    plans: dict[int, PerVillagePlan] = {}
+    for raider in enabled_raiders:
+        v_targets = targets_by_raider[raider.village_id]
+        sub_plan = plan_dead_farm_allocations(
+            v_targets,
+            [raider],
+            raid_metrics_by_vid=metrics_map,
+            min_efficiency_ratio=min_efficiency_ratio,
+            world_speed=world_speed,
+            troop_speed_multiplier=troop_speed_multiplier,
+            wave_interval_minutes=wave_interval_minutes,
+            max_expected_loss=max_expected_loss,
+            map_radius=map_radius,
+            min_history_raids=min_raids,
+            scout_capture_ratio=scout_capture_ratio,
+        )
+
+        probe_allocs: list[DeadFarmOption] = []
+        tiered_allocs: list[DeadFarmOption] = []
+        for opt in sub_plan.allocations:
+            m = metrics_map.get(opt.target_village_id)
+            if m is None or m.raid_count < min_raids:
+                probe_allocs.append(opt)
+            else:
+                tiered_allocs.append(opt)
+
+        sv = scout_by_raider.get(raider.village_id)
+        plans[raider.village_id] = PerVillagePlan(
+            source_village_id=raider.village_id,
+            source_village_name=raider.name,
+            scout_village_id=sv.village_id if sv else None,
+            scout_village_name=sv.name if sv else None,
+            probe_allocations=probe_allocs,
+            tiered_allocations=tiered_allocs,
+            unprofitable_village_ids=list(sub_plan.unprofitable_village_ids),
+            skipped_no_troops_ids=list(sub_plan.skipped_no_troops_ids),
+            remaining_surplus=dict(sub_plan.remaining_surplus.get(raider.village_id, {})),
+        )
+
+    return plans

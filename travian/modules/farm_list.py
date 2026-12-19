@@ -1159,6 +1159,15 @@ def start_due_farm_lists(
     startup=True every village's plan runs now and only closes rows, and the send
     lane starts when this round is done.
     """
+    try:
+        from travian.store import load as _store_load
+        _cfg = _store_load()
+        if isinstance(_cfg, dict) and isinstance(_cfg.get("params"), dict) and "farm" in _cfg["params"]:
+            from travian.modules.farm_rules import apply_runtime_overrides
+            from travian.modules.runtime_config import runtime_farm_overrides
+            apply_runtime_overrides(runtime_farm_overrides(_cfg))
+    except Exception:
+        pass
     lane = LANE if lane is None else lane
     now = time.time() if now is None else now
     state = normalize_rules(rules)

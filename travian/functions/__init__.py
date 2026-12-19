@@ -1,4 +1,4 @@
-from travian.functions import adventure, buildings, celebration, farm_list, tasks, training, village_summary
+from travian.functions import adventure, buildings, celebration, dead_farm, farm_list, tasks, training, village_summary
 
 FUNCTIONS = {
     village_summary.name: village_summary,
@@ -8,4 +8,5 @@ FUNCTIONS = {
     training.name: training,
     celebration.name: celebration,
     tasks.name: tasks,
+    dead_farm.name: dead_farm,
 }

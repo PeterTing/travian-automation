@@ -181,6 +181,54 @@ class TelegramConfigInterfaceTests(unittest.TestCase):
         self.assertTrue(get_param(self.state, "dead_farm.enabled"))
 
 
+
+
+class TestRuntimeConfigPhase2Wiring(unittest.TestCase):
+    def setUp(self):
+        from travian.modules import farm_rules, oasis_combat
+        self._orig = {
+            "send_earliest_sec": farm_rules.SEND_EARLIEST_SECONDS,
+            "send_latest_sec": farm_rules.SEND_TARGET_LATEST_SECONDS,
+            "send_hard_sec": farm_rules.SEND_HARD_SECONDS,
+            "reopen_headroom": farm_rules.REOPEN_HEADROOM,
+            "clear_steady_margin": farm_rules.CLEAR_STEADY_MARGIN,
+            "stage2_max_loss_rate": oasis_combat.STAGE2_MAX_LOSS_RATE,
+        }
+
+    def tearDown(self):
+        from travian.modules.farm_rules import apply_runtime_overrides
+        apply_runtime_overrides(self._orig)
+
+    def test_dead_farm_scout_and_raid_villages_config(self):
+        from travian.modules.runtime_config import default_params_block, get_param, set_param_in_config
+
+        cfg = {"params": default_params_block(), "automations": {}}
+        set_param_in_config(cfg, "dead_farm.scout_villages", "12, 08")
+        self.assertEqual(get_param(cfg, "dead_farm.scout_villages"), "12,08")
+
+        set_param_in_config(cfg, "dead_farm.raid_villages", "08:12, 09:09")
+        self.assertEqual(get_param(cfg, "dead_farm.raid_villages"), "08:12,09:09")
+
+        set_param_in_config(cfg, "dead_farm.probe_min_raids", "3")
+        self.assertEqual(get_param(cfg, "dead_farm.probe_min_raids"), 3)
+
+        with self.assertRaises(ValueError):
+            set_param_in_config(cfg, "dead_farm.raid_villages", ":12")
+
+    def test_apply_runtime_overrides_wires_farm_rules_and_oasis_combat(self):
+        from travian.modules import farm_rules, oasis_combat
+        from travian.modules.runtime_config import default_params_block, runtime_farm_overrides, set_param_in_config
+
+        cfg = {"params": default_params_block(), "automations": {}}
+        set_param_in_config(cfg, "farm.reopen_headroom", "0.025")
+        set_param_in_config(cfg, "farm.stage2_max_loss_rate", "0.25")
+        overrides = runtime_farm_overrides(cfg)
+        farm_rules.apply_runtime_overrides(overrides)
+
+        self.assertAlmostEqual(farm_rules.REOPEN_HEADROOM, 0.025)
+        self.assertAlmostEqual(oasis_combat.STAGE2_MAX_LOSS_RATE, 0.25)
+
+
 if __name__ == "__main__":
     unittest.main()
 

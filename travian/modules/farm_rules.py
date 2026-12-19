@@ -1510,3 +1510,33 @@ class Alerts:
         text = self.render()
         if text:
             self.state["pending_alerts"] = [text]
+
+
+def apply_runtime_overrides(overrides: dict | None) -> dict:
+    """Apply runtime farm/oasis parameter overrides from runtime_config cleanly."""
+    global SEND_EARLIEST_SECONDS, SEND_TARGET_LATEST_SECONDS, SEND_HARD_SECONDS
+    global PLAN_GAP_SECONDS, REOPEN_HEADROOM, CLEAR_STEADY_MARGIN
+    if not overrides:
+        return {}
+    applied: dict = {}
+    if "send_earliest_sec" in overrides and overrides["send_earliest_sec"] is not None:
+        SEND_EARLIEST_SECONDS = int(overrides["send_earliest_sec"])
+        PLAN_GAP_SECONDS = SEND_EARLIEST_SECONDS + 10
+        applied["send_earliest_sec"] = SEND_EARLIEST_SECONDS
+    if "send_latest_sec" in overrides and overrides["send_latest_sec"] is not None:
+        SEND_TARGET_LATEST_SECONDS = int(overrides["send_latest_sec"])
+        applied["send_latest_sec"] = SEND_TARGET_LATEST_SECONDS
+    if "send_hard_sec" in overrides and overrides["send_hard_sec"] is not None:
+        SEND_HARD_SECONDS = int(overrides["send_hard_sec"])
+        applied["send_hard_sec"] = SEND_HARD_SECONDS
+    if "reopen_headroom" in overrides and overrides["reopen_headroom"] is not None:
+        REOPEN_HEADROOM = float(overrides["reopen_headroom"])
+        applied["reopen_headroom"] = REOPEN_HEADROOM
+    if "clear_steady_margin" in overrides and overrides["clear_steady_margin"] is not None:
+        CLEAR_STEADY_MARGIN = float(overrides["clear_steady_margin"])
+        applied["clear_steady_margin"] = CLEAR_STEADY_MARGIN
+    if "stage2_max_loss_rate" in overrides and overrides["stage2_max_loss_rate"] is not None:
+        from travian.modules import oasis_combat as _oc
+        _oc.STAGE2_MAX_LOSS_RATE = float(overrides["stage2_max_loss_rate"])
+        applied["stage2_max_loss_rate"] = _oc.STAGE2_MAX_LOSS_RATE
+    return applied

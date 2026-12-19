@@ -82,6 +82,15 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
     ParamSpec("dead_farm.efficiency_buckets", "dead_farm", "buckets", ("params", "dead_farm", "efficiency_buckets"), "1-10,10-20,20+", "效率分層羊單區間"),
     ParamSpec("dead_farm.haul_window_hours", "dead_farm", "float", ("params", "dead_farm", "haul_window_hours"), 24.0, "掠奪統計滾動視窗(小時)", 1.0, 168.0),
     ParamSpec("dead_farm.map_radius", "dead_farm", "int", ("params", "dead_farm", "map_radius"), 200, "地圖半徑(預設200)", 100, 400),
+    ParamSpec("dead_farm.raid_villages", "dead_farm", "raid_pairs", ("params", "dead_farm", "raid_villages"), "", "自動加死羊村莊(08:12,09:09 或 08,09)"),
+    ParamSpec("dead_farm.scout_villages", "dead_farm", "csv", ("params", "dead_farm", "scout_villages"), "", "指定偵察村莊(村名或ID，逗號分隔)"),
+    ParamSpec("dead_farm.probe_list_name", "dead_farm", "str", ("params", "dead_farm", "probe_list_name"), "auto-dead-probe", "實測效率羊單名"),
+    ParamSpec("dead_farm.probe_min_raids", "dead_farm", "int", ("params", "dead_farm", "probe_min_raids"), 2, "實測分級所需掠奪次數", 1, 20),
+    ParamSpec("dead_farm.world_speed", "dead_farm", "float", ("params", "dead_farm", "world_speed"), 1.0, "伺服器速度倍率", 1.0, 20.0),
+    ParamSpec("dead_farm.troop_speed_multiplier", "dead_farm", "float", ("params", "dead_farm", "troop_speed_multiplier"), 1.0, "行軍速度倍率(含神器)", 0.5, 10.0),
+    ParamSpec("dead_farm.wave_interval_minutes", "dead_farm", "float", ("params", "dead_farm", "wave_interval_minutes"), 60.0, "死羊波次間隔(分鐘)", 5.0, 1440.0),
+    ParamSpec("dead_farm.max_zero_loss_rate", "dead_farm", "float", ("params", "dead_farm", "max_zero_loss_rate"), 0.30, "死羊零損安全門檻", 0.01, 0.49),
+    ParamSpec("dead_farm.dry_run", "dead_farm", "bool", ("params", "dead_farm", "dry_run"), True, "死羊乾跑模式(不實發)"),
 )
 
 SPECS_BY_KEY: dict[str, ParamSpec] = {spec.key: spec for spec in PARAM_SPECS}
@@ -163,6 +172,23 @@ def parse_param_value(spec: ParamSpec, raw: Any) -> Any:
             return ""
         items = [part.strip() for part in text.split(",") if part.strip()]
         return ",".join(items)
+    if spec.kind == "raid_pairs":
+        text = str(raw).strip()
+        if text in {"", "-", "none", "empty", "clear"}:
+            return ""
+        normalized: list[str] = []
+        for part in text.split(","):
+            tok = part.strip()
+            if not tok:
+                continue
+            if ":" in tok:
+                pieces = tok.split(":")
+                if len(pieces) != 2 or not pieces[0].strip() or not pieces[1].strip():
+                    raise ValueError(f"{spec.key}: invalid entry {tok!r} (use '08' or '08:12')")
+                normalized.append(f"{pieces[0].strip()}:{pieces[1].strip()}")
+            else:
+                normalized.append(tok)
+        return ",".join(normalized)
     if spec.kind == "buckets":
         text = str(raw).strip()
         parse_efficiency_buckets(text)
@@ -402,3 +428,30 @@ def handle_config_command(
 
     return None
 
+
+
+def get_runtime_param(key: str, config: dict | None = None) -> Any:
+    """Read a runtime parameter from config (or store.load() if omitted), falling back to default."""
+    if config is None:
+        try:
+            config = store_load()
+        except Exception:
+            config = {}
+    return get_param(config, key)
+
+
+def runtime_farm_overrides(config: dict | None = None) -> dict[str, Any]:
+    """Return runtime overrides for farm_rules and oasis_combat."""
+    if config is None:
+        try:
+            config = store_load()
+        except Exception:
+            config = {}
+    return {
+        "send_earliest_sec": int(get_param(config, "farm.send_earliest_sec")),
+        "send_latest_sec": int(get_param(config, "farm.send_latest_sec")),
+        "send_hard_sec": int(get_param(config, "farm.send_hard_sec")),
+        "reopen_headroom": float(get_param(config, "farm.reopen_headroom")),
+        "clear_steady_margin": float(get_param(config, "farm.clear_steady_margin")),
+        "stage2_max_loss_rate": float(get_param(config, "farm.stage2_max_loss_rate")),
+    }

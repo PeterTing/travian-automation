@@ -17,6 +17,7 @@ EMPTY_FLAGS = {
     "build": False,
     "adventure": False,
     "tasks": False,
+    "dead_farm": False,
 }
 
 DEFAULTS = {
@@ -55,6 +56,11 @@ DEFAULTS = {
             "interval_min": 600,
             "interval_max": 900,
         },
+        "dead_farm": {
+            "enabled": False,
+            "interval_min": 1800,
+            "interval_max": 3600,
+        },
     },
     "params": {
         "farm": {
@@ -80,6 +86,15 @@ DEFAULTS = {
             "efficiency_buckets": "1-10,10-20,20+",
             "haul_window_hours": 24.0,
             "map_radius": 200,
+            "raid_villages": "",
+            "scout_villages": "",
+            "probe_list_name": "auto-dead-probe",
+            "probe_min_raids": 2,
+            "world_speed": 1.0,
+            "troop_speed_multiplier": 1.0,
+            "wave_interval_minutes": 60.0,
+            "max_zero_loss_rate": 0.30,
+            "dry_run": True,
         },
     },
     "notifications": {},
