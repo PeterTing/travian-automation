@@ -987,6 +987,29 @@ def closed_rows_inflight(
     return out
 
 
+def outbound_clearing_wave(state: dict, row_k: str, now: float) -> dict | None:
+    """The latest recorded clearing wave for this row that has not landed on the oasis yet.
+
+    A row closed by the troop plan while its clearing wave is still on the way becomes a
+    candidate again. Reopening it before that wave lands must not send a second clearing
+    wave: the oasis still shows its animals only because the first wave has not arrived.
+    Returns the wave with "lands_at" added, or None.
+    """
+    key = str(row_k)
+    best = None
+    for wave_key, wave in (state.get("clearing_waves") or {}).items():
+        if not isinstance(wave, dict) or _clearing_wave_row_key(wave_key, wave) != key:
+            continue
+        sent_at = float(wave.get("sent_at") or 0)
+        return_at = float(wave.get("return_at") or 0)
+        if sent_at <= 0 or return_at <= sent_at:
+            continue
+        lands_at = sent_at + (return_at - sent_at) / 2.0
+        if sent_at - 60.0 <= float(now) < lands_at and (best is None or sent_at > best["sent_at"]):
+            best = dict(wave, sent_at=sent_at, lands_at=lands_at)
+    return best
+
+
 def clearing_waves_inflight(state: dict, village_key: str, now: float) -> dict[str, int]:
     """Troops currently out on clearing waves for village_key at time now."""
     out: dict[str, int] = {}

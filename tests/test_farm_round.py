@@ -986,3 +986,87 @@ class BlockedPlannedOpenSubstitute(DynamicOasisClearing):
         module.send_clear_wave = clear
         self.run_round(state={"planned_at": {"500": NOW - 2000}})
         self.assertEqual(self.calls["open"], [])
+
+
+class DuplicateClearingWave(RoundCase):
+    """09-3C 58|21 on 2026-12-19: cleared 20:59:43, closed by the troop plan ~21:11 while that
+    wave was still on the way, reopened 21:41:01 with a second identical 322 t4 + 1 t6 wave."""
+
+    def setUp(self):
+        self.oasis_by_xy = {}
+        self.smithy_calls = 0
+        self.smithy_levels = {"t4": 10, "t6": 10}
+        super().setUp()
+        self.saved["read_oasis_animals"] = module.read_oasis_animals
+        self.saved["read_smithy_levels"] = module.read_smithy_levels
+        module.read_oasis_animals = lambda page, x, y: dict(self.oasis_by_xy.get((int(x), int(y)), {"status": "ok", "animals": {}}))
+        module.read_smithy_levels = lambda page, village_id, tribe=None: {"status": "ok", "levels": dict(self.smithy_levels)}
+        self.target = row(2, 58, 3, active=False, y=21, distance=30.0)
+        self.slots = [row(2, 10, 0), row(2, 11, 1), self.target]
+        self.oasis_by_xy = {(58, 21): {"status": "ok", "animals": {"boar": 4, "wolf": 5, "bear": 2, "elephant": 3}}}
+        self.home = {"t4": 3000, "t5": 3000, "t6": 3000}
+
+    def wave(self, sent_at, leg, row_key="2:58:21"):
+        return {
+            f"500:{row_key}:{int(sent_at * 1000)}": {
+                "village": "500", "row_key": row_key, "reopened": True,
+                "units": {"t4": 322, "t6": 1}, "sent_at": sent_at, "return_at": sent_at + 2 * leg,
+            }
+        }
+
+    def cleared_x(self):
+        return [x for x, _ in self.calls["clear"]]
+
+    def test_reopen_while_earlier_clearing_wave_is_outbound_sends_no_second_wave(self):
+        now = time.time()
+        state = {"planned_at": {"500": NOW - 2000}, "clearing_waves": self.wave(now - 2400, 6069.0),
+                 "closed": {"2:58:21": {"reason": "plan", "at": now - 1800}}}
+        self.run_round(state=state)
+        self.assertNotIn(58, self.cleared_x())
+        self.assertIn(self.target["slot_id"], self.calls["open"])
+        # The first wave stays recorded once; no new wave is added for this row.
+        waves = [w for w in self.saved_state["clearing_waves"].values() if w["row_key"] == "2:58:21"]
+        self.assertEqual(len(waves), 1)
+
+    def test_reopen_after_earlier_clearing_wave_landed_clears_normally(self):
+        now = time.time()
+        state = {"planned_at": {"500": NOW - 2000}, "clearing_waves": self.wave(now - 7000, 6069.0),
+                 "closed": {"2:58:21": {"reason": "plan", "at": now - 6000}}}
+        self.run_round(state=state)
+        self.assertIn(58, self.cleared_x())
+
+    def test_reopen_without_earlier_wave_clears_normally(self):
+        self.run_round(state={"planned_at": {"500": NOW - 2000}})
+        self.assertIn(58, self.cleared_x())
+
+    def test_other_rows_wave_does_not_suppress_this_rows_clear(self):
+        now = time.time()
+        state = {"planned_at": {"500": NOW - 2000}, "clearing_waves": self.wave(now - 2400, 6069.0, row_key="2:72:4")}
+        self.run_round(state=state)
+        self.assertIn(58, self.cleared_x())
+
+    def test_follow_up_of_reused_wave_waits_until_that_wave_lands(self):
+        # Near oasis: the follow-up would land well before the earlier clearing wave.
+        self.target["distance"] = 3.0
+        now = time.time()
+        state = {"planned_at": {"500": NOW - 2000}, "clearing_waves": self.wave(now - 600, 6069.0),
+                 "closed": {"2:58:21": {"reason": "plan", "at": now - 300}}}
+        self.run_round(state=state)
+        self.assertNotIn(58, self.cleared_x())
+        self.assertIn(self.target["slot_id"], self.calls["open"])
+        self.assertEqual(self.calls["single"], [])
+        waiting = self.saved_state["follow_after"]["2:58:21"]
+        lands = (now - 600) + 6069.0
+        # not_before is when the follow-up may leave so that it lands just after the clearing wave.
+        self.assertGreater(waiting["not_before"], now)
+        self.assertLess(waiting["not_before"], lands)
+
+    def test_outbound_clearing_wave_lookup(self):
+        now = 1_000_000.0
+        waves = self.wave(now - 1000, 3000.0)
+        hit = rules.outbound_clearing_wave({"clearing_waves": waves}, "2:58:21", now)
+        self.assertIsNotNone(hit)
+        self.assertAlmostEqual(hit["lands_at"], now - 1000 + 3000.0)
+        # Landed (but still returning) -> not outbound any more.
+        self.assertIsNone(rules.outbound_clearing_wave({"clearing_waves": self.wave(now - 3500, 3000.0)}, "2:58:21", now))
+        self.assertIsNone(rules.outbound_clearing_wave({"clearing_waves": waves}, "2:72:4", now))

@@ -33,6 +33,7 @@ from travian.modules.farm_rules import (
     oasis_row_action,
     one_way_seconds,
     open_grace,
+    outbound_clearing_wave,
     ownership_match,
     parse_ownership_notice,
     plan_village,
@@ -1259,6 +1260,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     pending_need: dict[str, dict] = {}
     pending_clear: dict[str, dict] = {}
     clear_legs: dict[str, tuple[float, float | None]] = {}
+    reused_clear: set[str] = set()
     skipped = []
     closed_now: set[str] = set()
     stats = {"closed": 0, "cleared": 0, "opened": 0, "single": 0}
@@ -1704,6 +1706,24 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             key = row_key(slot)
             # Out of the send lane from the clearing wave until its own single send is stamped.
             hold([key])
+            earlier = outbound_clearing_wave(state, key, time.time())
+            if earlier is not None:
+                # Its earlier clearing wave is still on the way to this oasis. Do not send another
+                # one; a closed row is switched on again and its follow-up waits for that wave.
+                print(
+                    f"farm clear reuse {farm_list.get('name')} {slot['x']}|{slot['y']} "
+                    f"lands_in={int(earlier['lands_at'] - time.time())}s",
+                    flush=True,
+                )
+                opened.append(slot)
+                clear_legs[key] = (
+                    float(earlier["sent_at"]),
+                    float(earlier["lands_at"]) - float(earlier["sent_at"]),
+                    dict(earlier.get("units") or {}),
+                    tribe,
+                )
+                reused_clear.add(key)
+                continue
             # patrol "count" is only the fallback wave size when the oasis cannot be read.
             # The clearing cap is off unless patrol "clear_cap" is set to a positive number;
             # clear_wave still keeps the farm-demand reserve (demand_reserve/steady_cap/follow_short).
@@ -1991,7 +2011,13 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 clear_table_leg = one_way_seconds(
                     slot.get("distance"), clear_wave_speed(follow_tribe, clear_units), world_speed, factor_, level_
                 )
-                if follow_leg is None or clear_table_leg is None or follow_leg >= clear_table_leg:
+                if key in reused_clear:
+                    # Reopened on an earlier wave: the follow-up must not land before that wave,
+                    # even when the follow-up is not faster than the clearing wave.
+                    clear_lands = float(departed) + float(clear_leg)
+                    leg_ = float(follow_leg or clear_leg)
+                    not_before = clear_lands + 5.0 - leg_ if time.time() + leg_ < clear_lands + 5.0 else None
+                elif follow_leg is None or clear_table_leg is None or follow_leg >= clear_table_leg:
                     not_before = None
                 else:
                     not_before = follow_delay_until(departed, clear_leg, follow_leg)
