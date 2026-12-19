@@ -878,6 +878,20 @@ def effective_opened_at(state: dict, key: str, now: float, trip: float) -> float
     return best
 
 
+def _max_inflight_waves(trip: float, gap: float) -> int:
+    """Physical upper bound on simultaneous waves in flight for a row of round-trip trip.
+
+    In steady state a row sent every ~gap seconds alternates between floor(trip/gap) and
+    ceil(trip/gap) waves on the road. Capping recorded sends at floor(trip/gap) drops the
+    extra wave whenever a row is in its ceil phase, undercounting owned troops and causing
+    total = home + inflight to dip whenever sends leave home.
+    """
+    min_gap = min(float(gap), float(SEND_EARLIEST_SECONDS))
+    if trip <= 0 or min_gap <= 0:
+        return 0
+    return max(1, math.ceil(float(trip) / min_gap) + 1)
+
+
 def open_row_inflight_waves(
     slot: dict,
     plan: dict,
@@ -891,26 +905,28 @@ def open_row_inflight_waves(
     - Newly opened row (opened within round_trip): use actual recorded sends if send tracking
       covers since opening; otherwise cap by elapsed-time waves since opening.
     - Steady-state row when send tracking has run for >= round_trip: use actual recorded sends
-      in (now - round_trip, now] (capped at steady-state out).
+      in (now - round_trip, now] (capped only at the physical upper bound ceil(trip/min_gap)+1,
+      not floor(trip/gap), so ceil-phase waves are never dropped).
     - Cold-start steady-state row (no recent open, tracking not yet >= round_trip): fall back
       to steady-state plan["out"] so restarts do not undercount steady-state lists.
     """
     steady_out = int(plan["out"])
-    if state is None or now is None or steady_out <= 0:
+    trip = float(plan["trip"])
+    if state is None or now is None or trip <= 0:
         return steady_out
+    max_cap = _max_inflight_waves(trip, gap)
     key = row_key(slot)
     now_f = float(now)
-    trip = float(plan["trip"])
     window_start = now_f - trip
     tracked_since = _sends_tracked_since(state)
     opened_at = effective_opened_at(state, key, now_f, trip)
     if opened_at is not None:
         if tracked_since is not None and tracked_since <= opened_at + 60.0:
-            return min(steady_out, _sends_in_window(state, key, window_start, now_f))
+            return min(max_cap, _sends_in_window(state, key, window_start, now_f))
         elapsed = max(0.0, now_f - opened_at)
-        return min(steady_out, math.floor(elapsed / gap) + 1)
+        return min(max(steady_out, 1), math.floor(elapsed / gap) + 1)
     if tracked_since is not None and (now_f - tracked_since) >= trip:
-        return min(steady_out, _sends_in_window(state, key, window_start, now_f))
+        return min(max_cap, _sends_in_window(state, key, window_start, now_f))
     return steady_out
 
 
@@ -950,11 +966,12 @@ def closed_rows_inflight(
         window_start = now_f - trip
         opened_at = effective_opened_at(state, key, now_f, trip)
         cap = plan["out"] or 1
+        max_cap = _max_inflight_waves(trip, gap)
         if tracked_since is not None and (
             tracked_since <= window_start
             or (opened_at is not None and tracked_since <= opened_at + 60.0)
         ):
-            waves_out = min(cap, _sends_in_window(state, key, window_start, now_f))
+            waves_out = min(max_cap, _sends_in_window(state, key, window_start, now_f))
             if waves_out <= 0:
                 continue
         else:
