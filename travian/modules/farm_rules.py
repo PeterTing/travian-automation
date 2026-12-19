@@ -987,6 +987,29 @@ def closed_rows_inflight(
     return out
 
 
+def outbound_clearing_wave(state: dict, row_k: str, now: float) -> dict | None:
+    """The latest recorded clearing wave for this row that has not landed on the oasis yet.
+
+    A row closed by the troop plan while its clearing wave is still on the way becomes a
+    candidate again. Reopening it before that wave lands must not send a second clearing
+    wave: the oasis still shows its animals only because the first wave has not arrived.
+    Returns the wave with "lands_at" added, or None.
+    """
+    key = str(row_k)
+    best = None
+    for wave_key, wave in (state.get("clearing_waves") or {}).items():
+        if not isinstance(wave, dict) or _clearing_wave_row_key(wave_key, wave) != key:
+            continue
+        sent_at = float(wave.get("sent_at") or 0)
+        return_at = float(wave.get("return_at") or 0)
+        if sent_at <= 0 or return_at <= sent_at:
+            continue
+        lands_at = sent_at + (return_at - sent_at) / 2.0
+        if sent_at - 60.0 <= float(now) < lands_at and (best is None or sent_at > best["sent_at"]):
+            best = dict(wave, sent_at=sent_at, lands_at=lands_at)
+    return best
+
+
 def clearing_waves_inflight(state: dict, village_key: str, now: float) -> dict[str, int]:
     """Troops currently out on clearing waves for village_key at time now."""
     out: dict[str, int] = {}
@@ -1022,6 +1045,34 @@ def village_inflight_troops(
     for unit, value in clearing_waves_inflight(state, village_key, now).items():
         out[unit] = out.get(unit, 0) + value
     return out
+
+
+def substitute_fits(
+    base_rows: list,
+    candidate: dict,
+    tribe,
+    total: dict,
+    *,
+    gap: float = PLAN_GAP_SECONDS,
+    world_speed: float = 1.0,
+    artifact: float = 1.0,
+    ts_level=0,
+) -> bool:
+    """Can candidate open in place of a blocked planned row without passing the reopen margin?
+
+    base_rows: oasis rows that are open now, including rows reopened earlier this round.
+    The blocked row itself is not included, so the candidate takes its place in the budget.
+    """
+    if tribe is None or not total:
+        return False
+    items = []
+    for slot in list(base_rows) + [candidate]:
+        plan = row_plan_need(slot, tribe, gap, world_speed, artifact, ts_level)
+        if plan is None:
+            return False
+        items.append((slot, plan))
+    need = steady_troop_need(items, gap=gap)
+    return all(value <= int(total.get(key, 0) or 0) * (1.0 - REOPEN_HEADROOM) for key, value in need.items())
 
 
 def plan_village(
