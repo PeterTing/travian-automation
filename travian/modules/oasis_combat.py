@@ -21,6 +21,9 @@ LONE_ATTACKER_THRESHOLD = 84.5
 CLEAR_MIN_COUNT = 5
 CLEAR_MAX_COUNT = CLEAR_COUNT  # 200: fallback wave size when the oasis cannot be read, not a cap
 CLEAR_SAFETY_MARGIN = 1.15
+# Stage 2 (the row's own farm wave) must lose 0 troops AND stay well below the
+# rounding cliff (loss rate 0.5 rounds to 1 lost troop for a 1/1/1 wave).
+STAGE2_MAX_LOSS_RATE = 0.30
 
 # Nature animals in sprite order u31..u40 (from travian-tools backend/data/static/oases.json).
 ANIMALS: dict[str, dict] = {
@@ -271,31 +274,63 @@ MEDIUM_ANIMALS = frozenset({"bat", "boar", "wolf"})
 LARGE_ANIMALS = frozenset({"bear", "croc", "tiger", "elephant"})
 
 
+# Strongest animal (by cavalry defence) each oasis resource type can spawn, and its
+# spawn interval in seconds on a x1 server. Rare random elephants are not defended.
+OASIS_STRONGEST_SPAWN: dict[str, tuple[str, int]] = {
+    "wood": ("bear", 660),
+    "wood_crop": ("bear", 660),
+    "clay": ("spider", 360),
+    "clay_crop": ("spider", 360),
+    "iron": ("bat", 360),
+    "iron_crop": ("bat", 360),
+    "crop": ("tiger", 660),
+    "crop50": ("tiger", 660),
+}
+# Unknown oasis type: assume the strongest regular spawner (tiger).
+UNKNOWN_OASIS_STRONGEST_SPAWN: tuple[str, int] = ("tiger", 660)
+
+
+def strongest_spawn_for_oasis(oasis_type: str | None) -> tuple[str, int]:
+    """Return (animal, spawn_interval_s) of the strongest animal this oasis type can spawn."""
+    key = str(oasis_type or "").strip().lower()
+    return OASIS_STRONGEST_SPAWN.get(key, UNKNOWN_OASIS_STRONGEST_SPAWN)
+
+
 def buffer_animals_for_travel(
     animals: dict[str, int] | None,
     travel_s: float | None,
+    oasis_type: str | None = None,
 ) -> dict[str, int]:
-    """Add a travel-time respawn cushion to present oasis animals.
+    """Add travel-time respawn cushions to the oasis animals read at departure.
 
-    Short trips (<10 min) stay lean; ~1-hour trips absorb mid-flight spawns
-    (e.g. +10 spiders on a 58.5 min march) without jumping to full-wipe caps.
+    Present species keep the per-species cushion (count + max(rel, flat)). On top of
+    that, every trip with travel_s > 0 adds ceil(travel_s / interval) of the oasis
+    type's strongest animal, so a species that was 0 at departure (e.g. bears) is
+    still covered. Empty oases get this strongest-animal cushion too.
     """
     norm = normalize_animals(animals)
-    if not norm or travel_s is None or float(travel_s) <= 0:
-        return norm
-    hours = float(travel_s) / 3600.0
+    has_travel = travel_s is not None and float(travel_s) > 0
     out: dict[str, int] = {}
-    for key, count in norm.items():
-        if count <= 0:
-            continue
-        rel = _round_half_up(count * 0.35 * hours)
-        if key in SMALL_ANIMALS:
-            flat = _round_half_up(10.0 * hours)
-        elif key in MEDIUM_ANIMALS:
-            flat = _round_half_up(3.0 * hours)
-        else:
-            flat = _round_half_up(1.0 * hours)
-        out[key] = count + max(rel, flat)
+    if norm and has_travel:
+        hours = float(travel_s) / 3600.0
+        for key, count in norm.items():
+            if count <= 0:
+                continue
+            rel = _round_half_up(count * 0.35 * hours)
+            if key in SMALL_ANIMALS:
+                flat = _round_half_up(10.0 * hours)
+            elif key in MEDIUM_ANIMALS:
+                flat = _round_half_up(3.0 * hours)
+            else:
+                flat = _round_half_up(1.0 * hours)
+            out[key] = count + max(rel, flat)
+    else:
+        out = dict(norm)
+    if has_travel:
+        animal, interval_s = strongest_spawn_for_oasis(oasis_type)
+        extra = math.ceil(float(travel_s) / float(interval_s))
+        if extra > 0:
+            out[animal] = out.get(animal, 0) + extra
     return out
 
 
@@ -313,6 +348,8 @@ def solve_oasis_clear(
     farm_troops: dict[str, int] | None = None,
     smithy_levels: dict[str, int] | None = None,
     travel_s: float | None = None,
+    oasis_type: str | None = None,
+    stage2_max_loss_rate: float = STAGE2_MAX_LOSS_RATE,
 ) -> dict:
     """Raid two-stage clearing count.
 
@@ -326,8 +363,8 @@ def solve_oasis_clear(
     unit = clear_unit or CLEAR_UNIT.get(tribe)
     norm_animals = normalize_animals(animals)
     sim_animals = (
-        buffer_animals_for_travel(norm_animals, travel_s)
-        if travel_s is not None and float(travel_s) > 0 and norm_animals
+        buffer_animals_for_travel(norm_animals, travel_s, oasis_type)
+        if travel_s is not None and float(travel_s) > 0
         else norm_animals
     )
     total_animals = sum(norm_animals.values())
@@ -341,6 +378,7 @@ def solve_oasis_clear(
         "animals": norm_animals,
         "buffered_animals": sim_animals,
         "travel_s": None if travel_s is None else float(travel_s),
+        "oasis_type": oasis_type,
         "unit": unit,
         "farm_troops": farm,
     }
@@ -348,7 +386,7 @@ def solve_oasis_clear(
     if not unit or int(tribe or 0) not in UNIT_STATS or unit not in UNIT_STATS[int(tribe)]:
         return {**base, "min_n": None, "count": cap or CLEAR_MAX_COUNT, "over_cap": False, "surv_at_min": {}}
 
-    if total_animals == 0:
+    if not sim_animals:
         return {**base, "min_n": 0, "count": floor, "over_cap": cap is not None and floor > cap, "surv_at_min": {}}
 
     levels = _clean_levels(smithy_levels)
@@ -374,7 +412,11 @@ def solve_oasis_clear(
         if not farm_known:
             return False, surv
         r2 = simulate_oasis_clear(tribe, farm_known, surv, smithy_levels=levels, kind="raid")
-        return sum(int(v) for v in r2["attacker_losses"].values()) == 0, surv
+        safe2 = (
+            sum(int(v) for v in r2["attacker_losses"].values()) == 0
+            and float(r2["off_loss_rate"]) < float(stage2_max_loss_rate)
+        )
+        return safe2, surv
 
     hi = 1
     while hi < 100_000 and not stage(hi)[0]:
@@ -551,18 +593,19 @@ def parse_oasis_details_html(html: str) -> dict:
     "未被佔領的綠州".
     """
     if not html or not html.strip():
-        return {"status": "unreadable", "reason": "empty html", "animals": {}}
+        return {"status": "unreadable", "reason": "empty html", "animals": {}, "oasis_type": None}
+    oasis_type = parse_oasis_type(html)
     parser = _OasisHTMLParser()
     parser.feed(html)
     full_text = _BIDI_RE.sub("", " ".join(parser.all_text))
     is_unoccupied = bool(_UNOCCUPIED_RE.search(full_text))
     is_occupied = bool(_OCCUPIED_RE.search(full_text)) or parser.has_owner_link
     if is_occupied and not is_unoccupied:
-        return {"status": "occupied", "animals": {}}
+        return {"status": "occupied", "animals": {}, "oasis_type": oasis_type}
 
     tables = [t for t in parser.troop_tables if "rep" not in str(t.get("cls") or "").split()]
     if not tables:
-        return {"status": "unreadable", "reason": "troop_info missing", "animals": {}}
+        return {"status": "unreadable", "reason": "troop_info missing", "animals": {}, "oasis_type": oasis_type}
     animals: dict[str, int] = {}
     saw_empty = False
     saw_other_units = False
@@ -580,13 +623,115 @@ def parse_oasis_details_html(html: str) -> dict:
             elif not units and any(_EMPTY_CELL_RE.match(_BIDI_RE.sub("", c).strip()) for c in row["cells"]):
                 saw_empty = True
     if animals:
-        return {"status": "ok", "animals": animals}
+        return {"status": "ok", "animals": animals, "oasis_type": oasis_type}
     if saw_other_units:
-        return {"status": "occupied", "animals": {}}
+        return {"status": "occupied", "animals": {}, "oasis_type": oasis_type}
     if saw_empty or is_unoccupied:
-        return {"status": "ok", "animals": {}}
-    return {"status": "unreadable", "reason": "troop_info unrecognised", "animals": {}}
+        return {"status": "ok", "animals": {}, "oasis_type": oasis_type}
+    return {"status": "unreadable", "reason": "troop_info unrecognised", "animals": {}, "oasis_type": oasis_type}
 
+
+
+
+_RESOURCE_ICON = {"r1": "wood", "r2": "clay", "r3": "iron", "r4": "crop"}
+_RESOURCE_ICON_RE = re.compile(r"\br([1-4])\b")
+
+
+class _DistributionParser(HTMLParser):
+    """Collect oasis resource bonuses from table#distribution (icon r1..r4 + percentage)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.depth = 0
+        self.in_dist = False
+        self.dist_depth = 0
+        self.in_tr = False
+        self.tr_res: str | None = None
+        self.in_val = False
+        self.val_buf: list[str] = []
+        self.tr_val: str | None = None
+        self.rows: list[tuple[str, int | None]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        is_void = tag.lower() in _VOID_TAGS
+        if not is_void:
+            self.depth += 1
+        attr_map = dict(attrs)
+        el_id = str(attr_map.get("id") or "")
+        cls = str(attr_map.get("class") or "")
+        if not self.in_dist and el_id == "distribution":
+            self.in_dist = True
+            self.dist_depth = self.depth
+            return
+        if not self.in_dist:
+            return
+        if tag == "tr":
+            self.in_tr = True
+            self.tr_res = None
+            self.tr_val = None
+        elif self.in_tr:
+            match = _RESOURCE_ICON_RE.search(cls)
+            if match and self.tr_res is None:
+                self.tr_res = _RESOURCE_ICON["r" + match.group(1)]
+            if tag in ("td", "th") and "val" in cls.split():
+                self.in_val = True
+                self.val_buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.in_dist:
+            if tag in ("td", "th") and self.in_val:
+                self.tr_val = "".join(self.val_buf)
+                self.in_val = False
+            elif tag == "tr" and self.in_tr:
+                if self.tr_res is not None:
+                    text = _BIDI_RE.sub("", self.tr_val or "")
+                    m = _FIRST_INT_RE.search(text)
+                    self.rows.append((self.tr_res, int(m.group(0)) if m else None))
+                self.in_tr = False
+            if self.depth == self.dist_depth and tag.lower() not in _VOID_TAGS:
+                self.in_dist = False
+        if tag.lower() not in _VOID_TAGS:
+            self.depth = max(0, self.depth - 1)
+
+    def handle_data(self, data: str) -> None:
+        if self.in_val and data:
+            self.val_buf.append(data)
+
+
+def parse_oasis_resource_bonuses(html: str) -> dict[str, int | None]:
+    """Resource bonuses of an oasis from table#distribution, e.g. {'clay': 25, 'crop': 25}."""
+    if not html:
+        return {}
+    parser = _DistributionParser()
+    try:
+        parser.feed(html)
+    except Exception:
+        return {}
+    out: dict[str, int | None] = {}
+    for res, pct in parser.rows:
+        out[res] = pct
+    return out
+
+
+def oasis_type_from_bonuses(bonuses: dict | None) -> str | None:
+    """Map resource bonuses to 'wood' | 'wood_crop' | 'clay' | ... | 'crop' | 'crop50' | None."""
+    if not bonuses:
+        return None
+    present = {k for k in bonuses if k in ("wood", "clay", "iron", "crop")}
+    base = [k for k in ("wood", "clay", "iron") if k in present]
+    if len(base) > 1:
+        return None
+    if base:
+        return f"{base[0]}_crop" if "crop" in present else base[0]
+    if "crop" in present:
+        pct = bonuses.get("crop")
+        return "crop50" if pct is not None and int(pct) >= 50 else "crop"
+    return None
+
+
+def parse_oasis_type(html: str) -> str | None:
+    """Oasis resource type from #distribution in position_details HTML, or None if unreadable."""
+    return oasis_type_from_bonuses(parse_oasis_resource_bonuses(html))
 
 def _sprite_to_tribe_unit(sprite_id: int) -> tuple[int, str] | None:
     for low, high, tribe in SPRITE_TRIBE:
@@ -787,6 +932,13 @@ def _read_oasis_once(page, url: str, x: int, y: int, wait_until: str) -> tuple[d
             break
         if parsed.get("reason") == "empty html":
             parsed = attempt
+    if not parsed.get("oasis_type"):
+        for candidate in candidates:
+            found_type = parse_oasis_type(str(candidate or ""))
+            if found_type:
+                parsed["oasis_type"] = found_type
+                break
+    parsed.setdefault("oasis_type", None)
     shown = oasis_page_coords(snapshot)
     parsed["shown"] = shown
     if shown is not None and shown != (int(x), int(y)):
@@ -838,7 +990,7 @@ def read_oasis_animals(page, x: int, y: int) -> dict:
         flush=True,
     )
     _save_oasis_fail(snapshot, x, y, reason)
-    return {"status": "unreadable", "reason": reason, "animals": {}}
+    return {"status": "unreadable", "reason": reason, "animals": {}, "oasis_type": None}
 
 
 def read_smithy_levels(page, village_id, tribe: int | None = None) -> dict:

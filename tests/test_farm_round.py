@@ -672,8 +672,8 @@ class DynamicOasisClearing(RoundCase):
 
     def test_dynamic_count_and_zero_animal_floor_and_smithy_cache(self):
         # x=11 has 10 bears -> Hun t4 L10 + 1 t6 L10 needs < 20 (much less than 200)
-        # x=12 has 0 animals -> floor of 5
-        # x=13 has 20 rats -> floor of 5
+        # x=12 has 0 animals -> unknown-type tiger buffer (2 tigers) -> 9
+        # x=13 has 20 rats -> rat cushion + 2 tigers -> 17
         self.oasis_by_xy = {
             (11, 0): {"status": "ok", "animals": {"bear": 10}},
             (12, 0): {"status": "ok", "animals": {}},
@@ -683,11 +683,12 @@ class DynamicOasisClearing(RoundCase):
         by_x = {x: dec["units"] for x, dec in self.calls["clear"]}
         self.assertIn(11, by_x)
         self.assertGreaterEqual(by_x[11]["t4"], 5)
-        # raid two-stage with row troops {t4:1, t5:1, t6:1} + ~13m travel buffer (bear 10->11): min_n=36 -> ceil(36*1.15)=42
-        self.assertEqual(by_x[11]["t4"], 42)
+        # raid two-stage with row troops {t4:1, t5:1, t6:1} + ~13m travel buffer (bear 10->11)
+        # + strongest-animal buffer for unknown oasis type (2 tigers) + stage-2 rate < 0.30: min_n=68 -> ceil(68*1.15)=79
+        self.assertEqual(by_x[11]["t4"], 79)
         self.assertEqual(by_x[11]["t6"], 1)
-        self.assertEqual(by_x[12], {"t4": 5, "t6": 1})
-        self.assertEqual(by_x[13], {"t4": 5, "t6": 1})
+        self.assertEqual(by_x[12], {"t4": 9, "t6": 1})
+        self.assertEqual(by_x[13], {"t4": 17, "t6": 1})
         # Smithy read once and cached in state["smithy"]["500"]
         self.assertEqual(self.smithy_calls, 1)
         self.assertEqual(self.saved_state["smithy"]["500"]["levels"], {"t4": 10, "t6": 10})
@@ -804,14 +805,14 @@ class DynamicOasisClearing(RoundCase):
         module.send_clear_wave = clear
 
     def test_heavy_pending_row_does_not_block_cheap_pending_rows_behind_it(self):
-        # x=12 needs a big wave that home cannot give; x=13 and x=14 are empty oases (floor 5).
+        # x=12 needs a big wave that home cannot give; x=13 and x=14 are empty oases (9 with the travel buffer).
         self.slots = [row(2, 10, 0), row(2, 12, 1, active=False), row(2, 13, 2, active=False), row(2, 14, 3, active=False)]
         self.oasis_by_xy = {
             (12, 0): {"status": "ok", "animals": {"bear": 10}},
             (13, 0): {"status": "ok", "animals": {}},
             (14, 0): {"status": "ok", "animals": {}},
         }
-        self.home = {"t4": 25, "t5": 300, "t6": 300}
+        self.home = {"t4": 40, "t5": 300, "t6": 300}
         self.honest_clear()
         self.run_round(state={"planned_at": {"500": NOW - 2000}})
         decided = {x: dec for x, dec in self.calls["clear"]}

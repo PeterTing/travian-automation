@@ -1711,11 +1711,12 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                             farm_troops=slot.get("troops") or {},
                             smithy_levels=smithy_levels,
                             travel_s=travel_s,
+                            oasis_type=oasis_info.get("oasis_type"),
                         )
                         action_tag = "over_cap" if sim["over_cap"] else "send"
                         print(
                             f"farm clear sim village={village_key} {farm_list.get('name')} {slot['x']}|{slot['y']} "
-                            f"mode={sim.get('mode')} animals={sim['animals']} buffered={sim.get('buffered_animals')} "
+                            f"mode={sim.get('mode')} oasis_type={sim.get('oasis_type')} animals={sim['animals']} buffered={sim.get('buffered_animals')} "
                             f"travel_s={int(travel_s) if travel_s else 0} smithy={smithy_levels} "
                             f"farm_troops={sim.get('farm_troops')} min_n={sim['min_n']} "
                             f"count={sim['count']} surv_at_min={sim.get('surv_at_min')} cap={cap_text} action={action_tag}",
@@ -1769,11 +1770,12 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                             farm_troops=slot.get("troops") or {},
                             smithy_levels=slevels,
                             travel_s=travel_s2,
+                            oasis_type=oinfo.get("oasis_type"),
                         )
                         action_tag2 = "over_cap" if sim2["over_cap"] else "send"
                         print(
                             f"farm clear sim village={village_key} {farm_list.get('name')} {slot['x']}|{slot['y']} "
-                            f"mode={sim2.get('mode')} animals={sim2['animals']} buffered={sim2.get('buffered_animals')} "
+                            f"mode={sim2.get('mode')} oasis_type={sim2.get('oasis_type')} animals={sim2['animals']} buffered={sim2.get('buffered_animals')} "
                             f"travel_s={int(travel_s2) if travel_s2 else 0} smithy={slevels} "
                             f"farm_troops={sim2.get('farm_troops')} min_n={sim2['min_n']} "
                             f"count={sim2['count']} surv_at_min={sim2.get('surv_at_min')} cap={cap_text} action={action_tag2}",

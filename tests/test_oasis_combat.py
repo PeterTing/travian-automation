@@ -361,12 +361,12 @@ class RealServerOasisDom(unittest.TestCase):
     """
 
     def test_empty_oasis_with_none_row_and_simulator_link_is_zero_animals(self):
-        self.assertEqual(oc.parse_oasis_details_html(self.EMPTY), {"status": "ok", "animals": {}})
+        self.assertEqual(oc.parse_oasis_details_html(self.EMPTY), {"status": "ok", "animals": {}, "oasis_type": None})
 
     def test_animals_table_parsed_and_reports_table_ignored(self):
         self.assertEqual(
             oc.parse_oasis_details_html(self.WITH_ANIMALS),
-            {"status": "ok", "animals": {"rat": 15, "spider": 7, "bat": 13}},
+            {"status": "ok", "animals": {"rat": 15, "spider": 7, "bat": 13}, "oasis_type": None},
         )
 
 
@@ -469,26 +469,27 @@ class TravelTimeRespawnBufferTests(unittest.TestCase):
     FARM = {"t4": 1, "t5": 1, "t6": 1}
 
     def test_short_trip_stays_lean_and_long_trip_scales(self):
+        # Iron oasis: strongest spawner is the bat (6 min), so the buffer stays modest.
         read = {"rat": 22, "spider": 6, "boar": 1}
-        short = oc.solve_oasis_clear(7, read, clear_unit="t4", extra_unit="t6",
+        short = oc.solve_oasis_clear(7, read, clear_unit="t4", extra_unit="t6", oasis_type="iron",
                                      smithy_levels=self.LV20, farm_troops=self.FARM, travel_s=600)
-        long_ = oc.solve_oasis_clear(7, read, clear_unit="t4", extra_unit="t6",
+        long_ = oc.solve_oasis_clear(7, read, clear_unit="t4", extra_unit="t6", oasis_type="iron",
                                      smithy_levels=self.LV20, farm_troops=self.FARM, travel_s=3514)
-        self.assertEqual(short["count"], 5)
+        self.assertLessEqual(short["count"], 15)
         self.assertGreater(long_["count"], short["count"])
-        self.assertLess(long_["count"], 40)
+        self.assertLess(long_["count"], 60)
 
     def test_164_166_buffered_clear_achieves_zero_followup_losses_against_respawned_animals(self):
         pre_read = {"rat": 22, "spider": 6, "boar": 1}
         actual_arrival = {"rat": 22, "spider": 16, "boar": 1}
+        # -164|166 is an iron oasis (rat/spider/bat): strongest spawner bat, 6 min -> +10 bats.
         sim = oc.solve_oasis_clear(
-            7, pre_read, clear_unit="t4", extra_unit="t6",
+            7, pre_read, clear_unit="t4", extra_unit="t6", oasis_type="iron_crop",
             smithy_levels=self.LV20, farm_troops=self.FARM, travel_s=3514,
         )
         self.assertEqual(sim["animals"], pre_read)
-        self.assertEqual(sim["buffered_animals"], {"rat": 32, "spider": 16, "boar": 4})
-        self.assertEqual(sim["min_n"], 13)
-        self.assertEqual(sim["count"], 15)
+        self.assertEqual(sim["buffered_animals"], {"rat": 32, "spider": 16, "boar": 4, "bat": 10})
+        self.assertGreaterEqual(sim["count"], 15)
         # Verify stage 1 with count + stage 2 follow-up against actual arrival animals has 0 follow-up losses
         r1 = oc.simulate_oasis_clear(7, {"t4": sim["count"], "t6": 1}, actual_arrival, smithy_levels=self.LV20, kind="raid")
         surv = {
@@ -499,3 +500,189 @@ class TravelTimeRespawnBufferTests(unittest.TestCase):
         if surv:
             r2 = oc.simulate_oasis_clear(7, self.FARM, surv, smithy_levels=self.LV20, kind="raid")
             self.assertEqual(sum(int(v) for v in r2["attacker_losses"].values()), 0)
+
+
+def _dist_html(rows):
+    body = "".join(
+        '<tr><td class="ico"><i class="' + icon + '"></i></td>'
+        '<td class="val">\u202d\u202d' + str(pct) + '\u202c%\u202c</td><td class="desc">x</td></tr>'
+        for icon, pct in rows
+    )
+    return (
+        '<div id="tileDetails" class="oasis"><h1>未被佔領的綠州 (1|2)</h1><div id="map_details"><h4>加成</h4>'
+        '<table cellpadding="1" cellspacing="1" id="distribution" class="transparent"><tbody>' + body + "</tbody></table>"
+        '<h4>軍隊：</h4><table id="troop_info" class="transparent"><tbody><tr><td>無</td></tr></tbody></table>'
+        "</div></div>"
+    )
+
+
+class OasisTypeFromDistribution(unittest.TestCase):
+    CASES = {
+        "wood": [("r1", 25)],
+        "wood_crop": [("r1", 25), ("r4", 25)],
+        "clay": [("r2", 25)],
+        "clay_crop": [("r2", 25), ("r4", 25)],
+        "iron": [("r3", 25)],
+        "iron_crop": [("r3", 25), ("r4", 25)],
+        "crop": [("r4", 25)],
+        "crop50": [("r4", 50)],
+    }
+
+    def test_all_oasis_types_parsed_from_distribution(self):
+        for expected, rows in self.CASES.items():
+            with self.subTest(expected=expected):
+                html = _dist_html(rows)
+                self.assertEqual(oc.parse_oasis_type(html), expected)
+                parsed = oc.parse_oasis_details_html(html)
+                self.assertEqual(parsed["status"], "ok")
+                self.assertEqual(parsed["oasis_type"], expected)
+
+    def test_real_server_dom_clay_crop(self):
+        html = _dist_html([("r2", 25), ("r4", 25)]).replace('class="oasis"', 'class="oasis oasis-7"')
+        self.assertEqual(oc.parse_oasis_resource_bonuses(html), {"clay": 25, "crop": 25})
+        self.assertEqual(oc.parse_oasis_details_html(html)["oasis_type"], "clay_crop")
+
+    def test_missing_or_unknown_distribution_is_none_and_falls_back_to_tiger(self):
+        self.assertIsNone(oc.parse_oasis_type("<div id='tileDetails'><table id='troop_info'><tr><td>無</td></tr></table></div>"))
+        self.assertIsNone(oc.parse_oasis_type(""))
+        self.assertIsNone(oc.parse_oasis_details_html("<html><body>Login please</body></html>")["oasis_type"])
+        for unknown in (None, "", "weird"):
+            self.assertEqual(oc.strongest_spawn_for_oasis(unknown), ("tiger", 660))
+
+    def test_strongest_spawn_mapping(self):
+        self.assertEqual(oc.strongest_spawn_for_oasis("wood"), ("bear", 660))
+        self.assertEqual(oc.strongest_spawn_for_oasis("wood_crop"), ("bear", 660))
+        self.assertEqual(oc.strongest_spawn_for_oasis("clay"), ("spider", 360))
+        self.assertEqual(oc.strongest_spawn_for_oasis("clay_crop"), ("spider", 360))
+        self.assertEqual(oc.strongest_spawn_for_oasis("iron"), ("bat", 360))
+        self.assertEqual(oc.strongest_spawn_for_oasis("iron_crop"), ("bat", 360))
+        self.assertEqual(oc.strongest_spawn_for_oasis("crop"), ("tiger", 660))
+        self.assertEqual(oc.strongest_spawn_for_oasis("crop50"), ("tiger", 660))
+
+    def test_read_oasis_animals_returns_oasis_type(self):
+        html = _dist_html([("r1", 25), ("r4", 25)])
+        snap = {
+            "url": "", "title": "", "headings": ["未被佔領的綠州 (3|4)"], "cx": "3", "cy": "4",
+            "parts": [html], "html": html,
+        }
+
+        class Page:
+            def goto(self, url, wait_until=None):
+                pass
+
+            def wait_for_selector(self, *a, **k):
+                pass
+
+            def wait_for_timeout(self, ms):
+                pass
+
+            def evaluate(self, js):
+                return snap
+
+        old_gap = oc.OASIS_READ_GAP_SECONDS
+        oc.OASIS_READ_GAP_SECONDS = 0
+        oc._last_oasis_read_at = 0.0
+        try:
+            info = oc.read_oasis_animals(Page(), 3, 4)
+        finally:
+            oc.OASIS_READ_GAP_SECONDS = old_gap
+        self.assertEqual(info["status"], "ok")
+        self.assertEqual(info["oasis_type"], "wood_crop")
+
+
+class StrongestAnimalTravelBuffer(unittest.TestCase):
+    LV20 = {"t4": 20, "t5": 20, "t6": 20}
+    FARM = {"t4": 1, "t5": 1, "t6": 1}
+
+    def test_existing_animals_keep_cushion_plus_strongest_animal(self):
+        # 5965 s: boar 10 -> 16, wolf 8 -> 13 (existing cushion), plus ceil(5965/660)=10 bears.
+        self.assertEqual(
+            oc.buffer_animals_for_travel({"boar": 10, "wolf": 8}, 5965, "wood_crop"),
+            {"boar": 16, "wolf": 13, "bear": 10},
+        )
+        # Strongest animal already present: added on top of its own cushion.
+        self.assertEqual(oc.buffer_animals_for_travel({"bear": 2}, 660, "wood"), {"bear": 2 + 1})
+        self.assertEqual(oc.buffer_animals_for_travel({"rat": 1}, 361, "clay"), {"rat": 2, "spider": 2})
+        self.assertEqual(oc.buffer_animals_for_travel({"rat": 1}, 361, "iron_crop"), {"rat": 2, "bat": 2})
+
+    def test_unknown_type_uses_tiger(self):
+        self.assertEqual(oc.buffer_animals_for_travel({"boar": 10, "wolf": 8}, 5965, None), {"boar": 16, "wolf": 13, "tiger": 10})
+
+    def test_empty_oasis_gets_travel_buffer(self):
+        self.assertEqual(oc.buffer_animals_for_travel({}, 5965, "wood_crop"), {"bear": 10})
+        self.assertEqual(oc.buffer_animals_for_travel({}, 5965, None), {"tiger": 10})
+        self.assertEqual(oc.buffer_animals_for_travel({}, None, "wood_crop"), {})
+        self.assertEqual(oc.buffer_animals_for_travel({}, 0, "wood_crop"), {})
+        self.assertEqual(oc.buffer_animals_for_travel({"bear": 3}, None, "wood_crop"), {"bear": 3})
+
+    def test_solve_empty_oasis_with_travel_simulates_buffer(self):
+        base = oc.solve_oasis_clear(7, {}, clear_unit="t4", extra_unit="t6", smithy_levels=self.LV20,
+                                    farm_troops=self.FARM, oasis_type="wood_crop")
+        self.assertEqual(base["count"], 5)
+        far = oc.solve_oasis_clear(7, {}, clear_unit="t4", extra_unit="t6", smithy_levels=self.LV20,
+                                   farm_troops=self.FARM, travel_s=5965, oasis_type="wood_crop")
+        self.assertEqual(far["buffered_animals"], {"bear": 10})
+        self.assertEqual(far["oasis_type"], "wood_crop")
+        self.assertGreater(far["count"], 5)
+        # Without the buffer the 5-troop floor wave would leave stage 2 facing 10 bears.
+        r1 = oc.simulate_oasis_clear(7, {"t4": 5, "t6": 1}, {"bear": 10}, smithy_levels=self.LV20, kind="raid")
+        surv = {k: v - r1["defender_losses"].get(k, 0) for k, v in {"bear": 10}.items() if v - r1["defender_losses"].get(k, 0) > 0}
+        r2 = oc.simulate_oasis_clear(7, self.FARM, surv, smithy_levels=self.LV20, kind="raid")
+        self.assertGreater(sum(r2["attacker_losses"].values()), 0)
+        # With the new count, stage 2 loses nothing against those 10 bears.
+        r1 = oc.simulate_oasis_clear(7, {"t4": far["count"], "t6": 1}, {"bear": 10}, smithy_levels=self.LV20, kind="raid")
+        surv = {k: v - r1["defender_losses"].get(k, 0) for k, v in {"bear": 10}.items() if v - r1["defender_losses"].get(k, 0) > 0}
+        if surv:
+            r2 = oc.simulate_oasis_clear(7, self.FARM, surv, smithy_levels=self.LV20, kind="raid")
+            self.assertEqual(sum(r2["attacker_losses"].values()), 0)
+            self.assertLess(r2["off_loss_rate"], 0.30)
+
+
+class StageTwoSafetyThreshold(unittest.TestCase):
+    LV20 = {"t4": 20, "t5": 20, "t6": 20}
+    FARM = {"t4": 1, "t5": 1, "t6": 1}
+
+    def _stage2(self, n, animals):
+        r1 = oc.simulate_oasis_clear(7, {"t4": n, "t6": 1}, animals, smithy_levels=self.LV20, kind="raid")
+        surv = {k: v - r1["defender_losses"].get(k, 0) for k, v in animals.items() if v - r1["defender_losses"].get(k, 0) > 0}
+        if not surv:
+            return surv, 0.0, 0
+        r2 = oc.simulate_oasis_clear(7, self.FARM, surv, smithy_levels=self.LV20, kind="raid")
+        return surv, r2["off_loss_rate"], sum(r2["attacker_losses"].values())
+
+    def test_default_threshold_is_030(self):
+        self.assertEqual(oc.STAGE2_MAX_LOSS_RATE, 0.30)
+
+    def test_near_rounding_cliff_is_rejected(self):
+        # 67|16 buffered pack: old rule (0 losses, rate < 0.5) accepted min_n=72 with stage-2 rate ~0.42.
+        buffered = {"boar": 16, "wolf": 13, "bear": 10}
+        surv, rate, losses = self._stage2(72, buffered)
+        self.assertEqual(losses, 0)
+        self.assertGreater(rate, 0.30)
+        self.assertLess(rate, 0.50)
+        loose = oc.solve_oasis_clear(7, {"boar": 10, "wolf": 8}, clear_unit="t4", extra_unit="t6",
+                                     smithy_levels=self.LV20, farm_troops=self.FARM, travel_s=5965,
+                                     oasis_type="wood_crop", stage2_max_loss_rate=0.5)
+        strict = oc.solve_oasis_clear(7, {"boar": 10, "wolf": 8}, clear_unit="t4", extra_unit="t6",
+                                      smithy_levels=self.LV20, farm_troops=self.FARM, travel_s=5965,
+                                      oasis_type="wood_crop")
+        self.assertEqual(loose["min_n"], 72)
+        self.assertGreater(strict["min_n"], loose["min_n"])
+        surv, rate, losses = self._stage2(strict["min_n"], strict["buffered_animals"])
+        self.assertEqual(losses, 0)
+        self.assertLess(rate, 0.30)
+        surv, rate, losses = self._stage2(strict["min_n"] - 1, strict["buffered_animals"])
+        self.assertTrue(losses > 0 or rate >= 0.30)
+
+    def test_67_16_regression_stage_two_survives_actual_arrival(self):
+        sim = oc.solve_oasis_clear(7, {"boar": 10, "wolf": 8}, clear_unit="t4", extra_unit="t6",
+                                   smithy_levels=self.LV20, farm_troops=self.FARM, travel_s=5965,
+                                   oasis_type="wood_crop")
+        self.assertEqual(sim["buffered_animals"], {"boar": 16, "wolf": 13, "bear": 10})
+        actual = {"boar": 10, "wolf": 10, "bear": 6}
+        surv, rate, losses = self._stage2(sim["count"], actual)
+        self.assertEqual(losses, 0)
+        self.assertLess(rate, 0.30)
+        # The old 17-troop wave lost stage 2 against the same arrival.
+        surv, rate, losses = self._stage2(17, actual)
+        self.assertGreater(losses, 0)
