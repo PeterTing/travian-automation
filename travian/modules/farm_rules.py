@@ -38,7 +38,7 @@ GRACE_SLACK_SECONDS = 90
 # The follow-up wave must land at least this long after the clearing wave.
 FOLLOW_MARGIN_SECONDS = 30
 GRACE_MAX_SECONDS = 3 * 3600
-REOPEN_HEADROOM = 0.05
+REOPEN_HEADROOM = 0.03
 PLAN_INTERVAL_SECONDS = 20 * 60
 NOTE_KEEP_SECONDS = 7 * 24 * 3600
 ROW_SENDS_KEEP_SECONDS = 6 * 3600
@@ -988,7 +988,7 @@ def plan_village(
     rows: open rows and candidate rows in list order, then row order. Owned troops
     are estimated as home + the waves of every open row that are on the road.
     Rows are added in order until one does not fit; that row and every row after it
-    are over the limit and all of them close at once. Candidate rows need a 5% margin
+    are over the limit and all of them close at once. Candidate rows need a 3% margin
     so a row is not opened and closed again on small changes; open_limit=0 opens none.
     There is no per-round cap: every off row that fits the troops with the margin opens (open_limit=None).
     """

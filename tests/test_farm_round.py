@@ -884,7 +884,7 @@ class ZeroOpenOasisAutoOpenTests(DynamicOasisClearing):
             {"id": 707, "name": "oasis-2", "village_id": 500, "order": 1},
         ]
         # distance=3 => trip~1543s => waves=3 per row (need 3 of each unit per row).
-        # With 5% margin, home t5=10 => 9.5 usable => fits 3 rows total (need 9), not 4 (need 12).
+        # With 3% margin, home t5=10 => 9.7 usable => fits 3 rows total (need 9), not 4 (need 12).
         self.slots = [
             row(483, 10, 0, active=True),
             row(483, 11, 1, active=False),

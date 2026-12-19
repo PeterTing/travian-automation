@@ -261,6 +261,15 @@ class TroopPlan(unittest.TestCase):
         roomy = rules.plan_village(rows, 7, {"t4": 12, "t5": 12, "t6": 12})
         self.assertEqual([item["x"] for item in roomy["open"]], [1])
 
+    def test_reopen_margin_is_three_percent(self):
+        self.assertEqual(rules.REOPEN_HEADROOM, 0.03)
+        # All rows off, distance 1.0 => 1 wave, need 1 t5 per row.
+        # Home 100 t5: 3% margin => 97 usable => 97 rows (5% would give only 95).
+        rows = [slot(list_id=1, x=i, y=0, order=i, active=False, troops={"t5": 1}, distance=1.0) for i in range(110)]
+        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 100})["open"]), 97)
+        # Home 98 t5: 3% margin => 95.06 usable => 95 rows (5% would give 93).
+        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 98})["open"]), 95)
+
     def test_no_reopen_while_closing(self):
         rows = self.rows([True, True, True, False])
         plan = rules.plan_village(rows, 7, {"t4": 0, "t5": 0, "t6": 0})
