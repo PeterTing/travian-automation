@@ -396,21 +396,21 @@ def _add_slot_to_managed_list_ui(
     unit_inp = dlg.locator(f'input[name="{unit_key}"]')
     if unit_inp.count() > 0:
         _set_input(unit_inp.first, str(max(1, int(troops or 1))))
-    active_cb = dlg.locator('input[type="checkbox"][name="isActive"]')
-    if active_cb.count() > 0:
-        if active:
-            active_cb.first.check()
-        else:
-            active_cb.first.uncheck()
     if not _click_locator(save_btn.first):
         page.keyboard.press("Escape")
         return False
     page.wait_for_timeout(700)
     if not active:
         try:
-            from travian.modules.farm_list import deactivate_slot, fill_missing_rows, list_farm_lists
+            from travian.modules.farm_list import (
+                deactivate_slot,
+                fill_missing_rows,
+                list_farm_lists,
+                open_farm_lists,
+            )
             from travian.modules.patrol import red_sword_slots
 
+            open_farm_lists(page, fresh=True)
             fls = [f for f in list_farm_lists(page) if int(f.get("id") or 0) == int(list_id)]
             cur_slots = fill_missing_rows(page, fls, red_sword_slots(page))
             for sl in cur_slots:
@@ -462,7 +462,7 @@ def apply_tiered_sync_plan(
     if dry_run or page is None:
         return summary
 
-    from travian.modules.farm_list import deactivate_slot, list_farm_lists, open_farm_lists
+    from travian.modules.farm_list import activate_slot, deactivate_slot, list_farm_lists, open_farm_lists
 
     existing_coords = global_existing_coords if global_existing_coords is not None else set()
     open_farm_lists(page, fresh=True)
@@ -562,11 +562,25 @@ def apply_tiered_sync_plan(
             if lid is None or sid is None:
                 continue
             try:
-                deactivate_slot(page, lid, sid)
-                summary["deactivated"] += 1
-                applied += 1
+                res = deactivate_slot(page, lid, sid)
+                if res:
+                    summary["deactivated"] += 1
+                    applied += 1
+                else:
+                    summary["errors"].append(f"deactivate:{act.to_list}:{act.x}|{act.y}:failed")
             except Exception as exc:
                 summary["errors"].append(f"deactivate:{act.to_list}:{act.x}|{act.y}:{exc}")
+        elif act.action == "update_troops" and act.active:
+            lid = list_id_by_name.get(act.to_list)
+            sid = slot_id_by_key.get((act.to_list, act.x, act.y))
+            if lid is None or sid is None:
+                continue
+            try:
+                if activate_slot(page, lid, sid):
+                    summary["activated"] = int(summary.get("activated", 0)) + 1
+                    applied += 1
+            except Exception as exc:
+                summary["errors"].append(f"activate:{act.to_list}:{act.x}|{act.y}:{exc}")
 
     return summary
 
