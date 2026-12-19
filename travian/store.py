@@ -56,6 +56,32 @@ DEFAULTS = {
             "interval_max": 900,
         },
     },
+    "params": {
+        "farm": {
+            "send_earliest_sec": 600,
+            "send_latest_sec": 640,
+            "send_hard_sec": 650,
+            "reopen_headroom": 0.015,
+            "clear_steady_margin": 0.0,
+            "stage2_max_loss_rate": 0.30,
+        },
+        "dead_farm": {
+            "enabled": False,
+            "inactive_days": 3,
+            "max_distance": 100.0,
+            "min_population": 10,
+            "max_population": 0,
+            "excluded_alliances": "",
+            "excluded_players": "",
+            "pending_list_name": "auto-dead-pending",
+            "failed_list_name": "auto-dead-failed",
+            "rescout_cooldown_hours": 24.0,
+            "min_efficiency_ratio": 1.05,
+            "efficiency_buckets": "1-10,10-20,20+",
+            "haul_window_hours": 24.0,
+            "map_radius": 200,
+        },
+    },
     "notifications": {},
     "clocks": {},
     "conditions": {},
@@ -128,6 +154,14 @@ def _merge(saved: dict) -> dict:
             base_patrol["failed"] = dict(base_patrol.get("failed") or {})
             current["patrol"] = base_patrol
         data["automations"][name] = current
+    saved_params = saved.get("params") or {}
+    if isinstance(saved_params, dict):
+        for section, defaults in DEFAULTS["params"].items():
+            merged_section = dict(defaults)
+            saved_section = saved_params.get(section)
+            if isinstance(saved_section, dict):
+                merged_section.update(saved_section)
+            data["params"][section] = merged_section
     data["notifications"] = {
         str(chat_id): {**EMPTY_FLAGS, **(flags or {})}
         for chat_id, flags in (saved.get("notifications") or {}).items()

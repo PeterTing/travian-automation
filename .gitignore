@@ -15,3 +15,5 @@ after-login.yml
 .pytest_cache/
 .mypy_cache/
 traviantools
+# Dead-farm local SQLite DB
+data/*.sqlite3*

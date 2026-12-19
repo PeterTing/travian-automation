@@ -5,6 +5,7 @@ from travian.functions.adventure import resolve_command as adventure_command
 from travian.functions.buildings import category_menu, resolve_command as buildings_command
 from travian.functions.training import resolve_command as training_command
 from travian.keyboard import button, with_home
+from travian.modules.runtime_config import handle_params_callback
 from travian.store import flags, load, update
 
 NOTIFY_FLAGS = (
@@ -38,6 +39,7 @@ def settings_menu() -> dict:
             [
                 [button("Notifications", "m:notify")],
                 [button("Automations", "m:auto")],
+                [button("Parameters", "m:params")],
             ]
         ),
     }
@@ -88,6 +90,10 @@ def on_callback(data: str, session: dict, chat_id) -> dict:
         return notify_menu(chat_id)
     if data == "m:auto":
         return automations_menu()
+    if data == "m:params" or data.startswith("cfg:"):
+        outcome = handle_params_callback(data)
+        if outcome is not None:
+            return outcome
     if data.startswith("n:"):
         _, key, value = data.split(":")
         if key in {item[0] for item in NOTIFY_FLAGS}:

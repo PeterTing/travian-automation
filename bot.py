@@ -13,6 +13,7 @@ from travian.functions import FUNCTIONS
 from travian.inflight import Inflight
 from travian.keyboard import with_home
 from travian.menu import home_menu, on_callback
+from travian.modules.runtime_config import handle_config_command
 from travian.modules.farm_send import LANE, send_loop
 from travian.modules.login import login
 from travian.modules.telegram import answer_callback, delete_message, edit_message, get_updates, send_message
@@ -243,6 +244,11 @@ def handle_update(tasks, sessions: dict, update: dict) -> None:
             return
         allow_chat(chat_id)
     session = sessions.setdefault(chat_id, {})
+    text = (message.get("text") or "").strip()
+    outcome = handle_config_command(text)
+    if outcome is not None:
+        remember_menu(session, show(chat_id, outcome["text"], outcome.get("buttons")))
+        return
     menu = home_menu()
     remember_menu(session, show(chat_id, menu["text"], menu["buttons"]))
 
