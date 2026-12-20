@@ -500,6 +500,14 @@ def plan_dead_farm_allocations(
         ]
         if owned_opts:
             opts = owned_opts
+        elif any(initial_roster.get(o.source_village_id) for o in opts):
+            # The village owns raiding units, but none of them can raid this target
+            # profitably. Do not fall back to a unit the village does not own: that row
+            # can never be sent and surplus activation then parks it as
+            # "under_surplus" even when the village has thousands of its own troops
+            # (10-Roman-3C (108|90): planned t6 18 while the village owns only t3/t5).
+            unprofitable.append(vid)
+            continue
         chosen: DeadFarmOption | None = None
         for opt in opts:
             avail = remaining.get(opt.source_village_id, {}).get(opt.unit, 0)
@@ -902,3 +910,182 @@ def switch_probes_off_oasis_units(
             new_probes.append(alt)
         plans[vid] = replace(plan, probe_allocations=new_probes)
     return changes
+
+
+def rebalance_surplus_blocked_allocations(
+    plans: dict[int, PerVillagePlan],
+    villages: list[VillageSupply],
+    targets_by_vid: dict[int, dict],
+    budgets: dict[int, dict[str, int]],
+    current_active: dict[int, dict[int, bool]],
+    *,
+    holders: dict[int, int] | None = None,
+    raid_metrics_by_vid: dict[int, RaidMetrics] | None = None,
+    probe_min_raids: int = 2,
+    min_efficiency_ratio: float = 1.05,
+    world_speed: float = 1.0,
+    troop_speed_multiplier: float = 1.0,
+    wave_interval_minutes: float = 60.0,
+    max_expected_loss: float = DEFAULT_MAX_EXPECTED_LOSS,
+    map_radius: int = 200,
+    max_probe_wave_troops: int = 50,
+    max_wave_troops: int = 100,
+) -> tuple[dict[int, PerVillagePlan], list[tuple[int, int, int, str, int]]]:
+    """Move qualified dead farms the nearest raider cannot staff to a raider that can.
+
+    Targets are assigned to their nearest enabled raider. When that village's surplus
+    (home troops minus the oasis burst reserve) cannot cover a qualified row, the row
+    stays inactive there even if another enabled raider has thousands of idle troops.
+    Such rows (never one that is active on its current village) are moved to the closest
+    other enabled raider whose own surplus covers a profitable option with a unit that
+    village owns. Returns the updated plans and
+    (target_village_id, from_village_id, to_village_id, unit, troops) moves.
+    """
+    from dataclasses import replace
+
+    metrics_map = raid_metrics_by_vid or {}
+    by_vid = {int(v.village_id): v for v in villages}
+    left: dict[int, dict[str, int]] = {
+        int(vid): {str(u): max(0, int(c or 0)) for u, c in (b or {}).items()}
+        for vid, b in budgets.items()
+    }
+    probes: dict[int, list[DeadFarmOption]] = {vid: list(p.probe_allocations) for vid, p in plans.items()}
+    tiered: dict[int, list[DeadFarmOption]] = {vid: list(p.tiered_allocations) for vid, p in plans.items()}
+
+    def owned_units(v: VillageSupply) -> set[str]:
+        counts: dict[str, int] = {}
+        for src in (v.available_troops or {}, getattr(v, "roster_troops", None) or {}):
+            for u, c in src.items():
+                counts[str(u)] = max(counts.get(str(u), 0), int(c or 0))
+        return {u for u, c in counts.items() if c > 0 and is_raiding_unit(v.tribe, u)}
+
+    # Source village keeps rows that fit its surplus: active rows first, then smallest.
+    blocked: list[tuple[int, DeadFarmOption, str]] = []
+    for vid in plans:
+        rows = [(o, "probe") for o in probes[vid]] + [(o, "tier") for o in tiered[vid]]
+        act = current_active.get(int(vid), {})
+        rows.sort(key=lambda r: (
+            0 if act.get(int(r[0].target_village_id)) else 1,
+            int(r[0].wave_troops or 0),
+            int(r[0].target_village_id),
+        ))
+        budget = left.get(int(vid))
+        for opt, stage in rows:
+            unit = str(opt.unit)
+            need = max(1, int(opt.wave_troops or 0))
+            if budget is not None and budget.get(unit, 0) >= need:
+                budget[unit] -= need
+                continue
+            if act.get(int(opt.target_village_id)):
+                continue
+            blocked.append((int(vid), opt, stage))
+
+    moves: list[tuple[int, int, int, str, int]] = []
+    holder_map = {int(k): int(v) for k, v in (holders or {}).items()}
+
+    def _place(opt_target: int, src_vid: int, dest_vid: int, stage_name: str, alt: DeadFarmOption) -> None:
+        if stage_name == "probe":
+            probes[src_vid] = [o for o in probes[src_vid] if o.target_village_id != opt_target]
+            probes[dest_vid].append(alt)
+        else:
+            tiered[src_vid] = [o for o in tiered[src_vid] if o.target_village_id != opt_target]
+            tiered[dest_vid].append(alt)
+
+    def _best_owned(dest: VillageSupply, target: dict, stage_name: str, budget: dict[str, int]) -> DeadFarmOption | None:
+        best: DeadFarmOption | None = None
+        for unit in sorted(owned_units(dest)):
+            alt = evaluate_village_unit_option(
+                target,
+                dest,
+                unit,
+                raid_metrics=metrics_map.get(int(target["village_id"])),
+                min_efficiency_ratio=min_efficiency_ratio,
+                world_speed=world_speed,
+                troop_speed_multiplier=troop_speed_multiplier,
+                wave_interval_minutes=wave_interval_minutes,
+                max_expected_loss=max_expected_loss,
+                map_radius=map_radius,
+                min_history_raids=probe_min_raids,
+                max_wave_troops=max_probe_wave_troops if stage_name == "probe" else max_wave_troops,
+            )
+            if alt is None or budget.get(unit, 0) < max(1, int(alt.wave_troops or 0)):
+                continue
+            if best is None or (alt.net_resources_per_hr, alt.efficiency_ratio) > (
+                best.net_resources_per_hr,
+                best.efficiency_ratio,
+            ):
+                best = alt
+        return best
+
+    # Keep a row on the village that already holds it (from an earlier rebalance) while that
+    # village can still staff it, so rows do not bounce back to a nearest village that cannot.
+    still_blocked: list[tuple[int, DeadFarmOption, str]] = []
+    for src, opt, stage in blocked:
+        holder = holder_map.get(int(opt.target_village_id))
+        target = targets_by_vid.get(int(opt.target_village_id))
+        if holder is None or holder == src or holder not in plans or target is None:
+            still_blocked.append((src, opt, stage))
+            continue
+        budget = left.get(holder)
+        alt = _best_owned(by_vid[holder], target, stage, budget) if budget is not None and holder in by_vid else None
+        if alt is None:
+            still_blocked.append((src, opt, stage))
+            continue
+        budget[str(alt.unit)] -= max(1, int(alt.wave_troops or 0))
+        _place(int(opt.target_village_id), src, holder, stage, alt)
+        moves.append((int(opt.target_village_id), src, holder, str(alt.unit), int(alt.wave_troops)))
+
+    for src, opt, stage in still_blocked:
+        target = targets_by_vid.get(int(opt.target_village_id))
+        if target is None:
+            continue
+        tx, ty = int(target["x"]), int(target["y"])
+        candidates = sorted(
+            (v for v in by_vid.values() if int(v.village_id) != src and int(v.village_id) in plans),
+            key=lambda v: (toroidal_distance(v.x, v.y, tx, ty, map_radius=map_radius), v.village_id),
+        )
+        for dest in candidates:
+            budget = left.get(int(dest.village_id))
+            if budget is None:
+                continue
+            owned = owned_units(dest)
+            best: DeadFarmOption | None = None
+            for unit in sorted(owned):
+                alt = evaluate_village_unit_option(
+                    target,
+                    dest,
+                    unit,
+                    raid_metrics=metrics_map.get(int(opt.target_village_id)),
+                    min_efficiency_ratio=min_efficiency_ratio,
+                    world_speed=world_speed,
+                    troop_speed_multiplier=troop_speed_multiplier,
+                    wave_interval_minutes=wave_interval_minutes,
+                    max_expected_loss=max_expected_loss,
+                    map_radius=map_radius,
+                    min_history_raids=probe_min_raids,
+                    max_wave_troops=max_probe_wave_troops if stage == "probe" else max_wave_troops,
+                )
+                if alt is None or budget.get(unit, 0) < max(1, int(alt.wave_troops or 0)):
+                    continue
+                if best is None or (alt.net_resources_per_hr, alt.efficiency_ratio) > (
+                    best.net_resources_per_hr,
+                    best.efficiency_ratio,
+                ):
+                    best = alt
+            if best is None:
+                continue
+            budget[str(best.unit)] -= max(1, int(best.wave_troops or 0))
+            if stage == "probe":
+                probes[src] = [o for o in probes[src] if o.target_village_id != opt.target_village_id]
+                probes[int(dest.village_id)].append(best)
+            else:
+                tiered[src] = [o for o in tiered[src] if o.target_village_id != opt.target_village_id]
+                tiered[int(dest.village_id)].append(best)
+            moves.append((int(opt.target_village_id), src, int(dest.village_id), str(best.unit), int(best.wave_troops)))
+            break
+
+    out = {
+        vid: replace(p, probe_allocations=probes[vid], tiered_allocations=tiered[vid])
+        for vid, p in plans.items()
+    }
+    return out, moves

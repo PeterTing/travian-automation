@@ -1732,6 +1732,113 @@ def run_dead_farm_cycle(
     except Exception as _exc:
         print(f"dead_farm: probe unit switch skipped {type(_exc).__name__}: {_exc}", flush=True)
 
+    # 3b2. Qualified rows the nearest raider cannot staff from its surplus (after the oasis
+    # reserve) are moved to the closest other enabled raider whose surplus covers them, so
+    # villages with idle troops (02/09/10) raid instead of leaving safe rows paused on 08.
+    rebalanced_coords: set[tuple[int, int]] = set()
+    rebalanced_from: dict[tuple[int, int], int] = {}
+    rebalanced_to: dict[tuple[int, int], int] = {}
+    try:
+        import math as _rb_math
+        from travian.modules.dead_farm_planner import rebalance_surplus_blocked_allocations
+        from travian.modules.dead_farm_map import toroidal_distance as _rb_dist
+        from travian.modules.farm_rules import clear_demand as _rb_demand
+        from travian.modules.farm_send import _list_kind_for_priority as _rb_kind
+
+        if live_slots is not None:
+            _rb_vill = {int(v.village_id): v for v in villages_list}
+            _rb_lists = {str(fl.get("id")): fl for fl in (live_farm_lists or [])}
+            _rb_rows: dict[str, list] = {}
+            for _sl in live_slots or []:
+                _rb_rows.setdefault(str(_sl.get("list_id")), []).append(_sl)
+            _rb_budgets: dict[int, dict[str, int]] = {}
+            for _vid in per_village_plans:
+                _v = _rb_vill.get(int(_vid))
+                if _v is None:
+                    continue
+                _home = {str(u): int(c or 0) for u, c in (_v.available_troops or {}).items()}
+                if not _home:
+                    continue
+                _orows = []
+                for _lid, _rows in _rb_rows.items():
+                    _fl = _rb_lists.get(_lid) or {}
+                    _name = str(_fl.get("name") or "").strip().lower()
+                    if _name.startswith("auto-dead-"):
+                        continue
+                    _sv = _fl.get("village_id")
+                    if _sv is None or int(_sv) != int(_vid):
+                        continue
+                    if "oasis" not in _name and not _name.startswith("brick-iron") and _rb_kind(_fl, _rows) != "oasis":
+                        continue
+                    for _sl in _rows:
+                        if _sl.get("active"):
+                            _row = dict(_sl)
+                            if not _row.get("distance") and _row.get("x") is not None:
+                                _row["distance"] = _rb_dist(_v.x, _v.y, int(_row["x"]), int(_row["y"]), map_radius=map_radius)
+                            _orows.append(_row)
+                _budget = dict(_home)
+                if _orows:
+                    _burst = (_rb_demand(_v.tribe, _orows, [], None).get("burst") or {})
+                    for _u, _b in _burst.items():
+                        _budget[str(_u)] = max(0, int(_home.get(str(_u), 0) or 0) - _rb_math.ceil(int(_b or 0) * 1.10))
+                _rb_budgets[int(_vid)] = _budget
+            _rb_active: dict[int, dict[int, bool]] = {}
+            for _vid, _slots in (effective_slots_by_village or {}).items():
+                for _tvid, _meta in (_slots or {}).items():
+                    _ln = str(_meta.get("list_name") or "").lower()
+                    if _ln.startswith("auto-dead-") and _ln not in (pending_list_name.lower(), failed_list_name.lower()):
+                        prev = (_rb_active.get(int(_vid)) or {}).get(int(_tvid), False)
+                        _rb_active.setdefault(int(_vid), {})[int(_tvid)] = bool(_meta.get("active")) or prev
+            _rb_targets = {int(t["village_id"]): t for t in all_targets}
+            _rb_holders: dict[int, int] = {}
+            _rb_holder_active: dict[int, bool] = {}
+            for _vid, _slots in (effective_slots_by_village or {}).items():
+                for _tvid, _meta in (_slots or {}).items():
+                    _ln = str(_meta.get("list_name") or "").lower()
+                    if not _ln.startswith("auto-dead-") or _ln in (pending_list_name.lower(), failed_list_name.lower()):
+                        continue
+                    _is_act = bool(_meta.get("active"))
+                    if int(_tvid) not in _rb_holders or (_is_act and not _rb_holder_active.get(int(_tvid))):
+                        _rb_holders[int(_tvid)] = int(_vid)
+                        _rb_holder_active[int(_tvid)] = _is_act
+            per_village_plans, _rb_moves = rebalance_surplus_blocked_allocations(
+                per_village_plans,
+                villages_list,
+                _rb_targets,
+                _rb_budgets,
+                _rb_active,
+                holders=_rb_holders,
+                raid_metrics_by_vid=metrics_by_vid,
+                probe_min_raids=probe_min_raids,
+                min_efficiency_ratio=min_eff,
+                world_speed=float(get_param(config, "dead_farm.world_speed")),
+                troop_speed_multiplier=float(get_param(config, "dead_farm.troop_speed_multiplier")),
+                wave_interval_minutes=float(get_param(config, "dead_farm.wave_interval_minutes")),
+                max_expected_loss=float(get_param(config, "dead_farm.max_zero_loss_rate")),
+                map_radius=map_radius,
+                max_probe_wave_troops=max_probe_wave,
+                max_wave_troops=max_wave,
+            )
+            for _tvid, _src, _dst, _u, _n in _rb_moves:
+                _t = _rb_targets.get(int(_tvid))
+                if _t is None:
+                    continue
+                _c = (int(_t["x"]), int(_t["y"]))
+                rebalanced_coords.add(_c)
+                rebalanced_from[_c] = int(_src)
+                rebalanced_to[_c] = int(_dst)
+            if _rb_moves:
+                print(
+                    "dead_farm: surplus rebalance "
+                    + " ".join(
+                        "%s|%s:%s->%s:%s%s" % (_rb_targets[t]["x"], _rb_targets[t]["y"], a, b, u, n)
+                        for t, a, b, u, n in _rb_moves
+                    ),
+                    flush=True,
+                )
+    except Exception as _exc:
+        print(f"dead_farm: surplus rebalance skipped {type(_exc).__name__}: {_exc}", flush=True)
+
     sync_plans: dict[int, TieredSyncPlan] = {}
     for vid, vplan in per_village_plans.items():
         ft_opts = fast_track_by_raider.get(vid, [])
@@ -1748,6 +1855,10 @@ def run_dead_farm_cycle(
         for ovid, ocoords in managed_by_vid.items():
             if ovid != vid:
                 other_managed.update(ocoords)
+        # Rows moved here by surplus rebalance may still sit (inactive) on their old village.
+        other_managed -= {c for c in rebalanced_coords if rebalanced_to.get(c) == vid}
+        # Rows moved away from this village must not be planned back onto it.
+        moved_away = {c for c in rebalanced_coords if rebalanced_from.get(c) == vid}
         sync_plans[vid] = build_tiered_sync_plan(
             db,
             server,
@@ -1763,7 +1874,7 @@ def run_dead_farm_cycle(
             probe_list_name=probe_list_name,
             failed_list_name=failed_list_name,
             target_village_ids=relevant_ids,
-            excluded_coords=external_coords | other_managed,
+            excluded_coords=external_coords | other_managed | moved_away,
             trust_live_slots=(live_slots_by_village is not None),
             excluded_village_ids=excluded_vids,
         )
@@ -1851,7 +1962,15 @@ def run_dead_farm_cycle(
                 splan,
                 farm_lists=live_farm_lists,
                 slots=live_slots,
-                global_existing_coords=all_existing_coords,
+                global_existing_coords=(
+                    all_existing_coords
+                    - {
+                        c for c in rebalanced_coords
+                        if rebalanced_to.get(c) == vid
+                        and c not in external_coords
+                        and c not in managed_by_vid.get(vid, set())
+                    }
+                ),
                 dry_run=effective_dry_run,
                 max_actions=40,
             )
