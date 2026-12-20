@@ -495,7 +495,11 @@ def clear_demand(
     if oasis_total_wave:
         for key, total_w in oasis_total_wave.items():
             max_l = max((bag.get(key, 0) for bag in oasis_by_list.values()), default=0)
-            burst[key] = min(total_w, max(20, math.ceil(max_l * 0.65)))
+            # The open oasis rows of a village send together as one batch (live 07-1C
+            # oasis-wood-crop: 86 rows at 19:38:14), so the next send needs every open row's
+            # troops, not a 65% share. With 65% the 19:42 clearing wave left only ~102 t4 home
+            # against a reserve of 68, and the oasis batch went partial and late.
+            burst[key] = total_w
     for slot in farm_rows:
         troops = {key: int(value or 0) for key, value in (slot.get("troops") or {}).items()}
         trip = round_trip_seconds(slot.get("distance"), tribe, troops, world_speed, artifact, ts_level)

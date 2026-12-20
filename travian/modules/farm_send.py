@@ -346,6 +346,13 @@ def prioritize_send_batches(
                 continue
             if vid is not None and int(vid) in oasis_villages:
                 batch = dict(batch, surplus_village=int(vid))
+        elif kind == "normal":
+            # Ordinary same-village lists (live 07-1C: >5000 tt sent 127 t4 at 19:43:24, dead-tt
+            # ~90 t4 by 19:47) share the oasis unit. They may only use what is left above the
+            # oasis burst reserve, otherwise the oasis batch finds home empty and goes late.
+            vid = fl.get("village_id")
+            if vid is not None and int(vid) in oasis_villages:
+                batch = dict(batch, surplus_village=int(vid))
         prio = 0 if kind == "oasis" else (2 if kind == "auto_dead" else 1)
         kept.append((prio, float(batch.get("deadline") or now), batch))
 
