@@ -1820,9 +1820,22 @@ def run_dead_farm_cycle(
                         if not _row.get("distance") and _row.get("x") is not None:
                             _row["distance"] = _rb_dist(_v.x, _v.y, int(_row["x"]), int(_row["y"]), map_radius=map_radius)
                         _orows.append(_row)
-                _plan_totals = ((config.get("automations") or {}).get("farm_list") or {}).get("rules", {}).get("plan_total") or {}
+                from travian.modules.farm_rules import speed_inputs as _rb_speed_inputs
+                _fl_rules_rb = ((config.get("automations") or {}).get("farm_list") or {}).get("rules") or {}
+                _plan_totals = _fl_rules_rb.get("plan_total") or {}
                 _tot = _plan_totals.get(str(int(_vid))) or getattr(_v, "roster_troops", None) or None
-                _rb_budgets[int(_vid)] = _rb_surplus(_home, _orows, tribe=_v.tribe, total_owned=_tot)
+                _art_rb, _ts_rb = _rb_speed_inputs(_fl_rules_rb, str(int(_vid)), ts)
+                _pend_rb = int((_fl_rules_rb.get("open_pending") or {}).get(str(int(_vid))) or 0)
+                _rb_budgets[int(_vid)] = _rb_surplus(
+                    _home,
+                    _orows,
+                    tribe=_v.tribe,
+                    total_owned=_tot,
+                    world_speed=float(get_param(config, "dead_farm.world_speed")),
+                    artifact=_art_rb,
+                    ts_level=_ts_rb,
+                    open_pending=_pend_rb,
+                )
             _rb_active: dict[int, dict[int, bool]] = {}
             for _vid, _slots in (effective_slots_by_village or {}).items():
                 for _tvid, _meta in (_slots or {}).items():
@@ -1909,13 +1922,16 @@ def run_dead_farm_cycle(
     for vid, vplan in per_village_plans.items():
         ft_opts = fast_track_by_raider.get(vid, [])
         combined_probes = list(vplan.probe_allocations) + ft_opts
-        live_vids_here = set((effective_slots_by_village or {}).get(vid, {}).keys())
+        live_slots_here = (effective_slots_by_village or {}).get(vid, {}) or {}
+        live_vids_here = set(live_slots_here.keys())
+        live_active_vids = {int(tvid) for tvid, meta in live_slots_here.items() if meta.get("active")}
         relevant_ids = (
             {o.target_village_id for o in combined_probes}
             | {o.target_village_id for o in vplan.tiered_allocations}
             | set(vplan.unprofitable_village_ids)
             | (failed_by_raider.get(vid, set()) - excluded_vids)
             | (live_vids_here & excluded_vids)
+            | live_active_vids
         )
         other_managed: set[tuple[int, int]] = set()
         for ovid, ocoords in managed_by_vid.items():
@@ -2027,16 +2043,39 @@ def run_dead_farm_cycle(
     except Exception as _exc:
         print(f"dead_farm: surplus activation skipped {type(_exc).__name__}: {_exc}", flush=True)
 
-    # 4. Apply tiered sync plans to bot-managed auto-dead-* lists (never touches non-auto-dead-* lists)
+    # 4. Apply tiered sync plans to bot-managed auto-dead-* lists (never touches non-auto-dead-* lists).
+    # Pass 4a: execute all deactivate actions across all villages FIRST so moved/duplicate rows
+    # are deactivated on the old village before being added on the new village.
     ui_sync_results: dict[int, dict[str, Any]] = {}
     if page is not None and not effective_dry_run:
+        from travian.modules.dead_farm_sync import TieredSyncPlan as _TieredSyncPlan
+
         for vid, splan in sync_plans.items():
-            if not splan.lists_to_create and not any(a.action != "noop" for a in splan.actions):
+            deact_actions = [a for a in splan.actions if a.action == "deactivate"]
+            if not deact_actions:
                 continue
-            ui_sync_results[vid] = apply_tiered_sync_plan(
+            dres = apply_tiered_sync_plan(
                 page,
                 vid,
-                splan,
+                _TieredSyncPlan(lists_to_create=[], actions=deact_actions),
+                farm_lists=live_farm_lists,
+                slots=live_slots,
+                global_existing_coords=all_existing_coords,
+                dry_run=effective_dry_run,
+                max_actions=40,
+                store=db,
+                server=server,
+            )
+            ui_sync_results[vid] = dres
+
+        for vid, splan in sync_plans.items():
+            rest_actions = [a for a in splan.actions if a.action != "deactivate"]
+            if not splan.lists_to_create and not any(a.action != "noop" for a in rest_actions):
+                continue
+            rres = apply_tiered_sync_plan(
+                page,
+                vid,
+                _TieredSyncPlan(lists_to_create=splan.lists_to_create, actions=rest_actions),
                 farm_lists=live_farm_lists,
                 slots=live_slots,
                 global_existing_coords=(
@@ -2053,6 +2092,15 @@ def run_dead_farm_cycle(
                 store=db,
                 server=server,
             )
+            prev = ui_sync_results.get(vid)
+            if prev:
+                prev["created_lists"] = list(prev.get("created_lists") or []) + list(rres.get("created_lists") or [])
+                prev["added"] = int(prev.get("added", 0)) + int(rres.get("added", 0))
+                prev["deactivated"] = int(prev.get("deactivated", 0)) + int(rres.get("deactivated", 0))
+                prev["updated"] = int(prev.get("updated", 0)) + int(rres.get("updated", 0))
+                prev["errors"] = list(prev.get("errors") or []) + list(rres.get("errors") or [])
+            else:
+                ui_sync_results[vid] = rres
 
     # The sync above ran on the snapshot taken before the UI changes, so re-read the managed
     # lists afterwards and write the final in-game list/active state back to SQLite.
