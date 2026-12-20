@@ -578,10 +578,26 @@ def ingest_managed_slot_last_raids(
             recorded_tvids.add(int(tvid))
         if store.is_scout_report_processed(server, key):
             continue
+        sword = "green" if icon == "1" else ("yellow" if icon == "2" else "red")
+        # The same target can sit on several managed lists (active tiered row plus an inactive
+        # probe copy) and every copy shows the same lastRaid. Record that raid once per target,
+        # otherwise one zero-haul raid counted twice and locked productive targets
+        # (live 17314 -64|69 / -77|52, totalBooty 62 / 100).
+        with store._connect() as conn:
+            dup = conn.execute(
+                """
+                SELECT 1 FROM raid_history
+                WHERE server = ? AND village_id = ? AND raided_at = ? AND haul_total = ? AND sword_color = ?
+                LIMIT 1
+                """,
+                (server, int(tvid), float(raid_ts), max(0, int(haul)), sword),
+            ).fetchone()
+        if dup:
+            store.mark_scout_report_processed(server, key, target_village_id=int(tvid), now=ts)
+            continue
         svid = sl.get("village_id")
         if svid is None and lid is not None:
             svid = v_by_lid.get(int(lid))
-        sword = "green" if icon == "1" else ("yellow" if icon == "2" else "red")
         store.record_raid(
             server,
             int(tvid),
@@ -2324,6 +2340,7 @@ def run_dead_farm_cycle(
         zero_notes = []
         cooldown_s = float(get_param(config, "dead_farm.rescout_cooldown_hours")) * 3600.0
         live_zero_booty: dict[int, int] = {}
+        live_booty_positive: set[int] = set()
         try:
             from travian.modules.patrol import _unix_time as _zt_unix, sword_color as _zt_sword
 
@@ -2347,6 +2364,10 @@ def run_dead_farm_cycle(
                 if tb is None:
                     continue
                 raids, booty = tb
+                if booty > 0:
+                    _pos = sl.get("target_id") or _zt_vid.get((int(sl["x"]), int(sl["y"])))
+                    if _pos:
+                        live_booty_positive.add(int(_pos))
                 if raids < ZERO_HAUL_LOCK_RAIDS or booty != 0:
                     continue
                 colour = _zt_sword(sl.get("raid_class")) or _zt_sword(sl.get("icon"))
@@ -2384,6 +2405,31 @@ def run_dead_farm_cycle(
         except Exception as exc:
             print(f"dead_farm: live totalBooty zero-haul check skipped {type(exc).__name__}: {exc}", flush=True)
             live_zero_booty = {}
+        released_notes = []
+        for t in all_targets:
+            tvid = int(t["village_id"])
+            reason = str(t.get("fail_reason") or "")
+            if not reason.startswith("zero_haul_cranny") or tvid in sword_locked:
+                continue
+            item = raid_summary.get(tvid) or {}
+            # A cranny lock is wrong when the row's in-game totalBooty shows loot and the
+            # (deduplicated) history no longer ends in ZERO_HAUL_LOCK_RAIDS zero-haul greens.
+            if (
+                tvid in live_booty_positive
+                and tvid not in live_zero_booty
+                and int(item.get("trailing_green_zero") or 0) < ZERO_HAUL_LOCK_RAIDS
+            ):
+                db.update_target(
+                    server,
+                    tvid,
+                    state="scouted_ready",
+                    fail_reason="",
+                    updated_at=ts,
+                )
+                released_notes.append(f"{t['x']}|{t['y']}")
+        if released_notes:
+            all_targets = db.list_targets(server)
+            print("dead_farm: zero-haul lock released (loot seen) " + " ".join(released_notes[:30]), flush=True)
         for t in all_targets:
             tvid = int(t["village_id"])
             if tvid in sword_locked:

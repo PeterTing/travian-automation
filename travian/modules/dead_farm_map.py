@@ -1281,9 +1281,19 @@ class DeadFarmStore:
                 """,
                 (server,),
             ).fetchall()
+        seen_game_raids: set[tuple] = set()
         for r in rows:
             vid = int(r["village_id"])
             sword = str(r["sword_color"] or "").lower()
+            raided_at = float(r["raided_at"] or 0)
+            if raided_at == int(raided_at):
+                # Whole-second timestamps are the game's own raid time (slot lastRaid), so the
+                # same target listed on several lists yields identical rows for one raid.
+                # Report-overview rows are stamped with the fractional cycle time instead.
+                sig = (vid, raided_at, sword, int(r["haul_total"] or 0), int(r["carry_capacity"] or 0))
+                if sig in seen_game_raids:
+                    continue
+                seen_game_raids.add(sig)
             item = out.setdefault(
                 vid,
                 {"latest_sword": None, "confirmed_green_haul": False, "raids": 0, "trailing_green_zero": 0, "last_raid_at": None},
