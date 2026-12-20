@@ -683,9 +683,13 @@ def _delete_slot_from_managed_list_ui(
     list_name: str,
     *,
     list_prefix: str = "auto-dead",
+    diag_log: list[str] | None = None,
 ) -> bool:
-    """Delete a single target row from a bot-managed auto-dead-* farm list via UI context menu.
+    """Delete a single target row from a bot-managed auto-dead-* farm list via UI.
 
+    Supports both:
+    1. Context-menu delete entry (.contextMenuWrapper button.entry.delete / remove / 刪除)
+    2. Travian T4.6 Edit-slot dialog delete button (open Edit -> click button.delete -> confirm)
     Hard safety invariant: refuses any non-managed list (never deletes manual or oasis rows).
     """
     if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
@@ -696,23 +700,29 @@ def _delete_slot_from_managed_list_ui(
     _dismiss_open_dialogs(page)
     _dismiss_context_menu(page)
     if not _ensure_farm_list_expanded(page, int(list_id)):
+        if diag_log is not None and len(diag_log) < 3:
+            diag_log.append(f"del:not_expanded:{list_id}")
         return False
     row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
     if row.count() == 0:
         _scroll_slot_into_dom(page, int(list_id), slot_id)
     if row.count() == 0:
+        if diag_log is not None and len(diag_log) < 3:
+            diag_log.append(f"del:row_missing:{list_id}:{slot_id}")
         return False
 
     del_sel = ".contextMenuWrapper button.entry.delete, .contextMenuWrapper button.entry.remove"
+    edit_sel = ".contextMenuWrapper button.entry.edit"
     del_btn = None
+    edit_btn = None
     for attempt in range(3):
         if attempt:
             _dismiss_context_menu(page)
-            page.wait_for_timeout(250)
+            page.wait_for_timeout(200)
             if row.count() == 0:
                 _scroll_slot_into_dom(page, int(list_id), slot_id)
             if row.count() == 0:
-                return True  # already gone
+                return True
         menu = row.first.locator("td.openContextMenu a")
         if menu.count() == 0:
             return False
@@ -729,39 +739,99 @@ def _delete_slot_from_managed_list_ui(
             if not _dom_click(menu.first):
                 continue
         for _ in range(8):
-            page.wait_for_timeout(200)
+            page.wait_for_timeout(150)
             cand = page.locator(del_sel)
             if cand.count() > 0:
-                del_btn = cand
+                del_btn = cand.first
                 break
-            # Text fallback for localized delete entry inside contextMenuWrapper
             entries = page.locator(".contextMenuWrapper button.entry")
-            for idx in range(min(entries.count(), 8)):
-                txt = (entries.nth(idx).inner_text() or "").strip().lower()
-                if any(tok in txt for tok in ("delete", "remove", "刪除", "移除")):
-                    del_btn = entries.nth(idx)
+            if entries.count() > 0:
+                for idx in range(min(entries.count(), 8)):
+                    txt = (entries.nth(idx).inner_text() or "").strip().lower()
+                    cls = (entries.nth(idx).get_attribute("class") or "").lower()
+                    if any(tok in txt or tok in cls for tok in ("delete", "remove", "刪除", "移除")):
+                        del_btn = entries.nth(idx)
+                        break
+                if del_btn is not None:
                     break
-            if del_btn is not None:
-                break
-        if del_btn is not None:
+                ec = page.locator(edit_sel)
+                if ec.count() > 0:
+                    edit_btn = ec.first
+                    break
+        if del_btn is not None or edit_btn is not None:
             break
-    if del_btn is None:
+
+    if del_btn is not None:
+        try:
+            del_btn.click(timeout=5_000, force=True)
+        except Exception:
+            if not _dom_click(del_btn):
+                _dismiss_context_menu(page)
+                return False
+    elif edit_btn is not None:
+        # Travian T4.6: Delete button lives inside the Edit-slot dialog!
+        try:
+            edit_btn.click(timeout=5_000, force=True)
+        except Exception:
+            if not _dom_click(edit_btn):
+                _dismiss_context_menu(page)
+                return False
+        # Wait for visible dialog and find its delete button
+        find_del_js = """() => {
+            const visible = (el) => !!(el && (el.offsetParent !== null || el.getClientRects().length));
+            const dialogs = [...document.querySelectorAll('.dialogWrapper, .dialogV2, .dialog, [role=dialog]')].filter(visible);
+            for (let i = dialogs.length - 1; i >= 0; i--) {
+                const dlg = dialogs[i];
+                const btns = [...dlg.querySelectorAll('button')].filter(visible);
+                for (const b of btns) {
+                    const cls = (b.className || '').toLowerCase();
+                    const txt = (b.innerText || '').trim().toLowerCase();
+                    if (cls.includes('delete') || cls.includes('remove') || txt.includes('delete') || txt.includes('刪除') || txt.includes('移除')) {
+                        return b;
+                    }
+                }
+            }
+            return null;
+        }"""
+        dlg_del = None
+        for _ in range(16):
+            dlg_del = page.evaluate_handle(find_del_js).as_element()
+            if dlg_del is not None:
+                break
+            page.wait_for_timeout(200)
+        if dlg_del is None:
+            if diag_log is not None and len(diag_log) < 3:
+                try:
+                    btns_info = page.evaluate("""() => [...document.querySelectorAll('.dialogWrapper button, .dialogV2 button, .dialog button')].map(b => b.className + ':' + (b.innerText || '').trim()).slice(0, 10)""")
+                    diag_log.append(f"del:no_dlg_del_btn:{btns_info}")
+                except Exception:
+                    diag_log.append("del:no_dlg_del_btn")
+            _dismiss_open_dialogs(page)
+            return False
+        try:
+            dlg_del.click(force=True)
+        except Exception:
+            try:
+                dlg_del.evaluate("el => el.click()")
+            except Exception:
+                _dismiss_open_dialogs(page)
+                return False
+    else:
+        if diag_log is not None and len(diag_log) < 3:
+            try:
+                ctx_info = page.evaluate("""() => [...document.querySelectorAll('.contextMenuWrapper button')].map(b => b.className + ':' + (b.innerText || '').trim())""")
+                diag_log.append(f"del:no_ctx_btn:{ctx_info}")
+            except Exception:
+                diag_log.append("del:no_ctx_btn")
         _dismiss_context_menu(page)
         return False
 
-    try:
-        del_btn.first.click(timeout=5_000, force=True)
-    except Exception:
-        if not _dom_click(del_btn.first):
-            _dismiss_context_menu(page)
-            return False
-
     # Handle optional confirmation dialog if Travian prompts before removing the slot
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(250)
     confirm_sel = (
         ".dialogWrapper button.green, .dialogV2 button.green, .dialog button.green, "
         "[role=dialog] button.green, .dialogWrapper button.ok, .dialogV2 button.ok, "
-        ".dialogWrapper button[type='submit'], .dialogV2 button[type='submit']"
+        ".dialogWrapper button[type='submit']:not(.save), .dialogV2 button[type='submit']:not(.save)"
     )
     confirm = page.locator(confirm_sel)
     if confirm.count() > 0:
@@ -771,11 +841,13 @@ def _delete_slot_from_managed_list_ui(
             _dom_click(confirm.first)
 
     # Verify slot row disappears from DOM
-    for _ in range(20):
+    for _ in range(15):
         if page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])').count() == 0:
             _dismiss_open_dialogs(page)
             return True
         page.wait_for_timeout(200)
+    if diag_log is not None and len(diag_log) < 3:
+        diag_log.append(f"del:still_in_dom:{list_id}:{slot_id}")
     _dismiss_open_dialogs(page)
     return page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])').count() == 0
 
@@ -847,10 +919,10 @@ def cleanup_managed_inactive_clutter(
             summary["errors"].append("cleanup:circuit_breaker_tripped")
             break
         try:
-            ok = _delete_slot_from_managed_list_ui(page, lid, sid, lname, list_prefix=list_prefix)
+            ok = _delete_slot_from_managed_list_ui(page, lid, sid, lname, list_prefix=list_prefix, diag_log=summary.setdefault("diag", []))
             if not ok:
                 open_farm_lists(page, fresh=True)
-                ok = _delete_slot_from_managed_list_ui(page, lid, sid, lname, list_prefix=list_prefix)
+                ok = _delete_slot_from_managed_list_ui(page, lid, sid, lname, list_prefix=list_prefix, diag_log=summary.setdefault("diag", []))
             if ok:
                 consec_fail = 0
                 summary["deleted"] += 1
@@ -1022,10 +1094,10 @@ def apply_tiered_sync_plan(
             if lid is None or sid is None:
                 continue
             try:
-                ok = _delete_slot_from_managed_list_ui(page, lid, sid, act.to_list, list_prefix=list_prefix)
+                ok = _delete_slot_from_managed_list_ui(page, lid, sid, act.to_list, list_prefix=list_prefix, diag_log=summary.setdefault("diag", []))
                 if not ok:
                     open_farm_lists(page, fresh=True)
-                    ok = _delete_slot_from_managed_list_ui(page, lid, sid, act.to_list, list_prefix=list_prefix)
+                    ok = _delete_slot_from_managed_list_ui(page, lid, sid, act.to_list, list_prefix=list_prefix, diag_log=summary.setdefault("diag", []))
                 if ok:
                     summary["deleted"] = int(summary.get("deleted", 0)) + 1
                     applied += 1
@@ -2801,7 +2873,8 @@ def run_dead_farm_cycle(
                 if clutter_res.get("deleted") or clutter_res.get("errors"):
                     print(
                         f"dead_farm: clutter_cleanup deleted={clutter_res.get('deleted', 0)} "
-                        f"by_list={clutter_res.get('by_list', {})} errors={len(clutter_res.get('errors', []))}",
+                        f"by_list={clutter_res.get('by_list', {})} errors={len(clutter_res.get('errors', []))} "
+                        f"diag={clutter_res.get('diag', [])[:3]}",
                         flush=True,
                     )
                     after = load_live_dead_farm_context(page, config, db, server)
