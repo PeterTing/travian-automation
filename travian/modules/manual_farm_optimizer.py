@@ -961,7 +961,26 @@ def _edit_manual_slot_troops_ui(
     edit_sel = ".contextMenuWrapper button.entry.edit"
     edit_btn = None
     last_fail = "no_edit_btn"
-    for attempt in range(3):
+    reloaded = False
+    for attempt in range(4):
+        if attempt == 3:
+            # Row present in the DOM but its menu could not be opened on 3 tries (live
+            # >5000 tt 112|149 failed menu_click:dom_failed cycle after cycle): reload the
+            # farm-list page once so stale/virtualized rows are rebuilt, then try again.
+            if reloaded:
+                break
+            reloaded = True
+            try:
+                from travian.modules.farm_list import open_farm_lists
+
+                open_farm_lists(page, fresh=True)
+            except Exception:
+                break
+            _dismiss_open_dialogs(page)
+            _dismiss_context_menu(page)
+            if not _ensure_farm_list_expanded(page, int(list_id)):
+                return False, "not_expanded"
+            row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
         if attempt:
             _dismiss_context_menu(page)
             page.wait_for_timeout(300)
@@ -1190,7 +1209,9 @@ def apply_manual_optimization_plan(
                     troops_map=act.to_troops_map,
                     diag_log=summary["diag"],
                 )
-                if not ok and fail_why in ("not_expanded", "row_missing"):
+                if not ok and (
+                    fail_why in ("not_expanded", "row_missing") or str(fail_why).startswith(("menu_click:", "edit_click:"))
+                ):
                     open_farm_lists(page, fresh=True)
                     ok, fail_why = _edit_manual_slot_troops_ui(
                         page,
