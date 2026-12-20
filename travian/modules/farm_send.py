@@ -298,6 +298,7 @@ def prioritize_send_batches(
 
     # Find villages whose oasis lists are currently retrying/backed-off or due within oasis_guard_seconds
     guarded_villages: set[int] = set()
+    oasis_villages: set[int] = set()
     for lid, fl in lists.items():
         vid = fl.get("village_id")
         if vid is None:
@@ -308,20 +309,27 @@ def prioritize_send_batches(
         open_rows = live_rows(rows)
         if not open_rows:
             continue
-        # Villages that run oasis lists never send auto-dead-* from the send lane: oasis rows of
-        # one village go out in staggered batches, and a dead-farm wave leaving between batches
-        # takes troops the later oasis batches still need (oasis partial sends / refusals).
-        guarded_villages.add(int(vid))
-        continue
+        # Villages that run oasis lists may send auto-dead-* only from surplus (checked in
+        # send_round against home troops); while an oasis list of the village is backed off or
+        # has refused rows waiting, auto-dead-* stays deferred.
+        oasis_villages.add(int(vid))
         if lid in backoff_map and backoff_map[lid] > now:
             guarded_villages.add(int(vid))
             continue
         if any(retry_map.get(row_key(sl), 0) > now for sl in open_rows):
             guarded_villages.add(int(vid))
             continue
-        wake = next_send_at({lid: open_rows}, state, now, blocked=blocked, refresh=oasis_guard_seconds + 10.0)
-        if wake <= now + oasis_guard_seconds:
-            guarded_villages.add(int(vid))
+        # Oasis rows due soon are protected by the surplus check (home minus oasis burst reserve),
+        # not by deferring auto-dead-* entirely: oasis rows are staggered across the whole cycle,
+        # so a 120 s guard kept probe raids from ever leaving oasis villages.
+
+    # An oasis batch due in this round goes first; same-village auto-dead-* waits for a later round.
+    due_oasis_villages = set()
+    for batch in batches:
+        lid = str(batch["list_id"])
+        fl = lists.get(lid) or {"id": lid}
+        if _list_kind_for_priority(fl, rows_by_list.get(lid, [])) == "oasis" and fl.get("village_id") is not None:
+            due_oasis_villages.add(int(fl["village_id"]))
 
     kept: list[tuple[int, float, dict]] = []
     for batch in batches:
@@ -333,11 +341,51 @@ def prioritize_send_batches(
             vid = fl.get("village_id")
             if vid is not None and int(vid) in guarded_villages:
                 continue
+            if vid is not None and int(vid) in due_oasis_villages:
+                continue
+            if vid is not None and int(vid) in oasis_villages:
+                batch = dict(batch, surplus_village=int(vid))
         prio = 0 if kind == "oasis" else (2 if kind == "auto_dead" else 1)
         kept.append((prio, float(batch.get("deadline") or now), batch))
 
     kept.sort(key=lambda item: (item[0], item[1]))
     return [item[2] for item in kept]
+
+
+def surplus_rows_for_auto_dead(
+    rows: list,
+    home: dict,
+    oasis_rows: list,
+    *,
+    tribe=None,
+) -> list:
+    """Rows of an auto-dead-* batch on an oasis village that fit the surplus.
+
+    Surplus = home troops minus one staggered burst of every open oasis row of the village
+    (the same burst reserve clearing waves keep). Rows are taken smallest first while the
+    remaining surplus covers them, so probe / tiered raids still go out without taking
+    troops the oasis batches of this cycle need.
+    """
+    from travian.modules.farm_rules import CLEAR_DEMAND_BUFFER, clear_demand
+    import math
+
+    if not home:
+        return []
+    demand = clear_demand(tribe, [r for r in oasis_rows if r.get("active")], [], None)
+    burst = demand.get("burst") or {}
+    left = {
+        unit: int(home.get(unit, 0) or 0) - math.ceil(int(burst.get(unit, 0) or 0) * CLEAR_DEMAND_BUFFER)
+        for unit in set(home) | set(burst)
+    }
+    chosen = []
+    ordered = sorted(rows, key=lambda r: sum(int(v or 0) for v in (r.get("troops") or {}).values()))
+    for slot in ordered:
+        need = {u: int(v or 0) for u, v in (slot.get("troops") or {}).items() if int(v or 0) > 0}
+        if all(left.get(u, 0) >= n for u, n in need.items()):
+            chosen.append(slot)
+            for u, n in need.items():
+                left[u] = left.get(u, 0) - n
+    return chosen
 
 
 def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=random) -> float:
@@ -395,11 +443,41 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         backoff=lane.backoff,
         row_retry=lane.row_retry,
     )
+    surplus_home: dict[int, dict] = {}
     for batch in due_batches:
         list_id = batch["list_id"]
         farm_list = lists.get(list_id) or {"id": list_id}
         name = farm_list.get("name") or list_id
         rows = batch["slots"]
+        if batch.get("surplus_village") is not None:
+            svid = int(batch["surplus_village"])
+            if svid not in surplus_home:
+                try:
+                    from travian.modules.patrol import _home_troops, learn_village
+                    lane.yield_to_send() if hasattr(lane, "yield_to_send") else None
+                    learned = learn_village(page, svid) or {}
+                    surplus_home[svid] = (_home_troops(page) or {}) if learned.get("player") else {}
+                except Exception as error:
+                    surplus_home[svid] = {}
+                    print(f"send {name} surplus read failed {type(error).__name__}", flush=True)
+                farm.open_farm_lists(page, fresh=True)
+            oasis_rows = [
+                slot
+                for lid, fl in lists.items()
+                if fl.get("village_id") is not None and int(fl["village_id"]) == svid
+                and _list_kind_for_priority(fl, rows_by_list.get(lid, [])) == "oasis"
+                for slot in rows_by_list.get(lid, [])
+            ]
+            fit = surplus_rows_for_auto_dead(rows, surplus_home[svid], oasis_rows)
+            if len(fit) < len(rows):
+                print(
+                    f"send {name} surplus village={svid} rows={len(fit)}/{len(rows)} home={surplus_home[svid]}",
+                    flush=True,
+                )
+            if not fit:
+                continue
+            rows = fit
+            batch = dict(batch, slots=fit)
         # The whole list is only the same thing when every open row is in this batch, held rows included.
         every_open = live_rows(rows_by_list.get(list_id, []))
         whole_ok = {row_key(slot) for slot in rows} == {row_key(slot) for slot in every_open}

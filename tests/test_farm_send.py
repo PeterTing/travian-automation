@@ -611,8 +611,9 @@ class TestOasisPrioritySendProtection(unittest.TestCase):
             state_safe,
             now,
         )
-        # Villages with active oasis rows never send auto-dead-* (staggered oasis batches need the troops).
-        self.assertEqual(ordered_safe, [])
+        # No oasis batch due this round: same-village auto-dead-* is kept, flagged for the surplus check.
+        self.assertEqual([b["list_id"] for b in ordered_safe], ["20"])
+        self.assertEqual(ordered_safe[0].get("surplus_village"), 17314)
 
         # A village without active oasis lists still sends its auto-dead-* rows.
         ordered_other = prioritize_send_batches(
@@ -634,6 +635,20 @@ class TestOasisPrioritySendProtection(unittest.TestCase):
             backoff={"10": now + 60.0},
         )
         self.assertEqual(ordered_backoff, [])
+
+
+class TestAutoDeadSurplusOnOasisVillage(unittest.TestCase):
+    def test_probe_rows_go_only_from_surplus_above_oasis_burst(self):
+        from travian.modules.farm_send import surplus_rows_for_auto_dead
+        oasis = [{"list_id": 483, "slot_id": i, "active": True, "x": i, "y": 1,
+                  "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 14.0} for i in range(83)]
+        oasis += [{"list_id": 707, "slot_id": 100 + i, "active": True, "x": i, "y": 2,
+                   "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 14.0} for i in range(49)]
+        rows = [{"slot_id": 1, "troops": {"t5": 50}}, {"slot_id": 2, "troops": {"t5": 8}}]
+        fit = surplus_rows_for_auto_dead(rows, {"t4": 150, "t5": 73, "t6": 42}, oasis)
+        self.assertEqual([r["slot_id"] for r in fit], [2])
+        self.assertEqual(surplus_rows_for_auto_dead(rows, {}, oasis), [])
+        self.assertEqual(surplus_rows_for_auto_dead(rows, {"t5": 30}, oasis), [])
 
 
 if __name__ == "__main__":
