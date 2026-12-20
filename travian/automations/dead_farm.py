@@ -1681,7 +1681,7 @@ def run_dead_farm_cycle(
 
     # The sync above ran on the snapshot taken before the UI changes, so re-read the managed
     # lists afterwards and write the final in-game list/active state back to SQLite.
-    if page is not None and not effective_dry_run and ui_sync_results:
+    if page is not None and not effective_dry_run:
         try:
             after = load_live_dead_farm_context(page, config, db, server)
             after_lists = after.get("farm_lists") or []
