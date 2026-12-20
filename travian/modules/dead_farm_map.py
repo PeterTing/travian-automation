@@ -1249,7 +1249,7 @@ class DeadFarmStore:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT village_id, sword_color, haul_total, raided_at, id
+                SELECT village_id, sword_color, haul_total, raided_at, id, carry_capacity
                 FROM raid_history
                 WHERE server = ?
                 ORDER BY village_id ASC, raided_at ASC, id ASC
