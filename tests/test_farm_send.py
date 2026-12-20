@@ -674,6 +674,21 @@ class TestAutoDeadSurplusOnOasisVillage(unittest.TestCase):
         fit = surplus_rows_for_auto_dead(rows, {"t1": 1000}, oasis, tribe=2)
         self.assertEqual([r["slot_id"] for r in fit], [1])
 
+    def test_prioritize_marks_surplus_village_even_when_all_oasis_rows_closed(self):
+        from travian.modules.farm_send import prioritize_send_batches
+        lists = {
+            "1931": {"id": "1931", "name": "brick-iron", "village_id": 18256},
+            "2240": {"id": "2240", "name": "auto-dead-probe", "village_id": 18256},
+        }
+        rows_by_list = {
+            "1931": [{"list_id": 1931, "slot_id": 1, "active": False, "x": 70, "y": 50, "target_name": "", "troops": {"t1": 1}}],
+            "2240": [{"list_id": 2240, "slot_id": 2, "active": True, "x": 145, "y": -53, "target_name": "dead", "troops": {"t1": 25}}],
+        }
+        batches = [{"list_id": "2240", "slots": rows_by_list["2240"], "due": 1000.0}]
+        ordered = prioritize_send_batches(batches, lists, rows_by_list, {}, now=1000.0)
+        self.assertEqual(len(ordered), 1)
+        self.assertEqual(ordered[0].get("surplus_village"), 18256)
+
 
 if __name__ == "__main__":
     unittest.main()

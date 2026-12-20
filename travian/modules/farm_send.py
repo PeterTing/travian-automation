@@ -306,13 +306,14 @@ def prioritize_send_batches(
         rows = rows_by_list.get(lid, [])
         if _list_kind_for_priority(fl, rows) != "oasis":
             continue
+        # Villages that own oasis lists (even when all oasis rows are temporarily closed by
+        # plan and waiting to reopen) must always pass through the surplus gate so auto-dead-*
+        # cannot steal returning troops before the oasis list reopens.
+        if rows:
+            oasis_villages.add(int(vid))
         open_rows = live_rows(rows)
         if not open_rows:
             continue
-        # Villages that run oasis lists may send auto-dead-* only from surplus (checked in
-        # send_round against home troops); while an oasis list of the village is backed off or
-        # has refused rows waiting, auto-dead-* stays deferred.
-        oasis_villages.add(int(vid))
         if lid in backoff_map and backoff_map[lid] > now:
             guarded_villages.add(int(vid))
             continue
