@@ -826,19 +826,45 @@ def _delete_slot_from_managed_list_ui(
         _dismiss_context_menu(page)
         return False
 
-    # Handle optional confirmation dialog if Travian prompts before removing the slot
-    page.wait_for_timeout(250)
-    confirm_sel = (
-        ".dialogWrapper button.green, .dialogV2 button.green, .dialog button.green, "
-        "[role=dialog] button.green, .dialogWrapper button.ok, .dialogV2 button.ok, "
-        ".dialogWrapper button[type='submit']:not(.save), .dialogV2 button[type='submit']:not(.save)"
-    )
-    confirm = page.locator(confirm_sel)
-    if confirm.count() > 0:
-        try:
-            confirm.first.click(timeout=3_000, force=True)
-        except Exception:
-            _dom_click(confirm.first)
+    # Handle optional confirmation dialog (Travian T4.6 often shows a confirm modal with red/green/text button)
+    find_confirm_js = """() => {
+        const visible = (el) => !!(el && (el.offsetParent !== null || el.getClientRects().length));
+        const dialogs = [...document.querySelectorAll('.dialogWrapper, .dialogV2, .dialog, [role=dialog]')].filter(visible);
+        for (let i = dialogs.length - 1; i >= 0; i--) {
+            const dlg = dialogs[i];
+            const btns = [...dlg.querySelectorAll('button')].filter(visible);
+            for (const b of btns) {
+                const cls = (b.className || '').toLowerCase();
+                const txt = (b.innerText || '').trim().toLowerCase();
+                if (cls.includes('cancel') || cls.includes('close') || txt.includes('取消') || txt.includes('cancel') || txt === '×') {
+                    continue;
+                }
+                if (
+                    cls.includes('confirm') || cls.includes('ok') || cls.includes('red') ||
+                    cls.includes('green') || cls.includes('delete') ||
+                    ['確定', '確認', '刪除', '移除', '是', 'ok', 'yes', 'confirm', 'delete', 'remove'].some((t) => txt.includes(t))
+                ) {
+                    return b;
+                }
+            }
+        }
+        return null;
+    }"""
+    for _ in range(8):
+        if page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])').count() == 0:
+            _dismiss_open_dialogs(page)
+            return True
+        cbtn = page.evaluate_handle(find_confirm_js).as_element()
+        if cbtn is not None:
+            try:
+                cbtn.click(force=True)
+            except Exception:
+                try:
+                    cbtn.evaluate("el => el.click()")
+                except Exception:
+                    pass
+            break
+        page.wait_for_timeout(200)
 
     # Verify slot row disappears from DOM
     for _ in range(15):
@@ -847,7 +873,12 @@ def _delete_slot_from_managed_list_ui(
             return True
         page.wait_for_timeout(200)
     if diag_log is not None and len(diag_log) < 3:
-        diag_log.append(f"del:still_in_dom:{list_id}:{slot_id}"); print(f"dead_farm: delete_diag {diag_log[-1]}", flush=True)
+        try:
+            dlg_dump = page.evaluate("""() => [...document.querySelectorAll('.dialogWrapper button, .dialogV2 button, .dialog button, [role=dialog] button')].map(b => (b.className || '') + ':' + (b.innerText || '').trim()).slice(0, 12)""")
+        except Exception:
+            dlg_dump = []
+        diag_log.append(f"del:still_in_dom:{list_id}:{slot_id}:dlgs={dlg_dump}")
+        print(f"dead_farm: delete_diag {diag_log[-1]}", flush=True)
     _dismiss_open_dialogs(page)
     return page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])').count() == 0
 
