@@ -720,6 +720,72 @@ def build_manual_optimization_plan(
                         to_troops_map=dict(want_map),
                     ))
 
+    # 7. Inactive rows left below the zero-loss floor (e.g. t1=1 closed by a sword after being
+    #    shrunk): raise their troops to the floor so a later re-enable cannot repeat the wipe.
+    #    Troops only; the row stays inactive.
+    for fl, lrows in opt_lists:
+        lid = int(fl["id"])
+        svid = int(fl.get("village_id") or 0)
+        tribe = int(tribes.get(svid) or 0)
+        if not tribe:
+            continue
+        for sl in lrows:
+            if sl.get("active"):
+                continue
+            if sl.get("x") is None or sl.get("y") is None or sl.get("slot_id") is None:
+                continue
+            xy = (int(sl["x"]), int(sl["y"]))
+            snap = snaps.get(xy) or {}
+            tgt = targets.get(xy) or {}
+            aid = snap.get("alliance_id") if snap.get("alliance_id") is not None else tgt.get("alliance_id")
+            pid = snap.get("player_id") if snap.get("player_id") is not None else tgt.get("player_id")
+            aname = str(snap.get("alliance_name") or tgt.get("alliance_name") or "").strip().upper()
+            if (aid is not None and int(aid) in own_aids) or (pid is not None and int(pid) in own_pids) or aname == "ASI":
+                continue
+            units_map, is_settler, has_special = _raiding_units_map(sl.get("troops") or {})
+            if is_settler or has_special or not units_map:
+                continue
+            floors = [
+                _zero_loss_floor(
+                    attacker_tribe=tribe,
+                    unit=u,
+                    defender_tribe=int(tgt.get("tribe_id") or snap.get("tribe_id") or 1),
+                    wall_level=int(tgt.get("wall_level") or 0),
+                    residence_level=max(
+                        int(tgt.get("residence_level") or 0),
+                        int(tgt.get("palace_level") or 0),
+                        int(tgt.get("command_center_level") or 0),
+                    ),
+                    attacker_pop=float(vpops.get(svid) or 500.0),
+                    defender_pop=float(tgt.get("population") or snap.get("population") or 50.0),
+                )
+                for u in units_map
+            ]
+            floor_total = max(len(units_map), min(floors))
+            cur_total = sum(units_map.values())
+            if cur_total >= floor_total:
+                continue
+            cand_map = dict(units_map)
+            while sum(cand_map.values()) < floor_total:
+                cand_map[sorted(cand_map)[0]] += 1
+            single = len(units_map) == 1
+            actions.append(ManualSlotAction(
+                action="update_troops",
+                list_id=lid,
+                list_name=str(fl.get("name") or "").strip(),
+                village_id=svid,
+                slot_id=sl["slot_id"],
+                x=xy[0],
+                y=xy[1],
+                unit=next(iter(units_map)) if single else ",".join(sorted(cand_map)),
+                from_troops=cur_total,
+                to_troops=sum(cand_map.values()),
+                reason="restore_inactive_below_n_min",
+                detail=f"cur={units_map} n_min={floor_total}",
+                from_troops_map=None if single else dict(units_map),
+                to_troops_map=None if single else dict(cand_map),
+            ))
+
     # Order actions: deactivations first (ASI/sword/dup/zero-haul), then largest troop savings first
     def _act_priority(a: ManualSlotAction) -> tuple[int, int, int, str]:
         if a.action == "deactivate":

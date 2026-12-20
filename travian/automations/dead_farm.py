@@ -96,6 +96,32 @@ def resolve_command(data: str, session: dict):
     return None
 
 
+
+_MISSING_TARGET_MARKERS = ("沒有村莊", "没有村庄", "no village", "does not exist", "不存在")
+
+
+def _is_missing_target_error(msg: str) -> bool:
+    low = str(msg or "").lower()
+    return any(m in low for m in _MISSING_TARGET_MARKERS)
+
+
+def _visible_send_error(page) -> str:
+    try:
+        loc = page.locator(".error, .errorMessage")
+        for i in range(min(loc.count(), 5)):
+            item = loc.nth(i)
+            if item.is_visible():
+                msg = (item.inner_text() or "").strip()
+                if msg:
+                    return msg[:120]
+    except Exception:
+        pass
+    return ""
+
+
+_SCOUT_SEND_FAILURES: dict[tuple[str, int], int] = {}
+
+
 def send_scout_wave(
     page,
     *,
@@ -159,7 +185,16 @@ def send_scout_wave(
         spy_radio.first.check()
     confirm = page.locator("button#confirmSendTroops, button.rallyPointConfirm, button#btn_ok")
     if confirm.count() == 0:
-        payload["error"] = "confirm button missing"
+        # Give a slow confirm page one more moment before judging it missing.
+        page.wait_for_timeout(1500)
+        confirm = page.locator("button#confirmSendTroops, button.rallyPointConfirm, button#btn_ok")
+    if confirm.count() == 0:
+        # The game stays on the send form and shows why (e.g. "這個座標沒有村莊" = no village at
+        # these coordinates, target deleted). Report that reason instead of "confirm button missing".
+        msg = _visible_send_error(page)
+        payload["error"] = msg or "confirm button missing"
+        if msg and _is_missing_target_error(msg):
+            payload["target_missing"] = True
         return payload
     if not _click_locator(confirm.first):
         payload["error"] = "confirm click failed"
@@ -1972,24 +2007,55 @@ def run_dead_farm_cycle(
             except Exception as exc:
                 print(f"dead_farm: failed marking scout in-flight vid={act.village_id}: {exc}", flush=True)
         elif not last.get("sent") and not last.get("skipped") and not effective_dry_run:
-            # A send that did not go out must not be retried first thing every cycle: targets
-            # that no longer exist (deleted village/player) otherwise fill every plan slot and
-            # starve the rest of the queue. Back off so later due targets get their turn.
-            from travian.modules.dead_farm_scout import SCOUT_SEND_FAIL_BACKOFF_HOURS
             err = str(last.get("error") or "not_sent")[:120]
-            print(
-                f"dead_farm: scout send failed vid={act.village_id} ({act.x}|{act.y}) "
-                f"mode={act.mode} error={err}; backing off {SCOUT_SEND_FAIL_BACKOFF_HOURS:g}h",
-                flush=True,
-            )
-            try:
-                db.update_target(
-                    server,
-                    int(act.village_id),
-                    next_scout_after=float(ts) + SCOUT_SEND_FAIL_BACKOFF_HOURS * 3600.0,
+            if last.get("target_missing"):
+                # The game says there is no village at these coordinates (deleted). Retire the
+                # target so it stops occupying plan slots; nothing to retry.
+                from travian.modules.dead_farm_scout import STATE_EXCLUDED
+                print(
+                    f"dead_farm: scout target gone vid={act.village_id} ({act.x}|{act.y}) "
+                    f"mode={act.mode} error={err}; retiring target",
+                    flush=True,
                 )
-            except Exception as exc:
-                print(f"dead_farm: failed backing off scout vid={act.village_id}: {exc}", flush=True)
+                try:
+                    db.update_target(
+                        server,
+                        int(act.village_id),
+                        state=STATE_EXCLUDED,
+                        fail_reason="target_missing",
+                        updated_at=float(ts),
+                    )
+                except Exception as exc:
+                    print(f"dead_farm: failed retiring scout vid={act.village_id}: {exc}", flush=True)
+            else:
+                # Transient failure (DOM/selector/timeout): log it and retry next cycle. Only a
+                # target that keeps failing is backed off, so one bad page cannot starve the queue.
+                from travian.modules.dead_farm_scout import (
+                    SCOUT_SEND_FAIL_BACKOFF_HOURS,
+                    SCOUT_SEND_FAIL_BACKOFF_AFTER,
+                )
+                key = (str(server), int(act.village_id))
+                fails = _SCOUT_SEND_FAILURES.get(key, 0) + 1
+                _SCOUT_SEND_FAILURES[key] = fails
+                note = ""
+                if fails >= SCOUT_SEND_FAIL_BACKOFF_AFTER:
+                    note = f"; {fails} consecutive failures, backing off {SCOUT_SEND_FAIL_BACKOFF_HOURS:g}h"
+                    _SCOUT_SEND_FAILURES[key] = 0
+                    try:
+                        db.update_target(
+                            server,
+                            int(act.village_id),
+                            next_scout_after=float(ts) + SCOUT_SEND_FAIL_BACKOFF_HOURS * 3600.0,
+                        )
+                    except Exception as exc:
+                        print(f"dead_farm: failed backing off scout vid={act.village_id}: {exc}", flush=True)
+                print(
+                    f"dead_farm: scout send failed vid={act.village_id} ({act.x}|{act.y}) "
+                    f"mode={act.mode} error={err}{note}",
+                    flush=True,
+                )
+        elif last.get("sent"):
+            _SCOUT_SEND_FAILURES.pop((str(server), int(act.village_id)), None)
 
     # 2c. Ingest raid reports for active auto-dead-probe / tiered targets into raid_history
     all_targets = db.list_targets(server)

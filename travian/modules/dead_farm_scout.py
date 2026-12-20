@@ -453,6 +453,7 @@ SCOUT_INFLIGHT_HOURS = 30.0
 SCOUT_LEGACY_GRACE_SECONDS = 10 * 60.0
 # Back-off after a scout send that did not go out (e.g. target village no longer exists).
 SCOUT_SEND_FAIL_BACKOFF_HOURS = 6.0
+SCOUT_SEND_FAIL_BACKOFF_AFTER = 3
 
 
 def plan_next_scouts(
