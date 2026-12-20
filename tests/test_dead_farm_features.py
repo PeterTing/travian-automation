@@ -382,5 +382,107 @@ class TestUnderSurplusDeadFarmAddition(unittest.TestCase):
         self.assertLessEqual(tiered_opts[0].wave_troops, 100)
 
 
+
+
+class TestRaidingUnitSelection(unittest.TestCase):
+    def test_unsuitable_units_never_chosen_even_if_abundant(self):
+        from travian.modules.dead_farm_combat import is_raiding_unit, RAIDING_UNITS_BY_TRIBE
+        from travian.modules.dead_farm_planner import VillageSupply, plan_dead_farm_allocations
+        from travian.modules.dead_farm_recent import SharedRaidIntel, map_prior_raid_troops
+
+        self.assertEqual(RAIDING_UNITS_BY_TRIBE[1], frozenset({"t1", "t3", "t5", "t6"}))
+        self.assertFalse(is_raiding_unit(1, "t2"))  # Roman Praetorian
+        self.assertFalse(is_raiding_unit(2, "t2"))  # Teuton Spearman
+        self.assertFalse(is_raiding_unit(3, "t1"))  # Gaul Phalanx
+        self.assertFalse(is_raiding_unit(7, "t2"))  # Hun Bowman
+        self.assertFalse(is_raiding_unit(7, "t3"))  # Hun scout
+        self.assertTrue(is_raiding_unit(7, "t5"))
+
+        target = {
+            "village_id": 9101, "x": 3, "y": 0, "village_name": "dead", "player_id": 1,
+            "player_name": "p", "alliance_id": None, "alliance_name": "", "population": 50,
+            "state": "scouted_ready", "wall_level": 0, "residence_level": 0, "palace_level": 0,
+            "command_center_level": 0, "has_defenders": 0,
+            "resources_json": '{"wood": 4000, "clay": 4000, "iron": 4000, "crop": 4000}',
+        }
+        # Hun village with 5000 bowmen (t2) and only a few steppe riders (t4)
+        hun = VillageSupply(village_id=201, name="08", x=0, y=0, tribe=7,
+                            available_troops={"t2": 5000, "t4": 30}, population=800)
+        plan = plan_dead_farm_allocations([target], [hun])
+        self.assertEqual(len(plan.allocations), 1)
+        self.assertNotEqual(plan.allocations[0].unit, "t2")
+        self.assertIn(plan.allocations[0].unit, {"t4"})
+
+        # Teuton village whose only troops are spearmen: falls back to a suitable Teuton raider, never t2
+        teu = VillageSupply(village_id=202, name="11", x=0, y=0, tribe=2,
+                            available_troops={"t2": 3000}, population=500)
+        plan2 = plan_dead_farm_allocations([target], [teu])
+        for o in plan2.allocations:
+            self.assertNotEqual(o.unit, "t2")
+            self.assertTrue(is_raiding_unit(2, o.unit))
+
+        intel = SharedRaidIntel(attacker_tribe=7, unit="t2", troops=20, total_losses=0, total_carry=600)
+        mapped = map_prior_raid_troops(intel, raider_tribe=7, available_troops={"t2": 5000, "t5": 0})
+        self.assertIsNotNone(mapped)
+        self.assertNotEqual(mapped[0], "t2")
+
+    def test_unit_selection_matches_village_inventory_and_efficiency(self):
+        from travian.modules.dead_farm_combat import raiding_unit_score
+        from travian.modules.dead_farm_planner import VillageSupply, plan_dead_farm_allocations
+
+        target = {
+            "village_id": 9201, "x": 4, "y": 0, "village_name": "dead", "player_id": 1,
+            "player_name": "p", "alliance_id": None, "alliance_name": "", "population": 50,
+            "state": "scouted_ready", "wall_level": 0, "residence_level": 0, "palace_level": 0,
+            "command_center_level": 0, "has_defenders": 0,
+            "resources_json": '{"wood": 3000, "clay": 3000, "iron": 3000, "crop": 3000}',
+        }
+        # Roman village that trains Imperatoris (t5): choose t5 over slow infantry
+        roman = VillageSupply(village_id=301, name="10-Roman-3C", x=0, y=0, tribe=1,
+                              available_troops={"t1": 800, "t5": 300}, population=900)
+        plan = plan_dead_farm_allocations([target], [roman])
+        self.assertEqual(plan.allocations[0].unit, "t5")
+        self.assertGreater(raiding_unit_score(1, "t5"), raiding_unit_score(1, "t1"))
+
+        # Hun village whose cavalry is all away (home 0) but roster shows it owns t5:
+        # still pick t5 (owned, best haul rate), not a unit it does not train.
+        hun_away = VillageSupply(village_id=302, name="09-3C", x=0, y=0, tribe=7,
+                                 available_troops={}, roster_troops={"t4": 8000, "t5": 2300, "t6": 2400},
+                                 population=900)
+        plan2 = plan_dead_farm_allocations([target], [hun_away])
+        self.assertEqual(len(plan2.allocations), 1)
+        self.assertIn(plan2.allocations[0].unit, {"t4", "t5", "t6"})
+        self.assertEqual(plan2.allocations[0].unit, "t5")  # 105 carry * 15 speed / 2 upkeep is best
+
+        # Village owning only clubswinger-like infantry uses that owned suitable unit
+        teu = VillageSupply(village_id=303, name="11-Teuton-2C", x=0, y=0, tribe=2,
+                            available_troops={"t1": 400}, roster_troops={"t1": 400}, population=500)
+        plan3 = plan_dead_farm_allocations([target], [teu])
+        self.assertEqual(plan3.allocations[0].unit, "t1")
+
+    def test_existing_slot_with_different_unit_is_updated_in_game(self):
+        from unittest.mock import patch
+        from travian.automations.dead_farm import apply_tiered_sync_plan
+        from travian.modules.dead_farm_sync import TieredSlotAction, TieredSyncPlan
+
+        farm_lists = [{"id": 2236, "name": "auto-dead-probe", "village_id": 17314}]
+        slots = [{"list_id": 2236, "slot_id": 55, "x": -63, "y": 66, "active": True, "troops": {"t1": 50}}]
+        action = TieredSlotAction(
+            action="update_troops", village_id=1, x=-63, y=66, from_list="auto-dead-probe",
+            to_list="auto-dead-probe", unit="t5", troops=50, active=True, efficiency_ratio=None, reason="t",
+        )
+        calls = []
+
+        def fake_update(page, lid, sid, lname, **kw):
+            calls.append((lid, sid, kw.get("unit"), kw.get("troops")))
+            return True
+
+        with patch("travian.modules.farm_list.open_farm_lists"), \
+             patch("travian.automations.dead_farm._update_slot_troops_ui", side_effect=fake_update):
+            apply_tiered_sync_plan(object(), 17314, TieredSyncPlan(lists_to_create=[], actions=[action]),
+                                   farm_lists=farm_lists, slots=slots, dry_run=False)
+        self.assertEqual(calls, [(2236, 55, "t5", 50)])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -731,7 +731,16 @@ def apply_tiered_sync_plan(
                 t_sum = sum(int(v or 0) for v in raw_t.values() if int(v or 0) > 0)
             else:
                 t_sum = int(raw_t or 0)
-            slot_meta_by_key[skey] = {"active": bool(sl.get("active")), "troops": t_sum}
+            cur_unit = sl.get("unit")
+            if isinstance(raw_t, dict):
+                pos_units = [str(k) for k, v in raw_t.items() if int(v or 0) > 0]
+                if not cur_unit and pos_units:
+                    cur_unit = pos_units[0]
+            slot_meta_by_key[skey] = {
+                "active": bool(sl.get("active")),
+                "troops": t_sum,
+                "unit": cur_unit,
+            }
 
     # 2. Apply slot actions (strictly capped and strictly guarded)
     applied = 0
@@ -826,7 +835,9 @@ def apply_tiered_sync_plan(
                 continue
             try:
                 cur_t = int(meta.get("troops") or 0)
-                if cur_t != int(act.troops or 0) and int(act.troops or 0) > 0:
+                cur_u = meta.get("unit")
+                unit_changed = bool(act.unit) and bool(cur_u) and str(cur_u) != str(act.unit)
+                if (cur_t != int(act.troops or 0) or unit_changed) and int(act.troops or 0) > 0:
                     if _update_slot_troops_ui(
                         page,
                         lid,
@@ -1042,8 +1053,10 @@ def load_live_dead_farm_context(
     needed_tokens.extend(parse_csv_tokens(scout_cfg))
 
     villages_out: list[VillageSupply] = []
+    roster_memory = _load_roster_memory()
     for stub in stub_villages:
         troops: dict[str, int] = {}
+        roster: dict[str, int] = {}
         tribe = stub.tribe
         if not needed_tokens or village_matches_selector(stub, needed_tokens):
             try:
@@ -1052,8 +1065,20 @@ def load_live_dead_farm_context(
                 troops = {str(k): int(v) for k, v in raw_home.items() if int(v or 0) > 0}
                 if form_info.get("tribe") is not None:
                     tribe = int(form_info["tribe"])
+                totals = {}
+                try:
+                    from urllib.parse import urljoin as _uj
+                    from travian.modules.patrol import _goto as _pg
+                    _pg(page, _uj(page.url, f"/dorf1.php?newdid={int(stub.village_id)}"))
+                    page.wait_for_timeout(400)
+                    totals = _read_village_total_troops(page)
+                except Exception:
+                    totals = {}
+                roster = _update_roster_memory(roster_memory, stub.village_id, totals or raw_home)
             except Exception as exc:
                 print(f"dead_farm: failed reading troops for {stub.name} ({stub.village_id}): {exc}", flush=True)
+        if not roster:
+            roster = {str(u): int(c or 0) for u, c in (roster_memory.get(str(stub.village_id)) or {}).items()}
         villages_out.append(
             VillageSupply(
                 village_id=stub.village_id,
@@ -1062,8 +1087,10 @@ def load_live_dead_farm_context(
                 y=stub.y,
                 tribe=tribe,
                 available_troops=troops,
+                roster_troops={u: c for u, c in roster.items() if int(c or 0) > 0},
             )
         )
+    _save_roster_memory(roster_memory)
 
     return {
         "villages": villages_out,
@@ -1073,6 +1100,64 @@ def load_live_dead_farm_context(
         "slots": slots,
         **dedupe,
     }
+
+
+ROSTER_PATH = Path("data/dead_farm_roster.json")
+
+
+def _load_roster_memory() -> dict[str, dict[str, int]]:
+    import json
+
+    try:
+        data = json.loads(ROSTER_PATH.read_text())
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _update_roster_memory(memory: dict, village_id: int, totals: dict[str, int]) -> dict[str, int]:
+    """Remember the largest total count ever seen per unit (home + away troops)."""
+    key = str(int(village_id))
+    cur = {str(u): int(c or 0) for u, c in (memory.get(key) or {}).items()}
+    for u, c in (totals or {}).items():
+        cur[str(u)] = max(int(cur.get(str(u), 0) or 0), int(c or 0))
+    memory[key] = cur
+    return cur
+
+
+def _save_roster_memory(memory: dict) -> None:
+    import json
+
+    try:
+        ROSTER_PATH.parent.mkdir(parents=True, exist_ok=True)
+        ROSTER_PATH.write_text(json.dumps(memory, indent=2, sort_keys=True) + "\n")
+    except Exception as exc:
+        print(f"dead_farm: roster memory save failed: {exc}", flush=True)
+
+
+def _read_village_total_troops(page) -> dict[str, int]:
+    """Total troops the village owns (dorf1 #troops includes troops away on raids)."""
+    try:
+        rows = page.evaluate(
+            """() => {
+                const out = {};
+                for (const tr of document.querySelectorAll('#troops tr')) {
+                    const img = tr.querySelector('img.unit');
+                    const num = tr.querySelector('td.num');
+                    if (!img || !num) continue;
+                    const m = (img.className || '').match(/u(\\d+)/);
+                    if (!m) continue;
+                    const u = parseInt(m[1], 10);
+                    if (u < 1 || u > 70) continue;
+                    const idx = ((u - 1) % 10) + 1;
+                    out['t' + idx] = parseInt((num.innerText || '0').replace(/\\D/g, ''), 10) || 0;
+                }
+                return out;
+            }"""
+        )
+        return {str(k): int(v or 0) for k, v in (rows or {}).items()}
+    except Exception:
+        return {}
 
 
 def run_dead_farm_cycle(
@@ -1416,10 +1501,13 @@ def run_dead_farm_cycle(
                         raider_objs_ft,
                         key=lambda r: (_tdist(r.x, r.y, tx, ty, map_radius=map_radius), r.village_id),
                     )
+                    ft_inventory = dict(nearest_r.available_troops)
+                    for _u, _c in (getattr(nearest_r, "roster_troops", None) or {}).items():
+                        ft_inventory[_u] = max(int(ft_inventory.get(_u, 0) or 0), int(_c or 0))
                     mapped = map_prior_raid_troops(
                         intel,
                         nearest_r.tribe,
-                        nearest_r.available_troops,
+                        ft_inventory,
                         max_wave_troops=max_probe_wave,
                     )
                     if mapped is None:

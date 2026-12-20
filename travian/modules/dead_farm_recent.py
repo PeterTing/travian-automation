@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 from html.parser import HTMLParser
 
 from travian.modules.dead_farm_combat import TRIBE_UNITS, get_unit_stats, min_troops_for_unit
+from travian.modules.dead_farm_combat import is_raiding_unit, raiding_unit_score
 
 _IREPORT_RE = re.compile(r"\biReport(\d+)\b")
 _CARRY_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
@@ -330,7 +331,7 @@ def map_prior_raid_troops(
     same_tribe_candidate: tuple[str, int, int] | None = None
     if intel.attacker_tribe == raider_tribe and intel.unit:
         stats = get_unit_stats(raider_tribe, intel.unit)
-        if stats and stats["category"] != "scout" and stats["attack"] > 0:
+        if stats and is_raiding_unit(raider_tribe, intel.unit):
             avail = int(available_troops.get(intel.unit, 0) or 0)
             floor = min_troops_for_unit(raider_tribe, intel.unit)
             want = max(floor, min(int(intel.troops), cap))
@@ -343,8 +344,14 @@ def map_prior_raid_troops(
     best_enough: tuple[float, str, int] | None = None
     best_roster: tuple[float, str, int] | None = None
     best_standard: tuple[float, str, int] | None = None
+    owned_units = {
+        u for u, c in (available_troops or {}).items()
+        if int(c or 0) > 0 and is_raiding_unit(raider_tribe, u)
+    }
     for unit, stats in tribe_units.items():
-        if stats["category"] == "scout" or stats["attack"] <= 0 or stats["carry"] <= 0:
+        if not is_raiding_unit(raider_tribe, unit):
+            continue
+        if owned_units and unit not in owned_units:
             continue
         avail = int(available_troops.get(unit, 0) or 0)
         floor = min_troops_for_unit(raider_tribe, unit)
@@ -352,7 +359,7 @@ def map_prior_raid_troops(
             want = max(floor, min(math.ceil(target_carry / int(stats["carry"])), cap))
         else:
             want = max(floor, min(int(intel.troops), cap))
-        score = float(stats["speed"]) * float(stats["carry"]) / max(1.0, float(stats["upkeep"]))
+        score = raiding_unit_score(raider_tribe, unit)
         if avail >= want:
             if best_enough is None or score > best_enough[0]:
                 best_enough = (score, unit, want)

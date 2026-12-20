@@ -11,6 +11,8 @@ import math
 from dataclasses import dataclass, field
 
 from travian.modules.dead_farm_combat import (
+    is_raiding_unit,
+    raiding_unit_score,
     DEFAULT_MAX_EXPECTED_LOSS,
     TRIBE_UNITS,
     get_unit_stats,
@@ -87,6 +89,8 @@ class VillageSupply:
     smithy_levels: dict[str, int] = field(default_factory=dict)
     tournament_square: int = 0
     population: float = 100.0
+    # Units the village owns in total (home + away), used to match raiding unit choice.
+    roster_troops: dict[str, int] = field(default_factory=dict)
 
 
 def _village_token_match_score(village: VillageSupply, token: str) -> int:
@@ -263,7 +267,7 @@ def evaluate_village_unit_option(
 ) -> DeadFarmOption | None:
     """Evaluate a single (source_village, unit) option for raiding a dead farm."""
     stats = get_unit_stats(village.tribe, unit)
-    if not stats or stats["attack"] <= 0 or stats["carry"] <= 0 or stats["category"] == "scout":
+    if not stats or not is_raiding_unit(village.tribe, unit):
         return None
 
     tx, ty = int(target["x"]), int(target["y"])
@@ -399,10 +403,12 @@ def plan_dead_farm_allocations(
        then falling back to the tribe's best standard raiding unit).
     """
     metrics_map = raid_metrics_by_vid or {}
-    initial_roster: dict[int, dict[str, int]] = {
-        v.village_id: {u: max(0, int(c)) for u, c in v.available_troops.items() if int(c or 0) > 0}
-        for v in villages
-    }
+    initial_roster: dict[int, dict[str, int]] = {}
+    for v in villages:
+        counts = {u: max(0, int(c)) for u, c in v.available_troops.items() if int(c or 0) > 0}
+        for u, c in (getattr(v, "roster_troops", None) or {}).items():
+            counts[u] = max(counts.get(u, 0), max(0, int(c or 0)))
+        initial_roster[v.village_id] = {u: c for u, c in counts.items() if c > 0 and is_raiding_unit(v.tribe, u)}
     remaining: dict[int, dict[str, int]] = {
         vid: dict(units) for vid, units in initial_roster.items()
     }
@@ -424,7 +430,7 @@ def plan_dead_farm_allocations(
         for village in villages:
             tribe_units = TRIBE_UNITS.get(village.tribe, {})
             for unit, stats in tribe_units.items():
-                if stats["category"] == "scout" or stats["attack"] <= 0 or stats["carry"] <= 0:
+                if not is_raiding_unit(village.tribe, unit):
                     continue
                 if not allow_under_surplus and remaining.get(village.village_id, {}).get(unit, 0) <= 0:
                     continue
@@ -450,7 +456,12 @@ def plan_dead_farm_allocations(
             unprofitable.append(vid)
         else:
             opts.sort(
-                key=lambda o: (o.net_resources_per_hr, o.efficiency_ratio, -o.distance),
+                key=lambda o: (
+                    o.net_resources_per_hr,
+                    raiding_unit_score(o.tribe, o.unit),
+                    o.efficiency_ratio,
+                    -o.distance,
+                ),
                 reverse=True,
             )
             options_by_target[vid] = opts
@@ -471,6 +482,12 @@ def plan_dead_farm_allocations(
 
     for vid in ranked_vids:
         opts = options_by_target[vid]
+        owned_opts = [
+            o for o in opts
+            if initial_roster.get(o.source_village_id, {}).get(o.unit, 0) > 0
+        ]
+        if owned_opts:
+            opts = owned_opts
         chosen: DeadFarmOption | None = None
         for opt in opts:
             avail = remaining.get(opt.source_village_id, {}).get(opt.unit, 0)
@@ -487,8 +504,9 @@ def plan_dead_farm_allocations(
             if roster_opts:
                 roster_opts.sort(
                     key=lambda o: (
-                        remaining.get(o.source_village_id, {}).get(o.unit, 0) > 0,
                         o.net_resources_per_hr,
+                        raiding_unit_score(o.tribe, o.unit),
+                        initial_roster.get(o.source_village_id, {}).get(o.unit, 0),
                         o.efficiency_ratio,
                         -o.distance,
                     ),

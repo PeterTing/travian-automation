@@ -111,6 +111,37 @@ TRIBE_UNITS: dict[int, dict[str, dict]] = {
 }
 
 
+# Units genuinely suitable for raiding per tribe (Travian T4.6 stats above).
+# Excluded: scouts, siege/chiefs/settlers (not modelled here), and pure defensive or
+# poor-raiding units: Roman Praetorian (t2), Teuton Spearman (t2), Gaul Phalanx (t1),
+# Egyptian Slave Militia (t1) and Ash Warden (t2), Hun Bowman (t2), Spartan Shield (t3).
+RAIDING_UNITS_BY_TRIBE: dict[int, frozenset[str]] = {
+    1: frozenset({"t1", "t3", "t5", "t6"}),
+    2: frozenset({"t1", "t3", "t5", "t6"}),
+    3: frozenset({"t2", "t4", "t5", "t6"}),
+    6: frozenset({"t3", "t5", "t6"}),
+    7: frozenset({"t1", "t4", "t5", "t6"}),
+    8: frozenset({"t1", "t4", "t5", "t6"}),
+}
+
+
+def is_raiding_unit(tribe: int, unit: str) -> bool:
+    """True when this tribe's unit is suitable for dead-farm raiding."""
+    stats = get_unit_stats(tribe, unit)
+    if not stats or stats["category"] == "scout" or stats["attack"] <= 0 or stats["carry"] <= 0:
+        return False
+    allowed = RAIDING_UNITS_BY_TRIBE.get(int(tribe))
+    return True if allowed is None else str(unit) in allowed
+
+
+def raiding_unit_score(tribe: int, unit: str) -> float:
+    """Haul-rate score of one raiding unit: carry * speed / upkeep (higher is better)."""
+    stats = get_unit_stats(tribe, unit)
+    if not stats:
+        return 0.0
+    return float(stats["carry"]) * float(stats["speed"]) / max(1.0, float(stats["upkeep"]))
+
+
 def _round_to(step: float, n: float) -> float:
     return round(n / step) * step
 
