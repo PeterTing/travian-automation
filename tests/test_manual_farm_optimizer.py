@@ -195,7 +195,7 @@ class SizingTests(unittest.TestCase):
         a = ups[0]
         self.assertEqual(a.reason, "downsize_low_fill")
         self.assertEqual(a.unit, "t1")
-        self.assertEqual(a.to_troops, 1)  # ceil(20/50*1.15) = 1
+        self.assertEqual(a.to_troops, 2)  # ceil(20/50*1.15) = 1, raised to base-defence floor n_min = 2
         self.assertLess(a.to_troops, a.from_troops)
 
     def test_downsize_respects_passive_defense_floor(self):
@@ -393,3 +393,62 @@ class AutoDeadLiveSlotPreferenceTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ZeroLossFloorTests(unittest.TestCase):
+    """683f9c7 / c517d14: wall = 0 still has base defence 10, so t1 floor is >= 2."""
+
+    def test_floor_with_wall_zero_is_at_least_two_for_t1(self):
+        for tribe in (1, 2, 3, 6, 7):
+            n = mfo._zero_loss_floor(
+                attacker_tribe=tribe, unit="t1", defender_tribe=1, wall_level=0,
+                residence_level=0, attacker_pop=500.0, defender_pop=50.0,
+            )
+            self.assertGreaterEqual(n, 2, tribe)
+
+    def test_unscouted_target_is_not_downsized_to_one(self):
+        # No defence record at all (unscouted manual target) -> defaults were treated as wall 0.
+        p = plan([flist(1, "dead", vid=1)], [slot(1, 1, 1, 1, "t1", 5, haul=5, bmax=250)],
+                 village_tribes={1: 7},
+                 raid_metrics_by_vid={1001: metrics(1001, 10, 5.0, steady=5.0)})
+        for a in p.actions:
+            if a.action == "update_troops":
+                self.assertGreaterEqual(a.to_troops, 2)
+
+    def test_active_row_below_floor_is_restored(self):
+        p = plan([flist(1, "dead", vid=1)], [slot(1, 1, -90, 68, "t1", 1, haul=40, bmax=50)],
+                 village_tribes={1: 7})
+        ups = [a for a in p.actions if a.action == "update_troops"]
+        self.assertEqual([(a.reason, a.from_troops, a.to_troops) for a in ups], [("restore_below_n_min", 1, 2)])
+
+    def test_inactive_row_below_floor_is_restored_without_activation(self):
+        p = plan([flist(1, "dead", vid=1)], [slot(1, 1, -90, 68, "t1", 1, active=False, icon="3", haul=0, bmax=0)],
+                 village_tribes={1: 7})
+        self.assertEqual([(a.action, a.reason, a.to_troops) for a in p.actions],
+                         [("update_troops", "restore_inactive_below_n_min", 2)])
+
+    def test_inactive_row_at_floor_is_left_alone(self):
+        p = plan([flist(1, "dead", vid=1)], [slot(1, 1, -90, 68, "t1", 2, active=False, icon="3", haul=0, bmax=0)],
+                 village_tribes={1: 7})
+        self.assertEqual(p.actions, [])
+
+
+class SlotMenuDomClickTests(unittest.TestCase):
+    def test_menu_click_refinds_row_by_slot_id(self):
+        seen = {}
+
+        class P:
+            def evaluate(self, js, arg=None):
+                seen["js"] = js
+                seen["arg"] = arg
+                return True
+        self.assertTrue(mfo._slot_menu_dom_click(P(), 12345))
+        self.assertIn('data-slot-id="', seen["js"])
+        self.assertEqual(seen["arg"], "12345")
+
+    def test_menu_click_returns_false_when_evaluate_throws(self):
+        class P:
+            def evaluate(self, js, arg=None):
+                raise RuntimeError("detached")
+        self.assertFalse(mfo._slot_menu_dom_click(P(), 1))
+        self.assertFalse(mfo._edit_entry_dom_click(P()))

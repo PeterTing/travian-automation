@@ -233,6 +233,69 @@ def _undersized_wave(slot: dict[str, Any], source_tribe: int | None, target_trib
     return sum(units.values()) < min(floors)
 
 
+
+def _wiped_by_earlier_undersized_wave(
+    slot: dict[str, Any],
+    source_tribe: int | None,
+    target_tribe: int | None,
+    scouted_defenders: set[int] | None = None,
+    target_vid: int | None = None,
+) -> bool:
+    """Red total wipe (no loot) on a single t1 row sitting at exactly the zero-loss floor.
+
+    Farm-list raids take a round trip; a t1=1 wave sent before manual_opt restored the row to
+    t1=2 can land after the restore, so the slot now shows t1=2 while the wipe came from t1=1.
+    Only applies when no scout report ever saw defenders in that village.
+    """
+    if _slot_colour(slot) != "red":
+        return False
+    haul = slot.get("last_raid_haul")
+    try:
+        if haul is None or float(haul) > 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    troops = slot.get("troops") or slot.get("troop") or {}
+    if not isinstance(troops, dict) or not source_tribe:
+        return False
+    units = {str(u): int(c or 0) for u, c in troops.items() if int(c or 0) > 0 and str(u) != "t10"}
+    if list(units) != ["t1"]:
+        return False
+    try:
+        from travian.modules.dead_farm_combat import min_troops_for_unit, solve_min_zero_loss_troops
+        floor = max(1, int(min_troops_for_unit(int(source_tribe), "t1") or 1))
+        sol = solve_min_zero_loss_troops(
+            attacker_tribe=int(source_tribe), unit="t1", defender_tribe=int(target_tribe or 1)
+        )
+        if sol is not None:
+            floor = max(floor, int(sol.n_min))
+    except Exception:
+        return False
+    if units["t1"] > floor:
+        return False
+    if scouted_defenders and target_vid is not None and int(target_vid) in scouted_defenders:
+        return False
+    slot["_pp_target_vid"] = target_vid
+    return True
+
+
+def _villages_with_scouted_defenders(store, server: str) -> set[int]:
+    out: set[int] = set()
+    try:
+        with store._connect() as conn:
+            for r in conn.execute(
+                "SELECT DISTINCT village_id FROM scout_reports WHERE server = ? AND has_defenders = 1", (server,)
+            ):
+                out.add(int(r[0]))
+            for r in conn.execute(
+                "SELECT village_id FROM dead_farm_targets WHERE server = ? AND has_defenders = 1", (server,)
+            ):
+                out.add(int(r[0]))
+    except Exception:
+        pass
+    return out
+
+
 def _tribe_by_village(store, server: str) -> dict[int, int]:
     out: dict[int, int] = {}
     try:
@@ -299,6 +362,7 @@ def collect_troop_triggers(
             rows_by_lid.setdefault(int(sl["list_id"]), []).append(sl)
     name_by_lid: dict[int, dict] = {int(fl["id"]): fl for fl in (farm_lists or []) if fl.get("id") is not None}
     tribes = _tribe_by_village(store, server)
+    scouted_defenders = _villages_with_scouted_defenders(store, server)
     undersized_vids: set[int] = set()
     adequate_vids: set[int] = set()
     for lid, fl in name_by_lid.items():
@@ -318,7 +382,10 @@ def collect_troop_triggers(
                 if src_tribe is None and sl.get("village_id") is not None:
                     src_tribe = tribes.get(int(sl["village_id"]))
                 tgt_tribe = tribes.get(int(o_chk["village_id"]))
-                if _undersized_wave(sl, src_tribe, tgt_tribe):
+                _tv = int(o_chk["village_id"])
+                if _undersized_wave(sl, src_tribe, tgt_tribe) or _wiped_by_earlier_undersized_wave(
+                    sl, src_tribe, tgt_tribe, scouted_defenders, _tv
+                ):
                     undersized_vids.add(int(o_chk["village_id"]))
                     skip_live = True
                 else:
