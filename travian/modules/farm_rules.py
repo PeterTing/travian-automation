@@ -34,7 +34,7 @@ SEND_TARGET_LATEST_SECONDS = 10 * 60 + 40
 SEND_HARD_SECONDS = 10 * 60 + 50
 # Actual send cadence is randomized in [600, 640]s (live median ~610s, mean ~612s).
 # Using 610s avoids cliff-edge +1 wave overcounts on ~100 min outer oases while staying below the mean.
-PLAN_GAP_SECONDS = SEND_EARLIEST_SECONDS + 15
+PLAN_GAP_SECONDS = SEND_EARLIEST_SECONDS + 16
 GRACE_SLACK_SECONDS = 90
 # The follow-up wave must land at least this long after the clearing wave.
 FOLLOW_MARGIN_SECONDS = 30
@@ -439,7 +439,7 @@ def steady_troop_need(
     for key, disc in discrete.items():
         max_list = max((bag.get(key, 0) for bag in by_list.values()), default=0)
         # Rows are sent staggered across [600, 640]s rather than as one 100-row simultaneous burst.
-        burst = min(max_list, max(10, math.ceil(max_list * 0.08)))
+        burst = min(max_list, max(6, math.ceil(max_list * 0.05)))
         cont = math.ceil(exact.get(key, 0.0)) + burst
         out[key] = min(disc, cont)
     return out
@@ -513,6 +513,10 @@ def dead_farm_surplus_budget(
     *,
     tribe=None,
     total_owned: dict | None = None,
+    world_speed: float = 1.0,
+    artifact: float = 1.0,
+    ts_level: int = 0,
+    open_pending: int = 0,
 ) -> dict[str, int]:
     """Single source of truth for per-village, per-unit troop surplus available to dead farms.
 
@@ -524,6 +528,8 @@ def dead_farm_surplus_budget(
     - Otherwise, caps each unit by BOTH:
         1. home[u] - ceil(active_oasis_burst[u] * CLEAR_DEMAND_BUFFER)
         2. total_owned[u] - ceil(all_oasis_steady[u] * CLEAR_DEMAND_BUFFER)  (when total_owned is given)
+    - While open_pending > 0 (farm plan is actively clearing & reopening oasis rows), the
+      village's clearing unit is reserved (0 dead-farm surplus) so clearing waves are never starved.
     """
     if not home:
         return {}
@@ -537,11 +543,17 @@ def dead_farm_surplus_budget(
                 if int(c or 0) > 0:
                     out[str(u)] = 0
         return out
-    active_dem = clear_demand(tribe, active_oasis, [], None)
+    active_dem = clear_demand(
+        tribe, active_oasis, [], None,
+        world_speed=world_speed, artifact=artifact, ts_level=ts_level,
+    )
     burst = active_dem.get("burst") or {}
     all_steady: dict[str, int] = {}
     if total_owned:
-        all_steady = clear_demand(tribe, oasis_rows, [], None).get("steady") or {}
+        all_steady = clear_demand(
+            tribe, oasis_rows, [], None,
+            world_speed=world_speed, artifact=artifact, ts_level=ts_level,
+        ).get("steady") or {}
     for unit in set(out) | set(burst) | set(all_steady):
         home_reserve = math.ceil(int(burst.get(unit, 0) or 0) * CLEAR_DEMAND_BUFFER)
         avail = max(0, int(home.get(unit, 0) or 0) - home_reserve)
@@ -550,6 +562,15 @@ def dead_farm_surplus_budget(
             total_avail = max(0, int(total_owned.get(unit, 0) or 0) - steady_reserve)
             avail = min(avail, total_avail)
         out[str(unit)] = avail
+    if int(open_pending or 0) > 0:
+        cu = CLEAR_UNIT.get(tribe)
+        if cu:
+            out[str(cu)] = 0
+        elif tribe is None:
+            for r in oasis_rows:
+                for u, c in (r.get("troops") or {}).items():
+                    if int(c or 0) > 0:
+                        out[str(u)] = 0
     return out
 
 
@@ -1639,11 +1660,13 @@ def apply_runtime_overrides(overrides: dict | None) -> dict:
     applied: dict = {}
     if "send_earliest_sec" in overrides and overrides["send_earliest_sec"] is not None:
         SEND_EARLIEST_SECONDS = int(overrides["send_earliest_sec"])
-        PLAN_GAP_SECONDS = SEND_EARLIEST_SECONDS + 10
         applied["send_earliest_sec"] = SEND_EARLIEST_SECONDS
     if "send_latest_sec" in overrides and overrides["send_latest_sec"] is not None:
         SEND_TARGET_LATEST_SECONDS = int(overrides["send_latest_sec"])
         applied["send_latest_sec"] = SEND_TARGET_LATEST_SECONDS
+    if ("send_earliest_sec" in applied) or ("send_latest_sec" in applied):
+        span = max(0, SEND_TARGET_LATEST_SECONDS - SEND_EARLIEST_SECONDS)
+        PLAN_GAP_SECONDS = SEND_EARLIEST_SECONDS + round(span * 0.4)
     if "send_hard_sec" in overrides and overrides["send_hard_sec"] is not None:
         SEND_HARD_SECONDS = int(overrides["send_hard_sec"])
         applied["send_hard_sec"] = SEND_HARD_SECONDS

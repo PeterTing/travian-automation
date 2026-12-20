@@ -246,30 +246,54 @@ def fetch_and_ingest_scout_reports(
     failed_name = str(get_param(config, "dead_farm.failed_list_name"))
 
     scouting_url = f"{server.rstrip('/')}/report/scouting"
-    try:
-        _goto(page, scouting_url)
-        page.wait_for_timeout(800)
-        rows = page.evaluate(
-            """() => {
-                const out = [];
-                for (const tr of document.querySelectorAll("table#overview tbody tr")) {
-                    const cb = tr.querySelector("input[type=checkbox]");
-                    const a = tr.querySelector("a[href^='?id='], a[href*='report?id='], a[href*='berichte.php?id=']");
-                    if (!a) continue;
-                    const href = a.getAttribute("href") || "";
-                    let rid = cb ? String(cb.value || "").trim() : "";
-                    if (!rid) {
-                        const m = href.match(/[?&]id=([^&%|]+)/);
-                        rid = m ? m[1] : href;
+    rows: list[dict[str, Any]] = []
+    seen_rids: set[str] = set()
+    max_pages = max(1, min(5, (int(limit) + 9) // 10 + 1))
+    for page_num in range(1, max_pages + 1):
+        page_url = scouting_url if page_num == 1 else f"{scouting_url}?page={page_num}"
+        try:
+            _goto(page, page_url)
+            page.wait_for_timeout(700)
+            page_rows = page.evaluate(
+                """() => {
+                    const out = [];
+                    for (const tr of document.querySelectorAll("table#overview tbody tr")) {
+                        const cb = tr.querySelector("input[type=checkbox]");
+                        const a = tr.querySelector("a[href^='?id='], a[href*='report?id='], a[href*='berichte.php?id=']");
+                        if (!a) continue;
+                        const href = a.getAttribute("href") || "";
+                        let rid = cb ? String(cb.value || "").trim() : "";
+                        if (!rid) {
+                            const m = href.match(/[?&]id=([^&%|]+)/);
+                            rid = m ? m[1] : href;
+                        }
+                        out.push({ report_id: rid, href: href, text: (a.innerText || "").trim() });
                     }
-                    out.push({ report_id: rid, href: href, text: (a.innerText || "").trim() });
-                }
-                return out;
-            }"""
-        ) or []
-    except Exception as exc:
-        print(f"dead_farm: failed reading scout reports list: {exc}", flush=True)
-        return []
+                    return out;
+                }"""
+            ) or []
+        except Exception as exc:
+            if page_num == 1:
+                print(f"dead_farm: failed reading scout reports list: {exc}", flush=True)
+                return []
+            break
+        if not isinstance(page_rows, list) or not page_rows:
+            break
+        new_unprocessed = 0
+        added_this_page = 0
+        for r in page_rows:
+            if not isinstance(r, dict):
+                continue
+            rid = str(r.get("report_id") or "").strip()
+            if not rid or rid in seen_rids:
+                continue
+            seen_rids.add(rid)
+            rows.append(r)
+            added_this_page += 1
+            if not store.is_scout_report_processed(server, rid):
+                new_unprocessed += 1
+        if added_this_page == 0 or len(page_rows) < 10 or new_unprocessed == 0 or sum(1 for r in rows if not store.is_scout_report_processed(server, str(r.get("report_id") or ""))) >= limit:
+            break
 
     targets_by_coord: dict[tuple[int, int], int] = {
         (int(t["x"]), int(t["y"])): int(t["village_id"])
@@ -652,6 +676,8 @@ def apply_tiered_sync_plan(
     dry_run: bool = True,
     max_actions: int = 20,
     list_prefix: str = "auto-dead",
+    store: DeadFarmStore | None = None,
+    server: str | None = None,
 ) -> dict[str, Any]:
     """Apply a TieredSyncPlan to bot-managed auto-dead-* farm lists in-game.
 
@@ -780,6 +806,8 @@ def apply_tiered_sync_plan(
                     existing_coords.add(coord)
                     summary["added"] += 1
                     applied += 1
+                    if store is not None and server:
+                        store.update_target(server, act.village_id, farm_list_name=act.to_list, slot_active=1 if act.active else 0)
                 else:
                     summary["errors"].append(f"add:{act.to_list}:{act.x}|{act.y}:ui_returned_false")
             except Exception as exc:
@@ -797,6 +825,8 @@ def apply_tiered_sync_plan(
                 if res:
                     summary["deactivated"] += 1
                     applied += 1
+                    if store is not None and server and act.reason != "moved_or_duplicate_on_other_village":
+                        store.update_target(server, act.village_id, farm_list_name=act.to_list, slot_active=0)
                 else:
                     summary["errors"].append(f"deactivate:{act.to_list}:{act.x}|{act.y}:failed")
             except Exception as exc:
@@ -838,6 +868,8 @@ def apply_tiered_sync_plan(
                 if ok:
                     summary["added"] += 1
                     applied += 1
+                    if store is not None and server:
+                        store.update_target(server, act.village_id, farm_list_name=act.to_list, slot_active=1 if act.active else 0)
                 else:
                     summary["errors"].append(f"move:{act.to_list}:{act.x}|{act.y}:ui_returned_false")
             except Exception as exc:
@@ -1849,6 +1881,30 @@ def run_dead_farm_cycle(
     except Exception as _exc:
         print(f"dead_farm: surplus rebalance skipped {type(_exc).__name__}: {_exc}", flush=True)
 
+    # Compute single canonical owner village per target coord across all bot-managed lists
+    # so moved targets and any pre-existing cross-village duplicates are cleanly deactivated
+    # on non-owner villages (never left active on two villages at once).
+    canonical_owner: dict[tuple[int, int], int] = {}
+    for _c, _dest in rebalanced_to.items():
+        canonical_owner[_c] = int(_dest)
+    for _vid, _vp in per_village_plans.items():
+        for _opt in list(_vp.tiered_allocations) + list(_vp.probe_allocations) + list(fast_track_by_raider.get(_vid, ())):
+            _c = (int(_opt.target_x), int(_opt.target_y))
+            canonical_owner.setdefault(_c, int(_vid))
+    if effective_slots_by_village:
+        _active_owners_by_coord: dict[tuple[int, int], list[tuple[int, int]]] = {}
+        _coord_by_tvid = {int(t["village_id"]): (int(t["x"]), int(t["y"])) for t in all_targets}
+        for _svid, _smap in effective_slots_by_village.items():
+            for _tvid, _meta in (_smap or {}).items():
+                if _meta.get("active") and _tvid in _coord_by_tvid:
+                    _c = _coord_by_tvid[_tvid]
+                    _rank = _managed_list_rank(_meta.get("list_name", ""), pending_list_name, failed_list_name)
+                    _active_owners_by_coord.setdefault(_c, []).append((_rank, -int(_svid)))
+        for _c, _owners in _active_owners_by_coord.items():
+            if len(_owners) > 1 and _c not in canonical_owner:
+                _best = max(_owners)
+                canonical_owner[_c] = -_best[1]
+
     sync_plans: dict[int, TieredSyncPlan] = {}
     for vid, vplan in per_village_plans.items():
         ft_opts = fast_track_by_raider.get(vid, [])
@@ -1867,8 +1923,9 @@ def run_dead_farm_cycle(
                 other_managed.update(ocoords)
         # Rows moved here by surplus rebalance may still sit (inactive) on their old village.
         other_managed -= {c for c in rebalanced_coords if rebalanced_to.get(c) == vid}
-        # Rows moved away from this village must not be planned back onto it.
+        # Rows moved away from this village or owned by another village must be deactivated here.
         moved_away = {c for c in rebalanced_coords if rebalanced_from.get(c) == vid}
+        deact_here = {c for c, owner in canonical_owner.items() if owner != vid} | moved_away
         sync_plans[vid] = build_tiered_sync_plan(
             db,
             server,
@@ -1885,6 +1942,7 @@ def run_dead_farm_cycle(
             failed_list_name=failed_list_name,
             target_village_ids=relevant_ids,
             excluded_coords=external_coords | other_managed | moved_away,
+            deactivate_coords=deact_here,
             trust_live_slots=(live_slots_by_village is not None),
             excluded_village_ids=excluded_vids,
         )
@@ -1930,9 +1988,22 @@ def run_dead_farm_cycle(
             _home = {str(u): int(c or 0) for u, c in (_v.available_troops or {}).items()}
             if not _home:
                 continue
-            _plan_totals2 = ((config.get("automations") or {}).get("farm_list") or {}).get("rules", {}).get("plan_total") or {}
+            from travian.modules.farm_rules import speed_inputs as _df_speed_inputs
+            _fl_rules2 = ((config.get("automations") or {}).get("farm_list") or {}).get("rules") or {}
+            _plan_totals2 = _fl_rules2.get("plan_total") or {}
             _tot2 = _plan_totals2.get(str(int(_vid))) or getattr(_v, "roster_troops", None) or None
-            _budget = _oasis_surplus_budget(_home, _oasis_rows, tribe=_v.tribe, total_owned=_tot2)
+            _art2, _ts2 = _df_speed_inputs(_fl_rules2, str(int(_vid)), ts)
+            _pend2 = int((_fl_rules2.get("open_pending") or {}).get(str(int(_vid))) or 0)
+            _budget = _oasis_surplus_budget(
+                _home,
+                _oasis_rows,
+                tribe=_v.tribe,
+                total_owned=_tot2,
+                world_speed=float(get_param(config, "dead_farm.world_speed")),
+                artifact=_art2,
+                ts_level=_ts2,
+                open_pending=_pend2,
+            )
             _cur_active: dict[int, bool] = {}
             for _tvid, _meta in ((effective_slots_by_village or {}).get(int(_vid), {}) or {}).items():
                 _ln = str(_meta.get("list_name") or "").lower()
@@ -1979,6 +2050,8 @@ def run_dead_farm_cycle(
                 ),
                 dry_run=effective_dry_run,
                 max_actions=40,
+                store=db,
+                server=server,
             )
 
     # The sync above ran on the snapshot taken before the UI changes, so re-read the managed

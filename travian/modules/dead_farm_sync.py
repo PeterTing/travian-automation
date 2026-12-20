@@ -98,6 +98,7 @@ def build_tiered_sync_plan(
     list_prefix: str = "auto-dead",
     target_village_ids: set[int] | None = None,
     excluded_coords: set[tuple[int, int]] | None = None,
+    deactivate_coords: set[tuple[int, int]] | None = None,
     trust_live_slots: bool = False,
     excluded_village_ids: set[int] | None = None,
 ) -> TieredSyncPlan:
@@ -109,6 +110,7 @@ def build_tiered_sync_plan(
     has_live_slots = bool(trust_live_slots) and existing_slots_by_vid is not None
     slots_map = existing_slots_by_vid or {}
     excl = {(int(cx), int(cy)) for cx, cy in (excluded_coords or set())}
+    deact = {(int(cx), int(cy)) for cx, cy in (deactivate_coords or set())}
 
     needed_lists: set[str] = set()
     actions: list[TieredSlotAction] = []
@@ -118,6 +120,23 @@ def build_tiered_sync_plan(
         if target_village_ids is not None and vid not in target_village_ids:
             continue
         x, y = int(target["x"]), int(target["y"])
+        cur_slot_pre = slots_map.get(vid)
+        if (x, y) in deact:
+            if has_live_slots and cur_slot_pre and cur_slot_pre.get("list_name") and cur_slot_pre.get("active"):
+                actions.append(TieredSlotAction(
+                    action="deactivate",
+                    village_id=vid,
+                    x=x,
+                    y=y,
+                    from_list=cur_slot_pre.get("list_name"),
+                    to_list=cur_slot_pre.get("list_name"),
+                    unit=cur_slot_pre.get("unit"),
+                    troops=int(cur_slot_pre.get("troops") or 0),
+                    active=False,
+                    efficiency_ratio=None,
+                    reason="moved_or_duplicate_on_other_village",
+                ))
+            continue
         if (x, y) in excl:
             continue
         excl_vids = excluded_village_ids or set()

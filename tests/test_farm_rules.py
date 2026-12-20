@@ -263,7 +263,7 @@ class TroopPlan(unittest.TestCase):
 
     def test_reopen_margin_is_one_point_five_percent(self):
         self.assertEqual(rules.REOPEN_HEADROOM, 0.005)
-        self.assertEqual(rules.PLAN_GAP_SECONDS, 615)
+        self.assertEqual(rules.PLAN_GAP_SECONDS, 616)
         self.assertEqual(rules.CLEAR_STEADY_MARGIN, 0.0)
         rows = [slot(list_id=1, x=i, y=0, order=i, active=False, troops={"t5": 1}, distance=1.0) for i in range(110)]
         # With PLAN_GAP_SECONDS=615 and burst=0.08 (min 10), steady need for N distance=1 rows is ceil(N*trip/615)+10
@@ -282,7 +282,7 @@ class TroopPlan(unittest.TestCase):
         self.assertEqual(discrete, 1370)
         # Continuous exact + largest single list wave (83) is strictly tighter than naive discrete sum
         self.assertLess(steady["t6"], discrete)
-        self.assertEqual(steady["t6"], math.ceil(137 * (5657.142857142857 / 615.0)) + 10)
+        self.assertEqual(steady["t6"], math.ceil(137 * (5657.142857142857 / 616.0)) + 6)
 
     def test_no_reopen_while_closing(self):
         rows = self.rows([True, True, True, False])
@@ -803,3 +803,32 @@ class InflightTroopsTests(unittest.TestCase):
         rules.prune_rules(a, t0 + rules.ROW_SENDS_KEEP_SECONDS + 100.0)
         self.assertEqual(a["row_sends"], {"1:1:1": [t0 + 600.0]})
         self.assertEqual(a["row_opened_at"], {})
+
+
+class SurplusAndOverridesRegressionTests(unittest.TestCase):
+    def test_apply_runtime_overrides_preserves_mean_plan_gap(self):
+        orig_e, orig_l, orig_g = (
+            rules.SEND_EARLIEST_SECONDS,
+            rules.SEND_TARGET_LATEST_SECONDS,
+            rules.PLAN_GAP_SECONDS,
+        )
+        try:
+            rules.apply_runtime_overrides({"send_earliest_sec": 600, "send_latest_sec": 640})
+            self.assertEqual(rules.PLAN_GAP_SECONDS, 616)
+        finally:
+            rules.SEND_EARLIEST_SECONDS = orig_e
+            rules.SEND_TARGET_LATEST_SECONDS = orig_l
+            rules.PLAN_GAP_SECONDS = orig_g
+
+    def test_surplus_budget_blocks_oasis_unit_when_tribe_and_open_pending_passed(self):
+        rows = [
+            {"list_id": 1931, "x": 73 + i, "y": 61, "distance": 10 + i * 1.5, "active": (i < 4), "troops": {"t1": 1, "t6": 1}}
+            for i in range(25)
+        ]
+        home = {"t1": 119, "t6": 1480}
+        total = {"t1": 490, "t6": 1929}
+        b = rules.dead_farm_surplus_budget(
+            home, rows, tribe=2, total_owned=total, world_speed=1.0, artifact=1.0, ts_level=15, open_pending=17
+        )
+        self.assertEqual(b["t1"], 0)
+        self.assertGreater(b["t6"], 500)

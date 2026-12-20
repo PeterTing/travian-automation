@@ -359,11 +359,24 @@ def oasis_surplus_budget(
     *,
     tribe=None,
     total_owned: dict | None = None,
+    world_speed: float = 1.0,
+    artifact: float = 1.0,
+    ts_level: int = 0,
+    open_pending: int = 0,
 ) -> dict[str, int]:
     """Unified per-village, per-unit dead-farm surplus budget (delegates to farm_rules)."""
     from travian.modules.farm_rules import dead_farm_surplus_budget
 
-    return dead_farm_surplus_budget(home, oasis_rows, tribe=tribe, total_owned=total_owned)
+    return dead_farm_surplus_budget(
+        home,
+        oasis_rows,
+        tribe=tribe,
+        total_owned=total_owned,
+        world_speed=world_speed,
+        artifact=artifact,
+        ts_level=ts_level,
+        open_pending=open_pending,
+    )
 
 
 def surplus_rows_for_auto_dead(
@@ -373,11 +386,24 @@ def surplus_rows_for_auto_dead(
     *,
     tribe=None,
     total_owned: dict | None = None,
+    world_speed: float = 1.0,
+    artifact: float = 1.0,
+    ts_level: int = 0,
+    open_pending: int = 0,
 ) -> list:
     """Rows of an auto-dead-* batch on an oasis village that fit the unified surplus budget."""
     if not home:
         return []
-    left = oasis_surplus_budget(home, oasis_rows, tribe=tribe, total_owned=total_owned)
+    left = oasis_surplus_budget(
+        home,
+        oasis_rows,
+        tribe=tribe,
+        total_owned=total_owned,
+        world_speed=world_speed,
+        artifact=artifact,
+        ts_level=ts_level,
+        open_pending=open_pending,
+    )
     chosen = []
     ordered = sorted(rows, key=lambda r: sum(int(v or 0) for v in (r.get("troops") or {}).values()))
     for slot in ordered:
@@ -445,6 +471,9 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         row_retry=lane.row_retry,
     )
     surplus_home: dict[int, dict] = {}
+    surplus_tribe: dict[int, int | None] = {}
+    patrol_villages = ((auto.get("patrol") or {}).get("villages") or {})
+    cfg_world_speed = float(((load().get("params") or {}).get("dead_farm") or {}).get("world_speed") or 1.0)
     for batch in due_batches:
         list_id = batch["list_id"]
         farm_list = lists.get(list_id) or {"id": list_id}
@@ -458,8 +487,10 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                     lane.yield_to_send() if hasattr(lane, "yield_to_send") else None
                     learned = learn_village(page, svid) or {}
                     surplus_home[svid] = (_home_troops(page) or {}) if learned.get("player") else {}
+                    surplus_tribe[svid] = learned.get("tribe")
                 except Exception as error:
                     surplus_home[svid] = {}
+                    surplus_tribe[svid] = None
                     print(f"send {name} surplus read failed {type(error).__name__}", flush=True)
                 farm.open_farm_lists(page, fresh=True)
             oasis_rows = [
@@ -469,8 +500,24 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                 and _list_kind_for_priority(fl, rows_by_list.get(lid, [])) == "oasis"
                 for slot in rows_by_list.get(lid, [])
             ]
+            from travian.modules.farm_rules import speed_inputs as _speed_inputs
             v_total = (state.get("plan_total") or {}).get(str(svid))
-            fit = surplus_rows_for_auto_dead(rows, surplus_home[svid], oasis_rows, total_owned=v_total)
+            v_tribe = surplus_tribe.get(svid)
+            if v_tribe is None:
+                v_tribe = (patrol_villages.get(str(svid)) or {}).get("tribe")
+            v_art, v_ts = _speed_inputs(state, str(svid), now)
+            v_pending = int((state.get("open_pending") or {}).get(str(svid)) or 0)
+            fit = surplus_rows_for_auto_dead(
+                rows,
+                surplus_home[svid],
+                oasis_rows,
+                tribe=v_tribe,
+                total_owned=v_total,
+                world_speed=cfg_world_speed,
+                artifact=v_art,
+                ts_level=v_ts,
+                open_pending=v_pending,
+            )
             if len(fit) < len(rows):
                 print(
                     f"send {name} surplus village={svid} rows={len(fit)}/{len(rows)} home={surplus_home[svid]}",

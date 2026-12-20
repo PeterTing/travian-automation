@@ -147,3 +147,30 @@ class TestDeadFarmSync(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DuplicateDeactivationTests(unittest.TestCase):
+    def test_deactivate_coords_deactivates_cross_village_duplicate(self):
+        import tempfile
+        from pathlib import Path
+        from travian.modules.dead_farm_map import DeadFarmStore
+        from travian.modules.dead_farm_sync import build_tiered_sync_plan
+
+        with tempfile.TemporaryDirectory() as td:
+            db = DeadFarmStore(Path(td) / "df.sqlite3")
+            srv = "https://example.test"
+            db.upsert_candidate(srv, village_id=6222, x=-69, y=62, population=50, inactive_days=3)
+            db.update_target(srv, 6222, state="scouted_ready")
+            plan = build_tiered_sync_plan(
+                db,
+                srv,
+                existing_list_names={"auto-dead-probe"},
+                existing_slots_by_vid={6222: {"list_name": "auto-dead-probe", "active": True, "unit": "t1", "troops": 41}},
+                target_village_ids={6222},
+                deactivate_coords={(-69, 62)},
+                trust_live_slots=True,
+            )
+            self.assertEqual(len(plan.actions), 1)
+            self.assertEqual(plan.actions[0].action, "deactivate")
+            self.assertFalse(plan.actions[0].active)
+            self.assertEqual(plan.actions[0].reason, "moved_or_duplicate_on_other_village")

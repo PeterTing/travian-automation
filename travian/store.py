@@ -67,7 +67,7 @@ DEFAULTS = {
             "send_earliest_sec": 600,
             "send_latest_sec": 640,
             "send_hard_sec": 650,
-            "reopen_headroom": 0.015,
+            "reopen_headroom": 0.005,
             "clear_steady_margin": 0.0,
             "stage2_max_loss_rate": 0.30,
         },
