@@ -562,7 +562,8 @@ def run_player_troop_pause(
         # Notify when rows were actually paused now, or when a brand-new incident appeared after
         # the first backfill. Backfilled historical incidents with nothing left active are marked
         # silently so Peter is not spammed with old events.
-        should_send = bool(p_paused) or (new_incident and not first_backfill)
+        retry_failed = any(str(i.get("notify_status") or "").startswith("error:") for i in pending)
+        should_send = bool(p_paused) or (new_incident and not first_backfill) or retry_failed
         if not should_send:
             with store._connect() as conn:
                 conn.executemany(
@@ -600,3 +601,21 @@ def run_player_troop_pause(
         )
     return summary
 
+
+
+def filter_locked_sync_actions(actions, locked_coords):
+    """Drop auto-dead sync actions that would re-add, move in, or re-enable a locked player's village.
+
+    Deactivations and non-activating updates are kept. Returns (kept_actions, blocked_labels).
+    """
+    locked = {(int(x), int(y)) for x, y in (locked_coords or set())}
+    kept, blocked = [], []
+    for a in actions or []:
+        xy = (int(a.x), int(a.y))
+        if xy in locked and (
+            a.action in ("add", "move") or (a.action == "update_troops" and bool(a.active))
+        ):
+            blocked.append(f"{a.action}:{a.to_list}:{a.x}|{a.y}")
+            continue
+        kept.append(a)
+    return kept, blocked

@@ -2486,20 +2486,10 @@ def run_dead_farm_cycle(
         for vid, splan in sync_plans.items():
             rest_actions = [a for a in splan.actions if a.action != "deactivate"]
             if player_locked_coords:
-                _kept_actions = []
-                for _a in rest_actions:
-                    if (
-                        (int(_a.x), int(_a.y)) in player_locked_coords
-                        and _a.action in ("add", "move")
-                    ) or (
-                        (int(_a.x), int(_a.y)) in player_locked_coords
-                        and _a.action == "update_troops"
-                        and bool(_a.active)
-                    ):
-                        player_pause_blocked_sync.append(f"{_a.action}:{_a.to_list}:{_a.x}|{_a.y}")
-                        continue
-                    _kept_actions.append(_a)
-                rest_actions = _kept_actions
+                from travian.modules.dead_farm_player_pause import filter_locked_sync_actions
+
+                rest_actions, _pp_blocked = filter_locked_sync_actions(rest_actions, player_locked_coords)
+                player_pause_blocked_sync.extend(_pp_blocked)
             if not splan.lists_to_create and not any(a.action != "noop" for a in rest_actions):
                 continue
             rres = apply_tiered_sync_plan(
