@@ -2939,8 +2939,10 @@ def run_dead_farm_cycle(
                 farm_lists=m_lists,
                 slots=m_slots,
                 dry_run=effective_dry_run,
-                max_actions=min(m_max_acts, 40),
-                max_seconds=60.0,
+                # Upsize actions sort last; the old 40-action / 60 s cap stopped after ~10 edits,
+                # so proven full-haul rows queued behind deactivations/downsizes never got their turn.
+                max_actions=min(m_max_acts, 90),
+                max_seconds=240.0,
             )
             manual_opt_summary["ingested_raids"] = m_ingested
             print(
