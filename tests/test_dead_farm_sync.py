@@ -159,7 +159,7 @@ class DuplicateDeactivationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             db = DeadFarmStore(Path(td) / "df.sqlite3")
             srv = "https://example.test"
-            db.upsert_candidate(srv, village_id=6222, x=-69, y=62, population=50, inactive_days=3)
+            db.upsert_candidate(srv, {"village_id": 6222, "x": -69, "y": 62, "tribe_id": 1, "village_name": "v", "player_id": 99, "player_name": "p", "alliance_id": 0, "alliance_name": "", "population": 50, "inactive_days": 3})
             db.update_target(srv, 6222, state="scouted_ready")
             plan = build_tiered_sync_plan(
                 db,
