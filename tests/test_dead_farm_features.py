@@ -299,5 +299,37 @@ class TestUnderSurplusDeadFarmAddition(unittest.TestCase):
         self.assertLessEqual(mapped_low[1], 50)
 
 
+
+    def test_apply_tiered_sync_plan_deactivates_duplicate_active_probe_slot(self):
+        from unittest.mock import patch
+        from travian.automations.dead_farm import apply_tiered_sync_plan
+        from travian.modules.dead_farm_sync import TieredSyncPlan
+
+        farm_lists = [
+            {"id": 2234, "name": "auto-dead-probe", "village_id": 16572},
+            {"id": 2237, "name": "auto-dead-1-10", "village_id": 16572},
+        ]
+        slots = [
+            {"list_id": 2234, "slot_id": 101, "x": 108, "y": 90, "active": True, "troops": {"t5": 1126}},
+            {"list_id": 2237, "slot_id": 202, "x": 108, "y": 90, "active": True, "troops": {"t5": 59}},
+        ]
+        deactivated = []
+
+        def fake_deactivate(_page, lid, sid):
+            deactivated.append((lid, sid))
+
+        with patch("travian.modules.farm_list.open_farm_lists"), patch("travian.modules.farm_list.deactivate_slot", side_effect=fake_deactivate):
+            summary = apply_tiered_sync_plan(
+                object(),
+                16572,
+                TieredSyncPlan(lists_to_create=[], actions=[]),
+                farm_lists=farm_lists,
+                slots=slots,
+                dry_run=False,
+            )
+        self.assertEqual(deactivated, [(2234, 101)])
+        self.assertEqual(summary["deactivated"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

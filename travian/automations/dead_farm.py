@@ -848,8 +848,38 @@ def apply_tiered_sync_plan(
             except Exception as exc:
                 summary["errors"].append(f"update:{act.to_list}:{act.x}|{act.y}:{exc}")
 
-    return summary
+    # Self-healing managed-list dedupe: if a coordinate is active in multiple auto-dead-*
+    # lists of this village (e.g., graduated from auto-dead-probe to auto-dead-1-10),
+    # deactivate the lower-priority duplicate so each coordinate has at most 1 active slot.
+    if not dry_run and page is not None:
+        active_by_xy: dict[tuple[int, int], list[tuple[int, str, int, Any]]] = {}
+        for (lname, sx, sy), smeta in slot_meta_by_key.items():
+            if not smeta.get("active"):
+                continue
+            lid = list_id_by_name.get(lname)
+            sid = slot_id_by_key.get((lname, sx, sy))
+            if lid is None or sid is None:
+                continue
+            low = lname.lower()
+            if low == "auto-dead-failed" or low == "auto-dead-pending":
+                rank = 0
+            elif low == "auto-dead-probe":
+                rank = 1
+            else:
+                rank = 2  # tiered lists (1-10, 10-20, 20+) win over probe
+            active_by_xy.setdefault((sx, sy), []).append((rank, lname, lid, sid))
+        for (sx, sy), entries in active_by_xy.items():
+            if len(entries) <= 1:
+                continue
+            entries.sort(key=lambda item: (item[0], item[2]), reverse=True)
+            for _rank, lname, lid, sid in entries[1:]:
+                try:
+                    deactivate_slot(page, lid, sid)
+                    summary["deactivated"] += 1
+                except Exception as exc:
+                    summary["errors"].append(f"dedupe_deactivate:{lname}:{sx}|{sy}:{exc}")
 
+    return summary
 
 def to_telegram_message(result: dict, now: float | None = None) -> str:
     """Format a dead_farm automation cycle result for Telegram notifications."""
