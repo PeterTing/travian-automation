@@ -1011,12 +1011,31 @@ def _edit_manual_slot_troops_ui(
     if edit_btn is None:
         _dismiss_context_menu(page)
         return False, last_fail
-    try:
-        edit_btn.first.click(timeout=5_000, force=True)
-    except Exception as exc:
-        if not _edit_entry_dom_click(page) and not _dom_click(edit_btn.first):
-            _dismiss_context_menu(page)
-            return False, f"edit_click:{type(exc).__name__}"
+    # Click the Edit entry from the live DOM first. The Playwright locator captured when the
+    # menu appeared can point at a stale/hidden context-menu copy; its actionability wait then
+    # burned the full timeout and the stale fallback click failed too (edit_click:TimeoutError).
+    clicked_edit = _edit_entry_dom_click(page)
+    last_edit_exc = "dom_failed"
+    if not clicked_edit:
+        try:
+            edit_btn.first.click(timeout=5_000, force=True)
+            clicked_edit = True
+        except Exception as exc:
+            last_edit_exc = type(exc).__name__
+            clicked_edit = _edit_entry_dom_click(page) or _dom_click(edit_btn.first)
+    if not clicked_edit:
+        # The menu may have closed/re-rendered: reopen this slot's menu and click Edit again.
+        _dismiss_context_menu(page)
+        page.wait_for_timeout(300)
+        if _slot_menu_dom_click(page, slot_id):
+            for _ in range(8):
+                page.wait_for_timeout(250)
+                if _edit_entry_dom_click(page):
+                    clicked_edit = True
+                    break
+    if not clicked_edit:
+        _dismiss_context_menu(page)
+        return False, f"edit_click:{last_edit_exc}"
 
     find_dialog_js = """(unit) => {
         const visible = (el) => !!(el && (el.offsetParent !== null || el.getClientRects().length));

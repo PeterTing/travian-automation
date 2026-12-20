@@ -503,6 +503,101 @@ def fetch_and_ingest_probe_raids(
     return recorded
 
 
+def _slot_total_booty(slot: dict) -> tuple[int, int] | None:
+    """(raids, booty) from the in-game farm-list slot totalBooty, or None when absent."""
+    tb = slot.get("total_booty")
+    if tb is None:
+        tb = slot.get("totalBooty")
+    if not isinstance(tb, dict):
+        return None
+    try:
+        return int(tb.get("raids") or 0), int(tb.get("booty") or 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def ingest_managed_slot_last_raids(
+    store: DeadFarmStore,
+    server: str,
+    live_farm_lists: list[dict] | None,
+    live_slots: list[dict] | None,
+    target_vid_by_coord: dict[tuple[int, int], int],
+    *,
+    now: float | None = None,
+    skip_list_names: set[str] | None = None,
+    recorded_tvids: set[int] | None = None,
+) -> int:
+    """Record the live lastRaid of every auto-dead-* slot (all source villages) into raid_history.
+
+    The report-overview ingestion walks targets in farm-list order and stops after
+    max_targets unique targets, so lists late in that order (live v=18256 auto-dead-probe /
+    auto-dead-1-10) were never read and their raids never reached raid_history. The farm-list
+    page data already carries each slot's lastRaid (time, icon, haul, bootyMax), so recording
+    it needs no extra page loads and covers every source village. Idempotent per
+    (slot_id, raid time) via processed_scout_reports key 'managed_slot_raid:...'.
+    """
+    from travian.modules.manual_farm_optimizer import (
+        _extract_last_raid_booty_max,
+        _extract_last_raid_haul,
+        _slot_icon_code,
+    )
+    from travian.modules.patrol import _unix_time
+
+    ts = time.time() if now is None else float(now)
+    skip = {n.lower() for n in (skip_list_names or set())}
+    lname_by_lid = {
+        int(fl["id"]): str(fl.get("name") or "").strip()
+        for fl in (live_farm_lists or [])
+        if fl.get("id") is not None
+    }
+    v_by_lid = {
+        int(fl["id"]): int(fl["village_id"])
+        for fl in (live_farm_lists or [])
+        if fl.get("id") is not None and fl.get("village_id") is not None
+    }
+    recorded = 0
+    for sl in live_slots or []:
+        if sl.get("x") is None or sl.get("y") is None:
+            continue
+        lid = sl.get("list_id")
+        lname = str(sl.get("list_name") or (lname_by_lid.get(int(lid), "") if lid is not None else "")).strip()
+        if not is_managed_dead_farm_list(lname) or lname.lower() in skip:
+            continue
+        xy = (int(sl["x"]), int(sl["y"]))
+        tvid = sl.get("target_id") or target_vid_by_coord.get(xy)
+        if not tvid:
+            continue
+        raid_ts = _unix_time(sl.get("raid_at"))
+        haul = _extract_last_raid_haul(sl)
+        icon = _slot_icon_code(sl)
+        if raid_ts is None or haul is None or icon not in ("1", "2", "3"):
+            continue
+        slot_key = sl.get("slot_id") if sl.get("slot_id") is not None else f"{lid}:{xy[0]}:{xy[1]}"
+        key = f"managed_slot_raid:{slot_key}:{int(raid_ts)}"
+        if recorded_tvids is not None:
+            recorded_tvids.add(int(tvid))
+        if store.is_scout_report_processed(server, key):
+            continue
+        svid = sl.get("village_id")
+        if svid is None and lid is not None:
+            svid = v_by_lid.get(int(lid))
+        sword = "green" if icon == "1" else ("yellow" if icon == "2" else "red")
+        store.record_raid(
+            server,
+            int(tvid),
+            haul_total=max(0, int(haul)),
+            carry_capacity=max(0, int(_extract_last_raid_booty_max(sl))),
+            sword_color=sword,
+            farm_list_name=lname,
+            source_village_id=int(svid) if svid is not None else None,
+            sent_troops={k: int(v) for k, v in (sl.get("troops") or {}).items()} or None,
+            raided_at=float(raid_ts),
+        )
+        store.mark_scout_report_processed(server, key, target_village_id=int(tvid), now=ts)
+        recorded += 1
+    return recorded
+
+
 def _create_managed_farm_list_ui(page, village_id: int, list_name: str, *, list_prefix: str = "auto-dead") -> bool:
     """Create a new bot-managed auto-dead-* farm list via the game dialog."""
     if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
@@ -2093,7 +2188,38 @@ def run_dead_farm_cycle(
                 # report that must reach raid_history so the target gets locked out.
                 if lname.lower() not in {pending_list_name.lower(), failed_list_name.lower()}:
                     probe_entries.append((tvid, int(svid), lname))
+        # Live lastRaid of every managed slot, for all source villages (no target cap).
+        try:
+            _slot_recorded: set[int] = set()
+            slot_raids = ingest_managed_slot_last_raids(
+                db,
+                server,
+                live_farm_lists,
+                live_slots,
+                _vid_by_xy,
+                now=ts,
+                skip_list_names={pending_list_name, failed_list_name},
+                recorded_tvids=_slot_recorded,
+            )
+            if slot_raids:
+                print(f"dead_farm: ingested {slot_raids} managed slot lastRaid results into raid_history", flush=True)
+        except Exception as exc:
+            print(f"dead_farm: managed slot lastRaid ingest skipped {type(exc).__name__}: {exc}", flush=True)
+        if "_slot_recorded" not in locals():
+            _slot_recorded = set()
         if probe_entries:
+            # Targets without any raid_history go first so the per-cycle overview cap
+            # (max_targets) cannot starve lists that come late in farm-list order.
+            with db._connect() as _hconn:
+                _with_hist = {
+                    int(r[0]) for r in _hconn.execute(
+                        "SELECT DISTINCT village_id FROM raid_history WHERE server = ?", (server,)
+                    )
+                }
+            # A target whose live lastRaid was just recorded already has its latest result; the
+            # overview (stamped with cycle time, not raid time) would only duplicate it.
+            probe_entries = [e for e in probe_entries if e[0] not in _slot_recorded]
+            probe_entries.sort(key=lambda e: (e[0] in _with_hist,))
             raids_ingested = fetch_and_ingest_probe_raids(page, db, server, probe_entries, now=ts)
             if raids_ingested:
                 print(f"dead_farm: ingested {raids_ingested} probe raid reports into raid_history", flush=True)
@@ -2197,6 +2323,67 @@ def run_dead_farm_cycle(
     try:
         zero_notes = []
         cooldown_s = float(get_param(config, "dead_farm.rescout_cooldown_hours")) * 3600.0
+        live_zero_booty: dict[int, int] = {}
+        try:
+            from travian.modules.patrol import _unix_time as _zt_unix, sword_color as _zt_sword
+
+            _zt_lname = {
+                int(fl["id"]): str(fl.get("name") or "").strip()
+                for fl in (live_farm_lists or [])
+                if fl.get("id") is not None
+            }
+            _zt_vid = {(int(t["x"]), int(t["y"])): int(t["village_id"]) for t in all_targets}
+            for sl in live_slots or []:
+                if sl.get("x") is None or sl.get("y") is None or not sl.get("active"):
+                    continue
+                lid = sl.get("list_id")
+                lname = str(sl.get("list_name") or (_zt_lname.get(int(lid), "") if lid is not None else "")).strip()
+                if not is_managed_dead_farm_list(lname) or lname.lower() in {
+                    pending_list_name.lower(),
+                    failed_list_name.lower(),
+                }:
+                    continue
+                tb = _slot_total_booty(sl)
+                if tb is None:
+                    continue
+                raids, booty = tb
+                if raids < ZERO_HAUL_LOCK_RAIDS or booty != 0:
+                    continue
+                colour = _zt_sword(sl.get("raid_class")) or _zt_sword(sl.get("icon"))
+                if colour != "green":
+                    continue
+                tvid = sl.get("target_id") or _zt_vid.get((int(sl["x"]), int(sl["y"])))
+                if not tvid:
+                    continue
+                tvid = int(tvid)
+                live_zero_booty[tvid] = raids
+            # After a zero-haul cooldown ends the target gets a fresh probe: only count the
+            # live totalBooty again when the row's latest raid happened after that cooldown.
+            for t in all_targets:
+                tvid = int(t["village_id"])
+                reason = str(t.get("fail_reason") or "")
+                if tvid not in live_zero_booty or not reason.startswith("zero_haul_cranny"):
+                    continue
+                try:
+                    until = float(reason.split(":", 1)[1])
+                except (IndexError, ValueError):
+                    until = None
+                if until is None or float(ts) < until:
+                    continue
+                latest = None
+                for sl in live_slots or []:
+                    if sl.get("x") is None or sl.get("y") is None:
+                        continue
+                    if _zt_vid.get((int(sl["x"]), int(sl["y"]))) != tvid:
+                        continue
+                    rt = _zt_unix(sl.get("raid_at"))
+                    if rt is not None and (latest is None or rt > latest):
+                        latest = rt
+                if latest is None or latest <= until:
+                    live_zero_booty.pop(tvid, None)
+        except Exception as exc:
+            print(f"dead_farm: live totalBooty zero-haul check skipped {type(exc).__name__}: {exc}", flush=True)
+            live_zero_booty = {}
         for t in all_targets:
             tvid = int(t["village_id"])
             if tvid in sword_locked:
@@ -2218,9 +2405,19 @@ def run_dead_farm_cycle(
                 last_at = item.get("last_raid_at")
                 if until is None or last_at is None or float(last_at) <= until:
                     continue
-            if int(item.get("trailing_green_zero") or 0) >= ZERO_HAUL_LOCK_RAIDS:
+            live_zero = live_zero_booty.get(tvid)
+            by_history = int(item.get("trailing_green_zero") or 0) >= ZERO_HAUL_LOCK_RAIDS
+            # Safety net: the slot's in-game totalBooty counts every raid on that row. A row with
+            # >= ZERO_HAUL_LOCK_RAIDS raids and 0 total booty whose latest raid was green is
+            # cranny-protected even when report history lagged or never got ingested
+            # (live v=18256 auto-dead-probe 6|-20: 15 raids, 0 booty, still active).
+            by_live = live_zero is not None
+            if by_history or by_live:
                 zero_haul_locked.add(tvid)
-                zero_notes.append(f"{t['x']}|{t['y']}:{item.get('trailing_green_zero')}")
+                zero_notes.append(
+                    f"{t['x']}|{t['y']}:{item.get('trailing_green_zero') or 0}"
+                    + (f"/tb{live_zero}" if by_live else "")
+                )
                 db.update_target(
                     server,
                     tvid,
