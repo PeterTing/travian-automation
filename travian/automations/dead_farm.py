@@ -2719,6 +2719,16 @@ def run_dead_farm_cycle(
                 f"errors={len(manual_opt_summary.get('errors') or [])}",
                 flush=True,
             )
+            _m_errs = manual_opt_summary.get('errors') or []
+            if _m_errs:
+                _m_kinds: dict[str, int] = {}
+                for _e in _m_errs:
+                    _k = str(_e).rsplit(':', 1)[-1]
+                    _m_kinds[_k] = _m_kinds.get(_k, 0) + 1
+                print(
+                    f"dead_farm: manual_opt error_kinds={_m_kinds} samples={_m_errs[:6]}",
+                    flush=True,
+                )
     except Exception as _mexc:
         print(f"dead_farm: manual_opt phase error {type(_mexc).__name__}: {_mexc}", flush=True)
 

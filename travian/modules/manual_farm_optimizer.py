@@ -585,6 +585,37 @@ def build_manual_optimization_plan(
     )
 
 
+
+def _scroll_slot_into_dom(page, list_id: int, slot_id: Any, max_steps: int = 40) -> bool:
+    """Long farm lists only draw rows scrolled into view; scroll until the slot row exists.
+
+    Returns True when the row is present in the DOM (after scrolling if needed).
+    """
+    sel = 'tr.slot:has(input[data-slot-id="' + str(slot_id) + '"])'
+    if page.locator(sel).count() > 0:
+        return True
+    rows = page.locator('.farmListWrapper:has([data-list="' + str(int(list_id)) + '"]) tr.slot')
+    stagnant = 0
+    for _ in range(max_steps):
+        before = rows.count()
+        if before == 0:
+            return False
+        try:
+            rows.last.scroll_into_view_if_needed(timeout=2_000)
+        except Exception:
+            return page.locator(sel).count() > 0
+        page.wait_for_timeout(200)
+        if page.locator(sel).count() > 0:
+            return True
+        if rows.count() == before:
+            stagnant += 1
+            if stagnant >= 3:
+                break
+        else:
+            stagnant = 0
+    return page.locator(sel).count() > 0
+
+
 def _edit_manual_slot_troops_ui(
     page,
     list_id: int,
@@ -609,6 +640,8 @@ def _edit_manual_slot_troops_ui(
     if not _ensure_farm_list_expanded(page, int(list_id)):
         return False, "not_expanded"
     row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
+    if row.count() == 0:
+        _scroll_slot_into_dom(page, int(list_id), slot_id)
     if row.count() == 0:
         return False, "row_missing"
     menu = row.first.locator("td.openContextMenu a")
@@ -745,6 +778,7 @@ def apply_manual_optimization_plan(
             continue
         try:
             if act.action == "deactivate":
+                _scroll_slot_into_dom(page, int(act.list_id), act.slot_id)
                 res = deactivate_slot(page, int(act.list_id), act.slot_id)
                 if not res:
                     open_farm_lists(page, fresh=True)
