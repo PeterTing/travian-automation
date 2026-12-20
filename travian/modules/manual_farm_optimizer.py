@@ -596,11 +596,13 @@ def _edit_manual_slot_troops_ui(
 ) -> tuple[bool, str]:
     """In-place edit of a manual farm-list slot's troop count (never deletes the slot).
 
+    The edit dialog is located from the DOM directly (the visible dialog that holds
+    input.unitAmount[name=unit]) instead of nested Playwright dialog locators, which
+    previously resolved to a wrapper without the inputs (no_unit_inp).
     Returns (ok, fail_reason).
     """
     from travian.automations.dead_farm import _dismiss_open_dialogs
     from travian.modules.farm_list import _dismiss_context_menu, _ensure_farm_list_expanded
-    from travian.modules.patrol import _click_locator, _set_input
 
     _dismiss_open_dialogs(page)
     _dismiss_context_menu(page)
@@ -627,90 +629,66 @@ def _edit_manual_slot_troops_ui(
     except Exception as exc:
         _dismiss_context_menu(page)
         return False, f"edit_click:{type(exc).__name__}"
+
+    find_dialog_js = """(unit) => {
+        const visible = (el) => !!(el && (el.offsetParent !== null || el.getClientRects().length));
+        const inputs = [...document.querySelectorAll('input.unitAmount[name="' + unit + '"], input[name="' + unit + '"]')]
+            .filter((i) => visible(i) && i.closest('.dialogWrapper, .dialogV2, .dialog, [role=dialog]'));
+        if (!inputs.length) return null;
+        const inp = inputs[inputs.length - 1];
+        return inp.closest('.dialogWrapper, .dialogV2, .dialog, [role=dialog]');
+    }"""
     try:
-        # Wait for React edit-target modal & its troop inputs to mount (fixes race condition)
-        try:
-            page.locator(f'input.unitAmount[name="{unit}"], .dialogWrapper input[name="{unit}"], .dialogV2 input[name="{unit}"]').first.wait_for(
-                state="visible", timeout=3_500
-            )
-        except Exception:
-            page.wait_for_timeout(600)
-        dlg = page.locator(".dialogWrapper:has(input.unitAmount), .dialogV2:has(input.unitAmount), .dialog:has(input.unitAmount)").last
-        if dlg.count() == 0:
-            dlg = page.locator(".dialogWrapper, .dialogV2, .dialog").last
-        if dlg.count() == 0:
-            return False, "no_dialog"
-        unit_num = "".join(ch for ch in str(unit) if ch.isdigit()) or "1"
-
-        def _find_unit_input(u_key: str):
-            u_num = "".join(ch for ch in str(u_key) if ch.isdigit())
-            sels = [
-                f'input[name="{u_key}"]',
-                f'input[name="troops[{u_key}]"]',
-                f'input[name="troops[{u_num}]"]',
-                f'input[name="t[{u_num}]"]',
-                f'input[id="{u_key}"]',
-                f'input[data-unit="{u_key}"]',
-                f'input[data-unit="{u_num}"]',
-            ]
-            for sel in sels:
-                loc = dlg.locator(sel)
-                if loc.count() > 0:
-                    return loc.first
-            return None
-
-        target_inp = _find_unit_input(unit)
-        if target_inp is None:
-            # Fallback: inspect visible troop inputs inside dialog in order (t1..t6)
-            # Many Travian T4.6 edit-slot modals render 6-10 troop <input>s inside .troops/.troopWrapper
-            troop_inps = dlg.locator('.troopWrapper input[type="text"], .troopWrapper input[type="number"], .troops input[type="text"], .troops input[type="number"], .unitWrapper input')
-            idx = int(unit_num) - 1
-            if troop_inps.count() > idx >= 0:
-                target_inp = troop_inps.nth(idx)
-                for i in range(min(troop_inps.count(), 6)):
-                    _set_input(troop_inps.nth(i), str(max(1, int(troops))) if i == idx else "0")
-            else:
-                if diag_log is not None and len(diag_log) < 3:
-                    try:
-                        info = dlg.evaluate(
-                            """(el) => ({
-                                inputs: [...el.querySelectorAll('input')].map(i => ({name: i.name, id: i.id, type: i.type, cls: i.className, val: i.value})).slice(0, 15),
-                                buttons: [...el.querySelectorAll('button')].map(b => ({type: b.type, cls: b.className, txt: (b.innerText||'').trim().slice(0,20)})).slice(0, 10)
-                            })"""
-                        )
-                        diag_log.append(f"no_unit_inp({unit}): {info}")
-                    except Exception:
-                        pass
-                _dismiss_open_dialogs(page)
-                return False, f"no_unit_inp:{unit}"
-        else:
-            for k in _RAID_UNIT_KEYS:
-                inp = _find_unit_input(k)
-                if inp is not None:
-                    _set_input(inp, str(max(1, int(troops))) if k == unit else "0")
-
-        save_btn = dlg.locator(
-            'button[type="submit"].save, button.save, button.green[type="submit"], '
-            'button.green.textButtonV1:not(.delete), button.green.textButtonV2:not(.delete), '
-            'button[type="submit"]:not(.delete)'
-        )
-        if save_btn.count() == 0:
+        dlg_handle = None
+        for _ in range(16):
+            dlg_handle = page.evaluate_handle(find_dialog_js, str(unit)).as_element()
+            if dlg_handle is not None:
+                break
+            page.wait_for_timeout(250)
+        if dlg_handle is None:
             if diag_log is not None and len(diag_log) < 3:
                 try:
-                    btns = dlg.evaluate(
-                        """(el) => [...el.querySelectorAll('button')].map(b => ({type: b.type, cls: b.className, txt: (b.innerText||'').trim().slice(0,20)}))"""
-                    )
-                    diag_log.append(f"no_save_btn: {btns}")
+                    diag_log.append("no_dialog_with_unit_input:" + str(unit) + " dialogs=" + str(page.evaluate(
+                        """() => [...document.querySelectorAll('.dialogWrapper, .dialogV2, .dialog')].map(d => d.querySelectorAll('input').length)"""
+                    )))
                 except Exception:
                     pass
             _dismiss_open_dialogs(page)
-            return False, "no_save_btn"
-        if _click_locator(save_btn.first):
-            page.wait_for_timeout(550)
+            return False, "no_dialog_with_unit_input"
+
+        set_res = dlg_handle.evaluate(
+            """(dlg, args) => {
+                const [unit, troops] = args;
+                const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+                const units = [...dlg.querySelectorAll('input.unitAmount')];
+                if (!units.some((i) => i.name === unit)) return 'unit_input_missing';
+                for (const inp of units) {
+                    const want = inp.name === unit ? String(Math.max(1, troops)) : '0';
+                    setter.call(inp, want);
+                    inp.dispatchEvent(new Event('input', {bubbles: true}));
+                    inp.dispatchEvent(new Event('change', {bubbles: true}));
+                }
+                const got = {};
+                for (const inp of units) got[inp.name] = inp.value;
+                return got;
+            }""",
+            [str(unit), int(troops)],
+        )
+        if isinstance(set_res, str):
             _dismiss_open_dialogs(page)
-            return True, ""
+            return False, set_res
+        if not isinstance(set_res, dict) or str(set_res.get(str(unit))) != str(max(1, int(troops))):
+            _dismiss_open_dialogs(page)
+            return False, f"value_not_set:{set_res}"
+        page.wait_for_timeout(200)
+        save = dlg_handle.query_selector('button.save, button[type="submit"].save, button[type="submit"]:not(.delete)')
+        if save is None:
+            _dismiss_open_dialogs(page)
+            return False, "no_save_btn"
+        save.click(force=True)
+        page.wait_for_timeout(700)
         _dismiss_open_dialogs(page)
-        return False, "save_click_failed"
+        return True, ""
     finally:
         _dismiss_open_dialogs(page)
 
