@@ -223,5 +223,81 @@ class TestDeadFarmNewRequirements(unittest.TestCase):
         self.assertEqual((parsed[1]["haul_total"], parsed[1]["carry_capacity"], parsed[1]["sword_color"]), (513, 112600, "yellow"))
 
 
+
+
+class TestUnderSurplusDeadFarmAddition(unittest.TestCase):
+    def test_under_surplus_adds_qualified_targets_with_zero_or_low_troops(self):
+        from travian.modules.dead_farm_combat import min_troops_for_unit
+        from travian.modules.dead_farm_planner import (
+            VillageSupply,
+            plan_dead_farm_allocations,
+        )
+
+        # Case A: Village has 0 troops at home (all out raiding) -> still adds qualified targets
+        v_empty = VillageSupply(
+            village_id=101, name="10-Roman-3C", x=100, y=100, tribe=1, available_troops={}, population=500
+        )
+        t1 = {
+            "village_id": 9001, "x": 103, "y": 100, "village_name": "dead1",
+            "player_id": 1, "player_name": "p1", "alliance_id": None, "alliance_name": "",
+            "population": 50, "state": "scouted_ready", "wall_level": 0, "residence_level": 0,
+            "palace_level": 0, "command_center_level": 0, "has_defenders": 0,
+            "resources_json": '{"wood": 4000, "clay": 4000, "iron": 4000, "crop": 4000}',
+        }
+        t2 = dict(t1, village_id=9002, x=104, y=100, village_name="dead2")
+        plan_empty = plan_dead_farm_allocations(
+            [t1, t2], [v_empty], max_wave_troops=50
+        )
+        self.assertEqual({o.target_village_id for o in plan_empty.allocations}, {9001, 9002})
+        self.assertEqual(plan_empty.skipped_no_troops_ids, [])
+        self.assertEqual(plan_empty.unprofitable_village_ids, [])
+        for o in plan_empty.allocations:
+            self.assertLessEqual(o.wave_troops, 50)
+            self.assertGreaterEqual(o.wave_troops, min_troops_for_unit(1, o.unit))
+
+        # Case B: Village has small roster of t1 only (not enough for committed_troops) -> prefers t1, obeys attack<60 -> >=2
+        v_low = VillageSupply(
+            village_id=102, name="11-Teuton-2C", x=100, y=100, tribe=2, available_troops={"t1": 3}, population=500
+        )
+        plan_low = plan_dead_farm_allocations(
+            [t1, t2], [v_low], max_wave_troops=50
+        )
+        self.assertEqual({o.target_village_id for o in plan_low.allocations}, {9001, 9002})
+        for o in plan_low.allocations:
+            self.assertEqual(o.unit, "t1")
+            self.assertGreaterEqual(o.wave_troops, 2)  # Teuton t1 attack=40 < 60 -> min 2
+            self.assertLessEqual(o.wave_troops, 50)
+        # Remaining surplus never goes negative
+        self.assertGreaterEqual(plan_low.remaining_surplus[102]["t1"], 0)
+
+        # Case C: Global dedupe & alliance exclusion still block excluded targets even when allow_under_surplus=True
+        t_excl = dict(t1, village_id=9003, x=105, y=100, alliance_name="FRIENDLY")
+        plan_excl = plan_dead_farm_allocations(
+            [t1, t_excl],
+            [v_empty],
+            excluded_coords={(103, 100)},
+            excluded_alliances=["FRIENDLY"],
+        )
+        self.assertEqual(plan_excl.allocations, [])
+
+    def test_fast_track_map_prior_raid_troops_allows_under_surplus(self):
+        from travian.modules.dead_farm_recent import SharedRaidIntel, map_prior_raid_troops
+
+        intel = SharedRaidIntel(
+            attacker_tribe=7, unit="t4", troops=8, total_losses=0, total_carry=840
+        )
+        # Village has 0 troops at home -> still maps to valid standard raiding unit
+        mapped_empty = map_prior_raid_troops(intel, raider_tribe=7, available_troops={}, max_wave_troops=50)
+        self.assertIsNotNone(mapped_empty)
+        self.assertEqual(mapped_empty, ("t4", 8))
+
+        # Cross-tribe village with low t1 roster (Teuton t1 attack=40 < 60 -> min 2)
+        mapped_low = map_prior_raid_troops(intel, raider_tribe=2, available_troops={"t1": 1}, max_wave_troops=50)
+        self.assertIsNotNone(mapped_low)
+        self.assertEqual(mapped_low[0], "t1")
+        self.assertGreaterEqual(mapped_low[1], 2)
+        self.assertLessEqual(mapped_low[1], 50)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -263,6 +263,78 @@ def save_send_state(state: dict, notes: dict, stamped: set[str], refused: bool =
     update(mutate)
 
 
+
+OASIS_GUARD_SECONDS = 120.0
+
+
+def _list_kind_for_priority(farm_list: dict, rows: list) -> str:
+    name = str(farm_list.get("name") or "").strip().lower()
+    if name.startswith("auto-dead-"):
+        return "auto_dead"
+    if "oasis" in name or classify_list(rows)[0] == "oasis":
+        return "oasis"
+    return "normal"
+
+
+def prioritize_send_batches(
+    batches: list[dict],
+    lists: dict[str, dict],
+    rows_by_list: dict[str, list],
+    state: dict,
+    now: float,
+    *,
+    blocked=(),
+    backoff: dict[str, float] | None = None,
+    row_retry: dict[str, float] | None = None,
+    oasis_guard_seconds: float = OASIS_GUARD_SECONDS,
+) -> list[dict]:
+    """Order due batches oasis-first and defer auto-dead-* when same-village oasis needs troops.
+
+    Guarantees that adding under-surplus dead farms into auto-dead-* lists can never starve
+    same-village oasis lists or cause oasis sends to miss their 11-minute KPI window.
+    """
+    backoff_map = backoff or {}
+    retry_map = row_retry or {}
+
+    # Find villages whose oasis lists are currently retrying/backed-off or due within oasis_guard_seconds
+    guarded_villages: set[int] = set()
+    for lid, fl in lists.items():
+        vid = fl.get("village_id")
+        if vid is None:
+            continue
+        rows = rows_by_list.get(lid, [])
+        if _list_kind_for_priority(fl, rows) != "oasis":
+            continue
+        open_rows = live_rows(rows)
+        if not open_rows:
+            continue
+        if lid in backoff_map and backoff_map[lid] > now:
+            guarded_villages.add(int(vid))
+            continue
+        if any(retry_map.get(row_key(sl), 0) > now for sl in open_rows):
+            guarded_villages.add(int(vid))
+            continue
+        wake = next_send_at({lid: open_rows}, state, now, blocked=blocked, refresh=oasis_guard_seconds + 10.0)
+        if wake <= now + oasis_guard_seconds:
+            guarded_villages.add(int(vid))
+
+    kept: list[tuple[int, float, dict]] = []
+    for batch in batches:
+        lid = str(batch["list_id"])
+        fl = lists.get(lid) or {"id": lid}
+        rows = rows_by_list.get(lid, [])
+        kind = _list_kind_for_priority(fl, rows)
+        if kind == "auto_dead":
+            vid = fl.get("village_id")
+            if vid is not None and int(vid) in guarded_villages:
+                continue
+        prio = 0 if kind == "oasis" else (2 if kind == "auto_dead" else 1)
+        kept.append((prio, float(batch.get("deadline") or now), batch))
+
+    kept.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in kept]
+
+
 def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=random) -> float:
     """One pass of the send lane. Returns when it must wake next (unix time)."""
     from travian.modules import farm_list as farm
@@ -307,7 +379,18 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         }
 
     sendable = sendable_rows()
-    for batch in schedule_sends(sendable, state, clock(), blocked=lane.blocked()):
+    due_batches = schedule_sends(sendable, state, clock(), blocked=lane.blocked())
+    due_batches = prioritize_send_batches(
+        due_batches,
+        lists,
+        rows_by_list,
+        state,
+        clock(),
+        blocked=lane.blocked(),
+        backoff=lane.backoff,
+        row_retry=lane.row_retry,
+    )
+    for batch in due_batches:
         list_id = batch["list_id"]
         farm_list = lists.get(list_id) or {"id": list_id}
         name = farm_list.get("name") or list_id

@@ -384,18 +384,25 @@ def plan_dead_farm_allocations(
     max_wave_troops: int | None = None,
     excluded_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
     excluded_players: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    allow_under_surplus: bool = True,
 ) -> AllocationPlan:
-    """Allocate per-village surplus infantry/cavalry across scouted dead farms.
+    """Allocate per-village infantry/cavalry across scouted dead farms.
 
     1. Evaluates all eligible (village, unit) pairs for every scouted_ready/active target.
     2. Targets with no pair above min_efficiency_ratio are marked unprofitable (never raided).
     3. Profitable targets are greedily allocated in descending marginal net yield per
-       committed troop-hour until each village's surplus pool is exhausted.
+       committed troop-hour, preferring units with sufficient surplus first.
+    4. When allow_under_surplus=True, qualified targets are STILL added to their farm list
+       even if current surplus is insufficient (preferring units the village actually has,
+       then falling back to the tribe's best standard raiding unit).
     """
     metrics_map = raid_metrics_by_vid or {}
-    remaining: dict[int, dict[str, int]] = {
+    initial_roster: dict[int, dict[str, int]] = {
         v.village_id: {u: max(0, int(c)) for u, c in v.available_troops.items() if int(c or 0) > 0}
         for v in villages
+    }
+    remaining: dict[int, dict[str, int]] = {
+        vid: dict(units) for vid, units in initial_roster.items()
     }
     excl = {(int(cx), int(cy)) for cx, cy in (excluded_coords or set())}
     eligible_targets = [
@@ -417,7 +424,7 @@ def plan_dead_farm_allocations(
             for unit, stats in tribe_units.items():
                 if stats["category"] == "scout" or stats["attack"] <= 0 or stats["carry"] <= 0:
                     continue
-                if remaining.get(village.village_id, {}).get(unit, 0) <= 0:
+                if not allow_under_surplus and remaining.get(village.village_id, {}).get(unit, 0) <= 0:
                     continue
                 opt = evaluate_village_unit_option(
                     target,
@@ -461,16 +468,39 @@ def plan_dead_farm_allocations(
     skipped_no_troops: list[int] = []
 
     for vid in ranked_vids:
+        opts = options_by_target[vid]
         chosen: DeadFarmOption | None = None
-        for opt in options_by_target[vid]:
+        for opt in opts:
             avail = remaining.get(opt.source_village_id, {}).get(opt.unit, 0)
             if avail >= opt.committed_troops:
                 chosen = opt
                 break
+        if chosen is None and allow_under_surplus:
+            # Prefer a unit the village actually has in its roster (most remaining first),
+            # then fall back to the tribe's best standard raiding unit by net yield.
+            roster_opts = [
+                opt for opt in opts
+                if initial_roster.get(opt.source_village_id, {}).get(opt.unit, 0) > 0
+            ]
+            if roster_opts:
+                roster_opts.sort(
+                    key=lambda o: (
+                        remaining.get(o.source_village_id, {}).get(o.unit, 0) > 0,
+                        o.net_resources_per_hr,
+                        o.efficiency_ratio,
+                        -o.distance,
+                    ),
+                    reverse=True,
+                )
+                chosen = roster_opts[0]
+            elif opts:
+                chosen = opts[0]
         if chosen is None:
             skipped_no_troops.append(vid)
             continue
-        remaining[chosen.source_village_id][chosen.unit] -= chosen.committed_troops
+        rem_map = remaining.setdefault(chosen.source_village_id, {})
+        if chosen.unit in rem_map:
+            rem_map[chosen.unit] = max(0, rem_map[chosen.unit] - chosen.committed_troops)
         allocations.append(chosen)
 
     return AllocationPlan(

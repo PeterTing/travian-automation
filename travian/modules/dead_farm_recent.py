@@ -314,13 +314,20 @@ def map_prior_raid_troops(
     available_troops: dict[str, int],
     *,
     max_wave_troops: int = 50,
+    allow_under_surplus: bool = True,
 ) -> tuple[str, int] | None:
-    """Map prior zero-loss raid troop count to our raiding village, obeying min_troops_for_unit."""
+    """Map prior zero-loss raid troop count to our raiding village, obeying min_troops_for_unit.
+
+    When allow_under_surplus=True, still returns a valid (unit, want) pair even when current
+    available_troops is below want (or 0) so qualified fast-track targets can be added to the
+    farm list first, preferring units the village actually has before falling back to the
+    tribe's best standard raiding unit.
+    """
     if intel.total_losses > 0 or intel.troops <= 0:
         return None
     cap = max(2, int(max_wave_troops))
 
-    # Same tribe & same unit available: mirror exact troop count
+    same_tribe_candidate: tuple[str, int, int] | None = None
     if intel.attacker_tribe == raider_tribe and intel.unit:
         stats = get_unit_stats(raider_tribe, intel.unit)
         if stats and stats["category"] != "scout" and stats["attack"] > 0:
@@ -329,11 +336,13 @@ def map_prior_raid_troops(
             want = max(floor, min(int(intel.troops), cap))
             if avail >= want:
                 return intel.unit, want
+            same_tribe_candidate = (intel.unit, want, avail)
 
-    # Cross-tribe fallback: pick best available raiding unit matching prior carry capacity
     tribe_units = TRIBE_UNITS.get(raider_tribe, {})
     target_carry = max(0, int(intel.total_carry))
-    best: tuple[float, str, int] | None = None
+    best_enough: tuple[float, str, int] | None = None
+    best_roster: tuple[float, str, int] | None = None
+    best_standard: tuple[float, str, int] | None = None
     for unit, stats in tribe_units.items():
         if stats["category"] == "scout" or stats["attack"] <= 0 or stats["carry"] <= 0:
             continue
@@ -343,11 +352,26 @@ def map_prior_raid_troops(
             want = max(floor, min(math.ceil(target_carry / int(stats["carry"])), cap))
         else:
             want = max(floor, min(int(intel.troops), cap))
-        if avail < want:
-            continue
         score = float(stats["speed"]) * float(stats["carry"]) / max(1.0, float(stats["upkeep"]))
-        if best is None or score > best[0]:
-            best = (score, unit, want)
-    if best is None:
+        if avail >= want:
+            if best_enough is None or score > best_enough[0]:
+                best_enough = (score, unit, want)
+        if avail > 0:
+            if best_roster is None or score > best_roster[0]:
+                best_roster = (score, unit, want)
+        if best_standard is None or score > best_standard[0]:
+            best_standard = (score, unit, want)
+
+    if best_enough is not None:
+        return best_enough[1], best_enough[2]
+    if not allow_under_surplus:
         return None
-    return best[1], best[2]
+    if same_tribe_candidate is not None and same_tribe_candidate[2] > 0:
+        return same_tribe_candidate[0], same_tribe_candidate[1]
+    if best_roster is not None:
+        return best_roster[1], best_roster[2]
+    if same_tribe_candidate is not None:
+        return same_tribe_candidate[0], same_tribe_candidate[1]
+    if best_standard is not None:
+        return best_standard[1], best_standard[2]
+    return None

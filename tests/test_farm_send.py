@@ -564,5 +564,66 @@ class RefusedCloseCount(unittest.TestCase):
         self.assertEqual(rules.refused_deficit(marks, {"t4": 6, "t5": 5}), {"t4": 4})
 
 
+
+
+class TestOasisPrioritySendProtection(unittest.TestCase):
+    def test_prioritize_send_batches_oasis_first_and_defers_same_village_auto_dead(self):
+        from travian.modules.farm_rules import row_key
+        from travian.modules.farm_send import prioritize_send_batches
+
+        now = 10_000.0
+        lists = {
+            "10": {"id": 10, "name": "oasis-1", "village_id": 17314},
+            "20": {"id": 20, "name": "auto-dead-probe", "village_id": 17314},
+            "30": {"id": 30, "name": "auto-dead-probe", "village_id": 16572},  # village without oasis lists
+            "40": {"id": 40, "target_name": "dead-h", "village_id": 17314},
+        }
+        rows_by_list = {
+            "10": [{"list_id": 10, "slot_id": 1, "active": True, "x": 1, "y": 1, "kind": "oasis"}],
+            "20": [{"list_id": 20, "slot_id": 2, "active": True, "x": 2, "y": 2, "target_name": "dead1", "kind": "farm"}],
+            "30": [{"list_id": 30, "slot_id": 3, "active": True, "x": 3, "y": 3, "target_name": "dead2", "kind": "farm"}],
+            "40": [{"list_id": 40, "slot_id": 4, "active": True, "x": 4, "y": 4, "target_name": "dead3", "kind": "farm"}],
+        }
+        # Oasis-1 is due now (sent 650s ago) -> same-village auto-dead (20) must be deferred,
+        # while oasis-1 (10) goes FIRST, dead-h (40) goes second, and other-village auto-dead (30) goes third.
+        state = {
+            "row_sent": {row_key(rows_by_list["10"][0]): now - 650.0},
+            "row_target": {row_key(rows_by_list["10"][0]): now - 10.0},
+        }
+        batches = [
+            {"list_id": "20", "slots": rows_by_list["20"], "deadline": now - 100.0},
+            {"list_id": "40", "slots": rows_by_list["40"], "deadline": now - 50.0},
+            {"list_id": "30", "slots": rows_by_list["30"], "deadline": now - 80.0},
+            {"list_id": "10", "slots": rows_by_list["10"], "deadline": now},
+        ]
+        ordered = prioritize_send_batches(batches, lists, rows_by_list, state, now)
+        self.assertEqual([b["list_id"] for b in ordered], ["10", "40", "30"])
+
+        # Once oasis-1 has just sent (next send ~600s away, well beyond 120s guard), same-village auto-dead (20) CAN send!
+        state_safe = {
+            "row_sent": {row_key(rows_by_list["10"][0]): now - 5.0},
+            "row_target": {row_key(rows_by_list["10"][0]): now + 600.0},
+        }
+        ordered_safe = prioritize_send_batches(
+            [{"list_id": "20", "slots": rows_by_list["20"], "deadline": now}],
+            lists,
+            rows_by_list,
+            state_safe,
+            now,
+        )
+        self.assertEqual([b["list_id"] for b in ordered_safe], ["20"])
+
+        # If oasis-1 is in backoff (recently refused), same-village auto-dead (20) is STILL deferred.
+        ordered_backoff = prioritize_send_batches(
+            [{"list_id": "20", "slots": rows_by_list["20"], "deadline": now}],
+            lists,
+            rows_by_list,
+            state_safe,
+            now,
+            backoff={"10": now + 60.0},
+        )
+        self.assertEqual(ordered_backoff, [])
+
+
 if __name__ == "__main__":
     unittest.main()
