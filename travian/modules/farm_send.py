@@ -51,6 +51,10 @@ TIMEOUT_RETRY_SECONDS = (3, 5)
 ROW_REFUSED_RETRY_SECONDS = (5, 8)
 SEND_REQUEST_TIMEOUT_MS = 4_000
 IDLE_POLL_SECONDS = 5
+# A non-oasis list whose rows were all held back by the oasis surplus reserve stays due, so without
+# a pause it was retried (village + farm-list page opened) every ~25 s. Hold it for about half a
+# send cycle instead; oasis lists never get a surplus_village and are never paused here.
+SURPLUS_HOLD_BACKOFF_SECONDS = (300, 420)
 ERROR_COOLDOWN_SECONDS = 15 * 60
 
 
@@ -548,6 +552,12 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                     f"send {name} surplus village={svid} rows={len(fit)}/{len(rows)} home={surplus_home[svid]}",
                     flush=True,
                 )
+            if len(fit) < len(rows) and _list_kind_for_priority(
+                farm_list, rows_by_list.get(list_id, [])
+            ) != "oasis":
+                # Rows held by the surplus reserve stay due; pause this non-oasis list so it is
+                # re-checked every few minutes instead of every round.
+                lane.backoff[str(list_id)] = clock() + rng.uniform(*SURPLUS_HOLD_BACKOFF_SECONDS)
             if not fit:
                 continue
             rows = fit

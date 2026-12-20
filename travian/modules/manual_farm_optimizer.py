@@ -77,7 +77,9 @@ def _extract_last_raid_haul(slot: dict[str, Any]) -> int | None:
     if isinstance(rr, (int, float)):
         return int(rr)
     if isinstance(rr, dict):
-        vals = [rr.get(k) for k in ("wood", "clay", "iron", "crop") if rr.get(k) is not None]
+        wood = rr.get("lumber") if rr.get("lumber") is not None else rr.get("wood")
+        vals = [wood] if wood is not None else []
+        vals += [rr.get(k) for k in ("clay", "iron", "crop") if rr.get(k) is not None]
         if vals:
             return sum(int(v or 0) for v in vals)
     return None
@@ -558,7 +560,7 @@ def build_manual_optimization_plan(
                             want = cand
                             reason = "downsize_low_fill"
                             detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f} ref={ref_haul:.0f} n_min={n_min}"
-                    elif avg_fill >= upsize_avg_fill and last_fill >= upsize_last_fill:
+                    elif last_fill >= max(upsize_last_fill, 0.95):
                         cand = min(cur_troops + max_upsize_step, max(cur_troops + 1, int(math.ceil(cur_troops * 1.30))))
                         if cand > cur_troops:
                             want = cand
@@ -649,7 +651,7 @@ def build_manual_optimization_plan(
                             want_map = cand_map
                             reason = "downsize_low_fill_multi"
                             detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f} ref={ref_haul:.0f} {units_map}->{cand_map}"
-                    elif avg_fill >= upsize_avg_fill and last_fill >= upsize_last_fill:
+                    elif last_fill >= max(upsize_last_fill, 0.95):
                         cand_map = dict(units_map)
                         added = 0
                         for u in sorted(units_map):

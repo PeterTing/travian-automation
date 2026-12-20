@@ -596,7 +596,7 @@ def red_sword_slots(page) -> list[dict]:
                             if (rr == null) return null;
                             if (typeof rr === "number" && Number.isFinite(rr)) return rr;
                             if (typeof rr === "object") {
-                                return Number(rr.wood || 0) + Number(rr.clay || 0) + Number(rr.iron || 0) + Number(rr.crop || 0);
+                                return Number(rr.lumber || rr.wood || 0) + Number(rr.clay || 0) + Number(rr.iron || 0) + Number(rr.crop || 0);
                             }
                             return null;
                         })(),
