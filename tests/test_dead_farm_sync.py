@@ -153,13 +153,13 @@ class DuplicateDeactivationTests(unittest.TestCase):
     def test_deactivate_coords_deactivates_cross_village_duplicate(self):
         import tempfile
         from pathlib import Path
-        from travian.modules.dead_farm_map import DeadFarmStore
+        from travian.modules.dead_farm_map import DeadFarmCandidate, DeadFarmStore
         from travian.modules.dead_farm_sync import build_tiered_sync_plan
 
         with tempfile.TemporaryDirectory() as td:
             db = DeadFarmStore(Path(td) / "df.sqlite3")
             srv = "https://example.test"
-            db.upsert_candidate(srv, {"village_id": 6222, "x": -69, "y": 62, "tribe_id": 1, "village_name": "v", "player_id": 99, "player_name": "p", "alliance_id": 0, "alliance_name": "", "population": 50, "inactive_days": 3})
+            db.upsert_candidate(srv, DeadFarmCandidate(village_id=6222, x=-69, y=62, tribe_id=1, village_name="v", player_id=99, player_name="p", alliance_id=0, alliance_name="", population=50, inactive_days=3))
             db.update_target(srv, 6222, state="scouted_ready")
             plan = build_tiered_sync_plan(
                 db,
