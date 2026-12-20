@@ -655,15 +655,27 @@ class TestAutoDeadSurplusOnOasisVillage(unittest.TestCase):
 
     def test_recovering_all_closed_oasis_blocks_auto_dead_on_oasis_units(self):
         from travian.modules.farm_send import oasis_surplus_budget, surplus_rows_for_auto_dead
-        # 11-Teuton-2C brick-iron: all 25 rows temporarily closed by plan -> t1/t6 must be 0 surplus
+        # 11-Teuton-2C brick-iron: all 25 rows temporarily closed with open_pending=25 -> t1/t6 must be 0 surplus
         oasis = [{"list_id": 1931, "slot_id": i, "active": False, "x": 70 + i, "y": 50,
                   "troops": {"t1": 1, "t6": 1}, "distance": 12.0} for i in range(25)]
-        budget = oasis_surplus_budget({"t1": 116, "t6": 1070, "t3": 500}, oasis, tribe=2)
+        budget = oasis_surplus_budget({"t1": 116, "t6": 1070, "t3": 500}, oasis, tribe=2, open_pending=25)
         self.assertEqual(budget["t1"], 0)
         self.assertEqual(budget["t6"], 0)
         self.assertEqual(budget["t3"], 500)
         rows = [{"slot_id": 1, "troops": {"t1": 24}}]
-        self.assertEqual(surplus_rows_for_auto_dead(rows, {"t1": 116, "t6": 1070}, oasis, tribe=2), [])
+        self.assertEqual(surplus_rows_for_auto_dead(rows, {"t1": 116, "t6": 1070}, oasis, tribe=2, open_pending=25), [])
+
+    def test_intentionally_idle_all_closed_oasis_does_not_block_auto_dead(self):
+        from travian.modules.farm_send import oasis_surplus_budget, surplus_rows_for_auto_dead
+        # v=11607 (00-1C): oasis list is intentionally 0-active (open_pending=0) -> home troops stay usable
+        oasis = [{"list_id": 14, "slot_id": i, "active": False, "x": 10 + i, "y": 10,
+                  "troops": {"t5": 1}, "distance": 10.0} for i in range(14)]
+        budget = oasis_surplus_budget({"t5": 402, "t6": 252}, oasis, tribe=1, open_pending=0)
+        self.assertEqual(budget["t5"], 402)
+        self.assertEqual(budget["t6"], 252)
+        rows = [{"slot_id": 1, "troops": {"t5": 10}}, {"slot_id": 2, "troops": {"t6": 20}}]
+        fit = surplus_rows_for_auto_dead(rows, {"t5": 402, "t6": 252}, oasis, tribe=1, open_pending=0)
+        self.assertEqual([r["slot_id"] for r in fit], [1, 2])
 
     def test_unified_budget_reserves_full_oasis_steady_demand_from_total_owned(self):
         from travian.modules.farm_send import surplus_rows_for_auto_dead

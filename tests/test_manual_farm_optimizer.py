@@ -247,9 +247,19 @@ class SizingTests(unittest.TestCase):
                  raid_metrics_by_vid={1001: metrics(1001, 10, 195.0, steady=195.0)})
         self.assertFalse(any(a.action == "update_troops" for a in p.actions))
 
-    def test_multi_unit_rows_are_not_resized(self):
+    def test_multi_unit_rows_are_proportionally_downsized(self):
+        s = slot(1, 1, 1, 1, "t1", 8, haul=200, bmax=1000)
+        s["troops"]["t2"] = 8
+        p = plan([flist(1, "dead")], [s])
+        ups = [a for a in p.actions if a.action == "update_troops"]
+        self.assertEqual(len(ups), 1)
+        self.assertTrue(ups[0].reason.startswith("downsize_low_fill_multi"))
+        self.assertIsNotNone(ups[0].to_troops_map)
+        self.assertLess(sum(ups[0].to_troops_map.values()), 16)
+
+    def test_multi_unit_with_siege_is_not_resized(self):
         s = slot(1, 1, 1, 1, "t1", 5, haul=5, bmax=500)
-        s["troops"]["t2"] = 5
+        s["troops"]["t8"] = 2
         p = plan([flist(1, "dead")], [s])
         self.assertFalse(any(a.action == "update_troops" for a in p.actions))
 

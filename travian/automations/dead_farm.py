@@ -1151,7 +1151,7 @@ def apply_tiered_sync_plan(
                     summary["deleted"] = int(summary.get("deleted", 0)) + 1
                     applied += 1
                     if store is not None and server and act.reason != "moved_or_duplicate_on_other_village":
-                        store.update_target(server, act.village_id, farm_list_name=None, slot_active=0)
+                        store.update_target(server, act.village_id, farm_list_name="", slot_active=0)
                 else:
                     consec_del_fail += 1
                     deactivate_slot(page, lid, sid)

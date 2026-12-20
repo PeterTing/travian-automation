@@ -98,7 +98,7 @@ class OwnAllianceTests(unittest.TestCase):
         self.assertFalse(res.get("skipped"))
         actions = [a for plan in res["sync_plans"].values() for a in plan.actions if a.village_id == 30]
         self.assertTrue(actions, "expected a sync action for own-alliance slot")
-        self.assertEqual(actions[0].action, "deactivate")
+        self.assertEqual(actions[0].action, "delete")
         self.assertFalse(actions[0].active)
         self.assertEqual(actions[0].reason, "excluded_alliance_or_player")
         scouted = {s.get("target_village_id", s.get("village_id")) for s in res["scout_dispatches"]}
