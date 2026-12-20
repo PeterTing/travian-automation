@@ -264,10 +264,13 @@ def evaluate_village_unit_option(
     min_history_raids: int = 3,
     scout_capture_ratio: float = 0.5,
     max_wave_troops: int | None = None,
+    allow_nonstandard_unit: bool = False,
 ) -> DeadFarmOption | None:
     """Evaluate a single (source_village, unit) option for raiding a dead farm."""
     stats = get_unit_stats(village.tribe, unit)
-    if not stats or not is_raiding_unit(village.tribe, unit):
+    if allow_nonstandard_unit and stats and stats["category"] != "scout" and stats["attack"] > 0 and stats["carry"] > 0:
+        pass
+    elif not stats or not is_raiding_unit(village.tribe, unit):
         return None
 
     tx, ty = int(target["x"]), int(target["y"])
@@ -805,3 +808,88 @@ def plan_per_village_dead_farms(
         )
 
     return plans
+
+
+def switch_probes_off_oasis_units(
+    plans: dict[int, PerVillagePlan],
+    villages: list[VillageSupply],
+    targets_by_vid: dict[int, dict],
+    oasis_units_by_village: dict[int, set[str]],
+    *,
+    raid_metrics_by_vid: dict[int, RaidMetrics] | None = None,
+    min_efficiency_ratio: float = 1.05,
+    world_speed: float = 1.0,
+    troop_speed_multiplier: float = 1.0,
+    wave_interval_minutes: float = 60.0,
+    max_expected_loss: float = DEFAULT_MAX_EXPECTED_LOSS,
+    map_radius: int = 200,
+    min_history_raids: int = 3,
+    scout_capture_ratio: float = 0.5,
+    max_probe_wave_troops: int = 50,
+) -> list[tuple[int, int, str, int, str, int]]:
+    """Move probe allocations on oasis villages onto a unit the oasis lists do not use.
+
+    On an oasis village, auto-dead-* rows may only be sent from the surplus above the oasis
+    burst reserve. On 08 that reserve (~60 t5/t6) sat at or above the usual home t5/t6, so
+    probe rows of 21-50 t5 never fitted. A unit no oasis row uses (e.g. Gaul t1, hundreds at
+    home) has no oasis reserve, so the probe goes out from real surplus without touching the
+    troops oasis batches need. Probe waves of the new unit are sized to at least the
+    zero-loss minimum. Returns (source, target, old_unit, old_n, new_unit, new_n) changes.
+    """
+    from dataclasses import replace
+
+    metrics_map = raid_metrics_by_vid or {}
+    by_vid = {v.village_id: v for v in villages}
+    changes: list[tuple[int, int, str, int, str, int]] = []
+    for vid, plan in plans.items():
+        oasis_units = {str(u) for u in (oasis_units_by_village.get(int(vid)) or set())}
+        village = by_vid.get(int(vid))
+        if not oasis_units or village is None:
+            continue
+        roster = dict(village.roster_troops or {})
+        for u, c in (village.available_troops or {}).items():
+            roster[u] = max(int(roster.get(u, 0) or 0), int(c or 0))
+        spare = [
+            u for u, c in roster.items()
+            if int(c or 0) > 0 and str(u) not in oasis_units
+        ]
+        if not spare:
+            continue
+        new_probes = []
+        for opt in plan.probe_allocations:
+            if str(opt.unit) not in oasis_units:
+                new_probes.append(opt)
+                continue
+            target = targets_by_vid.get(int(opt.target_village_id))
+            best = None
+            if target is not None:
+                for unit in sorted(spare):
+                    alt = evaluate_village_unit_option(
+                        target,
+                        village,
+                        unit,
+                        raid_metrics=metrics_map.get(int(opt.target_village_id)),
+                        min_efficiency_ratio=min_efficiency_ratio,
+                        world_speed=world_speed,
+                        troop_speed_multiplier=troop_speed_multiplier,
+                        wave_interval_minutes=wave_interval_minutes,
+                        max_expected_loss=max_expected_loss,
+                        map_radius=map_radius,
+                        min_history_raids=min_history_raids,
+                        scout_capture_ratio=scout_capture_ratio,
+                        max_wave_troops=max_probe_wave_troops,
+                        allow_nonstandard_unit=True,
+                    )
+                    if alt is None:
+                        continue
+                    key = (alt.net_resources_per_hr, int(roster.get(unit, 0) or 0))
+                    if best is None or key > best[0]:
+                        best = (key, alt)
+            if best is None:
+                new_probes.append(opt)
+                continue
+            alt = best[1]
+            changes.append((int(vid), int(opt.target_village_id), str(opt.unit), int(opt.wave_troops), str(alt.unit), int(alt.wave_troops)))
+            new_probes.append(alt)
+        plans[vid] = replace(plan, probe_allocations=new_probes)
+    return changes

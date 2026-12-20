@@ -1659,6 +1659,66 @@ def run_dead_farm_cycle(
         existing_slots_by_village if existing_slots_by_village is not None else live_slots_by_village
     )
 
+    # 3b. Probe rows on oasis villages must not compete with oasis units: send-time surplus keeps
+    # the oasis burst reserve, which on 08 left 21-50 t5 probe rows never fitting. Move such probes
+    # (and 1h fast-track probes) onto a unit no active oasis row of that village uses.
+    try:
+        from dataclasses import replace as _dc_replace
+        from travian.modules.dead_farm_planner import switch_probes_off_oasis_units
+        from travian.modules.farm_send import _list_kind_for_priority
+
+        _rows_by_list: dict[str, list] = {}
+        for _sl in live_slots or []:
+            _rows_by_list.setdefault(str(_sl.get("list_id")), []).append(_sl)
+        oasis_units_by_village: dict[int, set[str]] = {}
+        for _fl in live_farm_lists or []:
+            _lid = str(_fl.get("id"))
+            _rows = _rows_by_list.get(_lid, [])
+            if str(_fl.get("name") or "").strip().lower().startswith("auto-dead-"):
+                continue
+            if _list_kind_for_priority(_fl, _rows) != "oasis":
+                continue
+            for _sl in _rows:
+                if not _sl.get("active"):
+                    continue
+                _svid = _sl.get("village_id", _fl.get("village_id"))
+                if _svid is None:
+                    continue
+                for _u, _c in (_sl.get("troops") or {}).items():
+                    if int(_c or 0) > 0:
+                        oasis_units_by_village.setdefault(int(_svid), set()).add(str(_u))
+        for _vid, _ft in list(fast_track_by_raider.items()):
+            if _vid in per_village_plans and _ft:
+                per_village_plans[_vid] = _dc_replace(
+                    per_village_plans[_vid],
+                    probe_allocations=list(per_village_plans[_vid].probe_allocations) + list(_ft),
+                )
+                fast_track_by_raider[_vid] = []
+        _changes = switch_probes_off_oasis_units(
+            per_village_plans,
+            villages_list,
+            {int(t["village_id"]): t for t in all_targets},
+            oasis_units_by_village,
+            raid_metrics_by_vid=metrics_by_vid,
+            min_efficiency_ratio=min_eff,
+            world_speed=float(get_param(config, "dead_farm.world_speed")),
+            troop_speed_multiplier=float(get_param(config, "dead_farm.troop_speed_multiplier")),
+            wave_interval_minutes=float(get_param(config, "dead_farm.wave_interval_minutes")),
+            max_expected_loss=float(get_param(config, "dead_farm.max_zero_loss_rate")),
+            map_radius=map_radius,
+            max_probe_wave_troops=max_probe_wave,
+        )
+        if oasis_units_by_village:
+            print(
+                "dead_farm: oasis units "
+                + ",".join(f"{v}:{'/'.join(sorted(u))}" for v, u in sorted(oasis_units_by_village.items()))
+                + f" probes_switched={len(_changes)} "
+                + " ".join(f"{t}:{ou}{on}->{nu}{nn}" for _s, t, ou, on, nu, nn in _changes[:20]),
+                flush=True,
+            )
+    except Exception as _exc:
+        print(f"dead_farm: probe unit switch skipped {type(_exc).__name__}: {_exc}", flush=True)
+
     sync_plans: dict[int, TieredSyncPlan] = {}
     for vid, vplan in per_village_plans.items():
         ft_opts = fast_track_by_raider.get(vid, [])
