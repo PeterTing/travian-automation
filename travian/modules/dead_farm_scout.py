@@ -451,6 +451,13 @@ def plan_next_scouts(
         if state == STATE_CANDIDATE:
             store.update_target(server, vid, state=STATE_SCOUT_DEF_QUEUED, updated_at=ts)
             actions.append(ScoutAction(village_id=vid, x=x, y=y, mode=SCOUT_MODE_DEFENSE))
+        elif state == STATE_SCOUT_DEF_QUEUED:
+            # Re-dispatch defense scouts that were never actually sent (next_scout_after is None)
+            # or whose in-flight deadline expired without a report; never duplicate while in flight.
+            pending_until = target.get("next_scout_after")
+            if pending_until is not None and ts < float(pending_until):
+                continue
+            actions.append(ScoutAction(village_id=vid, x=x, y=y, mode=SCOUT_MODE_DEFENSE))
         elif state == STATE_SCOUT_RES_QUEUED:
             # A resource scout already on its way (or waiting for its report) must not be sent
             # again: next_scout_after holds the in-flight deadline set when it was dispatched.

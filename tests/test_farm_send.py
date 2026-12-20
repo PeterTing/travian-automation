@@ -80,8 +80,8 @@ class ArtifactAndTournament(unittest.TestCase):
         row = {"list_id": 1, "x": 1, "y": 0, "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 9.5}
         plain = rules.row_plan_need(row, 7)
         fast = rules.row_plan_need(row, 7, artifact=2.0)
-        self.assertEqual(plain["waves"], 9)
-        self.assertEqual(fast["waves"], 5)
+        self.assertEqual(plain["waves"], 8)
+        self.assertEqual(fast["waves"], 4)
 
 
 class PlanClosesEverything(unittest.TestCase):
@@ -649,6 +649,30 @@ class TestAutoDeadSurplusOnOasisVillage(unittest.TestCase):
         self.assertEqual([r["slot_id"] for r in fit], [2])
         self.assertEqual(surplus_rows_for_auto_dead(rows, {}, oasis), [])
         self.assertEqual(surplus_rows_for_auto_dead(rows, {"t5": 30}, oasis), [])
+
+    def test_recovering_all_closed_oasis_blocks_auto_dead_on_oasis_units(self):
+        from travian.modules.farm_send import oasis_surplus_budget, surplus_rows_for_auto_dead
+        # 11-Teuton-2C brick-iron: all 25 rows temporarily closed by plan -> t1/t6 must be 0 surplus
+        oasis = [{"list_id": 1931, "slot_id": i, "active": False, "x": 70 + i, "y": 50,
+                  "troops": {"t1": 1, "t6": 1}, "distance": 12.0} for i in range(25)]
+        budget = oasis_surplus_budget({"t1": 116, "t6": 1070, "t3": 500}, oasis, tribe=2)
+        self.assertEqual(budget["t1"], 0)
+        self.assertEqual(budget["t6"], 0)
+        self.assertEqual(budget["t3"], 500)
+        rows = [{"slot_id": 1, "troops": {"t1": 24}}]
+        self.assertEqual(surplus_rows_for_auto_dead(rows, {"t1": 116, "t6": 1070}, oasis, tribe=2), [])
+
+    def test_single_list_oasis_reserves_steady_demand_so_probe_cannot_starve_it(self):
+        from travian.modules.farm_send import surplus_rows_for_auto_dead
+        # 11-Teuton-2C brick-iron active (1 list, 25 rows, distance=15 -> steady t1 ~ 500+)
+        oasis = [{"list_id": 1931, "slot_id": i, "active": True, "x": 70 + i, "y": 50,
+                  "troops": {"t1": 1}, "distance": 15.0} for i in range(25)]
+        rows = [{"slot_id": 1, "troops": {"t1": 25}}]
+        # 150 t1 at home is below steady demand -> auto-dead-probe must NOT send t1
+        self.assertEqual(surplus_rows_for_auto_dead(rows, {"t1": 150}, oasis, tribe=2), [])
+        # Huge surplus (1000 t1 at home) -> probe fits safely above steady reserve
+        fit = surplus_rows_for_auto_dead(rows, {"t1": 1000}, oasis, tribe=2)
+        self.assertEqual([r["slot_id"] for r in fit], [1])
 
 
 if __name__ == "__main__":

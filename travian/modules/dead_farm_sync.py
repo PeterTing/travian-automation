@@ -235,6 +235,10 @@ def build_tiered_sync_plan(
         if vid in alloc_by_vid:
             opt = alloc_by_vid[vid]
             tier_list = assign_efficiency_bucket(opt.efficiency_ratio, efficiency_buckets, prefix=list_prefix)
+            if tier_list is None and opt.efficiency_ratio > 0.0 and opt.expected_haul > 0.0:
+                bucket_names = efficiency_bucket_names(efficiency_buckets, prefix=list_prefix)
+                if bucket_names:
+                    tier_list = bucket_names[0]
             if tier_list is None:
                 needed_lists.add(failed_list_name)
                 act = "move" if (cur_list and cur_list != failed_list_name) else ("deactivate" if cur_active else "add")
@@ -343,6 +347,7 @@ def apply_surplus_activation(
         idx_candidates.append(i)
     idx_candidates.sort(key=lambda i: (
         0 if current_active.get(int(plan.actions[i].village_id)) else 1,
+        -float(plan.actions[i].efficiency_ratio or 0.0),
         int(plan.actions[i].troops or 0),
         int(plan.actions[i].village_id),
     ))

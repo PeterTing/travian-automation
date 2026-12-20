@@ -107,6 +107,28 @@ class NoDuplicateResourceScoutTests(unittest.TestCase):
         self.assertEqual(tr.new_state, "scouted_ready")
         self.assertEqual(plan_next_scouts(self.store, self.server, now=1300.0), [])
 
+    def test_scout_def_queued_retries_when_never_sent_or_expired_and_excludes_asi(self):
+        # First call transitions candidate -> scout_def_queued without setting next_scout_after
+        first = plan_next_scouts(self.store, self.server, now=1001.0)
+        self.assertEqual([(a.village_id, a.mode) for a in first], [(101, "defense")])
+        # Simulate send failure (next_scout_after stays None) -> next cycle MUST re-dispatch
+        retry_unsent = plan_next_scouts(self.store, self.server, now=1100.0)
+        self.assertEqual([(a.village_id, a.mode) for a in retry_unsent], [(101, "defense")])
+        # Simulate successful dispatch setting 30h in-flight deadline -> no duplicate while in flight
+        self.store.update_target(self.server, 101, next_scout_after=1100.0 + SCOUT_INFLIGHT_HOURS * 3600)
+        self.assertEqual(plan_next_scouts(self.store, self.server, now=1100.0 + 3600), [])
+        # After 30h with no report -> one retry is allowed
+        retry_expired = plan_next_scouts(self.store, self.server, now=1100.0 + SCOUT_INFLIGHT_HOURS * 3600 + 1)
+        self.assertEqual([(a.village_id, a.mode) for a in retry_expired], [(101, "defense")])
+        # Own-alliance ASI target in scout_def_queued must NEVER be dispatched
+        self.store.upsert_candidate(self.server, DeadFarmCandidate(
+            village_id=202, x=9, y=9, tribe_id=1, village_name="ally", player_id=6,
+            player_name="allyp", alliance_id=19, alliance_name="ASI", population=120,
+            inactive_days=3, distance=5.0), now=1000.0)
+        self.store.update_target(self.server, 202, state="scout_def_queued", next_scout_after=None)
+        acts = plan_next_scouts(self.store, self.server, now=1200.0, excluded_alliances=["19", "ASI"])
+        self.assertNotIn(202, [a.village_id for a in acts])
+
 
 if __name__ == "__main__":
     unittest.main()

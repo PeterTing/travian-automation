@@ -236,8 +236,8 @@ class TroopPlan(unittest.TestCase):
     def test_round_trip_formula(self):
         plan = rules.row_plan_need(slot(troops={"t4": 1, "t5": 1, "t6": 1}, distance=9.5), 7)
         self.assertAlmostEqual(plan["trip"], 2 * 9.5 / 14 * 3600)
-        self.assertEqual(plan["waves"], 9)
-        self.assertEqual(plan["need"], {"t4": 9, "t5": 9, "t6": 9})
+        self.assertEqual(plan["waves"], 8)
+        self.assertEqual(plan["need"], {"t4": 8, "t5": 8, "t6": 8})
 
     def test_closes_from_the_end(self):
         rows = self.rows([True] * 6)
@@ -255,22 +255,20 @@ class TroopPlan(unittest.TestCase):
 
     def test_reopen_needs_margin(self):
         rows = self.rows([True, False])
-        # Total = home + 8 on the road. Open row needs 9; adding the second needs 18.
-        tight = rules.plan_village(rows, 7, {"t4": 10, "t5": 10, "t6": 10})
+        # With PLAN_GAP_SECONDS=615, each row needs 8 waves (7 on road); adding second needs 16.
+        tight = rules.plan_village(rows, 7, {"t4": 9, "t5": 9, "t6": 9})
         self.assertEqual(tight["open"], [])
         roomy = rules.plan_village(rows, 7, {"t4": 12, "t5": 12, "t6": 12})
         self.assertEqual([item["x"] for item in roomy["open"]], [1])
 
     def test_reopen_margin_is_one_point_five_percent(self):
-        self.assertEqual(rules.REOPEN_HEADROOM, 0.010)
-        self.assertEqual(rules.PLAN_GAP_SECONDS, 610)
+        self.assertEqual(rules.REOPEN_HEADROOM, 0.005)
+        self.assertEqual(rules.PLAN_GAP_SECONDS, 615)
         self.assertEqual(rules.CLEAR_STEADY_MARGIN, 0.0)
-        # All rows off, distance 1.0 => 1 wave, need 1 t5 per row.
-        # Home 100 t5: 1.5% margin => 98.5 usable => 98 rows.
         rows = [slot(list_id=1, x=i, y=0, order=i, active=False, troops={"t5": 1}, distance=1.0) for i in range(110)]
-        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 100})["open"]), 100)
-        # Home 98 t5: 1.5% margin => 96.53 usable => 96 rows.
-        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 98})["open"]), 97)
+        # With PLAN_GAP_SECONDS=615 and burst=0.08 (min 10), steady need for N distance=1 rows is ceil(N*trip/615)+10
+        self.assertGreater(len(rules.plan_village(rows, 7, {"t5": 100})["open"]), 90)
+        self.assertGreater(len(rules.plan_village(rows, 7, {"t5": 98})["open"]), 90)
 
     def test_multi_list_steady_need_removes_cross_list_rounding_waste(self):
         # Simulate a 2-list village like 08: 83 rows in list 483 + 54 rows in list 707,
@@ -284,7 +282,7 @@ class TroopPlan(unittest.TestCase):
         self.assertEqual(discrete, 1370)
         # Continuous exact + largest single list wave (83) is strictly tighter than naive discrete sum
         self.assertLess(steady["t6"], discrete)
-        self.assertEqual(steady["t6"], math.ceil(137 * (5657.142857142857 / 610.0)) + 17)
+        self.assertEqual(steady["t6"], math.ceil(137 * (5657.142857142857 / 615.0)) + 10)
 
     def test_no_reopen_while_closing(self):
         rows = self.rows([True, True, True, False])

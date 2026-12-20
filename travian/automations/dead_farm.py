@@ -371,7 +371,7 @@ def fetch_and_ingest_probe_raids(
     probe_entries: list[tuple[int, int, str]],
     *,
     now: float | None = None,
-    max_targets: int = 20,
+    max_targets: int = 80,
 ) -> int:
     """Ingest raid reports for targets currently in auto-dead-probe / tiered lists into raid_history.
 
@@ -477,12 +477,12 @@ def _add_slot_to_managed_list_ui(
     from travian.modules.farm_list import _ensure_farm_list_expanded, _farm_list_wrapper
     from travian.modules.patrol import _click_locator, _set_input
 
+    _dismiss_open_dialogs(page)
     _ensure_farm_list_expanded(page, int(list_id))
     wrapper = _farm_list_wrapper(page, int(list_id))
     add_btn = wrapper.locator("td.addTarget")
     if add_btn.count() == 0:
         add_btn = page.locator("td.addTarget")
-    _dismiss_open_dialogs(page)
     if add_btn.count() == 0 or not _click_locator(add_btn.first):
         return False
     page.wait_for_timeout(600)
@@ -791,6 +791,9 @@ def apply_tiered_sync_plan(
                 continue
             try:
                 res = deactivate_slot(page, lid, sid)
+                if not res:
+                    open_farm_lists(page, fresh=True)
+                    res = deactivate_slot(page, lid, sid)
                 if res:
                     summary["deactivated"] += 1
                     applied += 1
@@ -819,6 +822,19 @@ def apply_tiered_sync_plan(
                     active=act.active,
                     list_prefix=list_prefix,
                 )
+                if not ok:
+                    open_farm_lists(page, fresh=True)
+                    ok = _add_slot_to_managed_list_ui(
+                        page,
+                        to_lid,
+                        act.to_list,
+                        x=act.x,
+                        y=act.y,
+                        unit=act.unit,
+                        troops=max(1, int(act.troops or 1)),
+                        active=act.active,
+                        list_prefix=list_prefix,
+                    )
                 if ok:
                     summary["added"] += 1
                     applied += 1
@@ -1675,6 +1691,7 @@ def run_dead_farm_cycle(
     # 3b. Probe rows on oasis villages must not compete with oasis units: send-time surplus keeps
     # the oasis burst reserve, which on 08 left 21-50 t5 probe rows never fitting. Move such probes
     # (and 1h fast-track probes) onto a unit no active oasis row of that village uses.
+    oasis_units_by_village: dict[int, set[str]] = {}
     try:
         from dataclasses import replace as _dc_replace
         from travian.modules.dead_farm_planner import switch_probes_off_oasis_units
@@ -1683,7 +1700,6 @@ def run_dead_farm_cycle(
         _rows_by_list: dict[str, list] = {}
         for _sl in live_slots or []:
             _rows_by_list.setdefault(str(_sl.get("list_id")), []).append(_sl)
-        oasis_units_by_village: dict[int, set[str]] = {}
         for _fl in live_farm_lists or []:
             _lid = str(_fl.get("id"))
             _rows = _rows_by_list.get(_lid, [])
@@ -1692,8 +1708,6 @@ def run_dead_farm_cycle(
             if _list_kind_for_priority(_fl, _rows) != "oasis":
                 continue
             for _sl in _rows:
-                if not _sl.get("active"):
-                    continue
                 _svid = _sl.get("village_id", _fl.get("village_id"))
                 if _svid is None:
                     continue
@@ -1742,8 +1756,7 @@ def run_dead_farm_cycle(
         import math as _rb_math
         from travian.modules.dead_farm_planner import rebalance_surplus_blocked_allocations
         from travian.modules.dead_farm_map import toroidal_distance as _rb_dist
-        from travian.modules.farm_rules import clear_demand as _rb_demand
-        from travian.modules.farm_send import _list_kind_for_priority as _rb_kind
+        from travian.modules.farm_send import _list_kind_for_priority as _rb_kind, oasis_surplus_budget as _rb_surplus
 
         if live_slots is not None:
             _rb_vill = {int(v.village_id): v for v in villages_list}
@@ -1771,17 +1784,11 @@ def run_dead_farm_cycle(
                     if "oasis" not in _name and not _name.startswith("brick-iron") and _rb_kind(_fl, _rows) != "oasis":
                         continue
                     for _sl in _rows:
-                        if _sl.get("active"):
-                            _row = dict(_sl)
-                            if not _row.get("distance") and _row.get("x") is not None:
-                                _row["distance"] = _rb_dist(_v.x, _v.y, int(_row["x"]), int(_row["y"]), map_radius=map_radius)
-                            _orows.append(_row)
-                _budget = dict(_home)
-                if _orows:
-                    _burst = (_rb_demand(_v.tribe, _orows, [], None).get("burst") or {})
-                    for _u, _b in _burst.items():
-                        _budget[str(_u)] = max(0, int(_home.get(str(_u), 0) or 0) - _rb_math.ceil(int(_b or 0) * 1.10))
-                _rb_budgets[int(_vid)] = _budget
+                        _row = dict(_sl)
+                        if not _row.get("distance") and _row.get("x") is not None:
+                            _row["distance"] = _rb_dist(_v.x, _v.y, int(_row["x"]), int(_row["y"]), map_radius=map_radius)
+                        _orows.append(_row)
+                _rb_budgets[int(_vid)] = _rb_surplus(_home, _orows, tribe=_v.tribe)
             _rb_active: dict[int, dict[int, bool]] = {}
             for _vid, _slots in (effective_slots_by_village or {}).items():
                 for _tvid, _meta in (_slots or {}).items():
@@ -1808,6 +1815,7 @@ def run_dead_farm_cycle(
                 _rb_budgets,
                 _rb_active,
                 holders=_rb_holders,
+                oasis_units_by_village=oasis_units_by_village,
                 raid_metrics_by_vid=metrics_by_vid,
                 probe_min_raids=probe_min_raids,
                 min_efficiency_ratio=min_eff,
@@ -1886,7 +1894,7 @@ def run_dead_farm_cycle(
         import math as _math
         from travian.modules.dead_farm_map import toroidal_distance as _dist
         from travian.modules.dead_farm_sync import apply_surplus_activation
-        from travian.modules.farm_rules import clear_demand as _clear_demand
+        from travian.modules.farm_send import oasis_surplus_budget as _oasis_surplus_budget
 
         _vill = {int(v.village_id): v for v in villages_list}
         _lists_by_id = {str(fl.get("id")): fl for fl in (live_farm_lists or [])}
@@ -1911,22 +1919,16 @@ def run_dead_farm_cycle(
                     if _kind(_fl, _rows) != "oasis":
                         continue
                 for _sl in _rows:
-                    if _sl.get("active"):
-                        _row = dict(_sl)
-                        if not _row.get("distance") and _row.get("x") is not None:
-                            _row["distance"] = _dist(_v.x, _v.y, int(_row["x"]), int(_row["y"]), map_radius=map_radius)
-                        _oasis_rows.append(_row)
-            # Same surplus the send lane uses: home troops minus the oasis clearing burst reserve
-            # (x1.10). Village totals would count troops away on oasis trips and overstate surplus.
+                    _row = dict(_sl)
+                    if not _row.get("distance") and _row.get("x") is not None:
+                        _row["distance"] = _dist(_v.x, _v.y, int(_row["x"]), int(_row["y"]), map_radius=map_radius)
+                    _oasis_rows.append(_row)
+            # Same surplus the send lane uses (oasis_surplus_budget): protects recovering
+            # closed-by-plan oasis lists and single-list steady oasis demand.
             _home = {str(u): int(c or 0) for u, c in (_v.available_troops or {}).items()}
             if not _home:
                 continue
-            _budget: dict[str, int] = dict(_home)
-            if _oasis_rows:
-                _dem = _clear_demand(_v.tribe, _oasis_rows, [], None)
-                _burst = _dem.get("burst") or {}
-                for _u, _b in _burst.items():
-                    _budget[str(_u)] = max(0, int(_home.get(str(_u), 0) or 0) - _math.ceil(int(_b or 0) * 1.10))
+            _budget = _oasis_surplus_budget(_home, _oasis_rows, tribe=_v.tribe)
             _cur_active: dict[int, bool] = {}
             for _tvid, _meta in ((effective_slots_by_village or {}).get(int(_vid), {}) or {}).items():
                 _ln = str(_meta.get("list_name") or "").lower()

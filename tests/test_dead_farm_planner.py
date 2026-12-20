@@ -151,9 +151,11 @@ class TestDeadFarmPlanner(unittest.TestCase):
         p08 = plans[17314]
         self.assertEqual(p08.scout_village_name, "12")
         self.assertEqual([o.target_village_id for o in p08.probe_allocations], [1001])
-        self.assertEqual([o.target_village_id for o in p08.tiered_allocations], [1002])
+        # 1002 (high efficiency) gets allocated first; 1003 (zero-loss positive haul below 1.05)
+        # is also allocated on remaining idle surplus (troops eat crop at home anyway).
+        self.assertEqual([o.target_village_id for o in p08.tiered_allocations], [1002, 1003])
         self.assertEqual(p08.tiered_allocations[0].haul_source, "raid_history_steady")
-        self.assertIn(1003, p08.unprofitable_village_ids)
+        self.assertEqual(p08.unprofitable_village_ids, [])
 
     def test_multi_village_infantry_and_cavalry_allocation_exhausts_surplus(self):
         v_inf = VillageSupply(village_id=1, name="inf", x=0, y=0, tribe=2, available_troops={"t1": 6}, population=200)
