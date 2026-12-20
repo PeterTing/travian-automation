@@ -616,7 +616,30 @@ def _scroll_slot_into_dom(page, list_id: int, slot_id: Any, max_steps: int = 40)
     return page.locator(sel).count() > 0
 
 
+def _dom_click(locator) -> bool:
+    """Dispatch a click on the element from the DOM.
+
+    Playwright clicks (even force=True) time out when the farm-list row keeps re-rendering
+    or something keeps the element from being stable; a DOM click does not wait for
+    stability and still triggers the React handlers.
+    """
+    try:
+        locator.evaluate(
+            """(el) => {
+                el.scrollIntoView({block: 'center'});
+                for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+                    const Ev = type.startsWith('pointer') && window.PointerEvent ? PointerEvent : MouseEvent;
+                    el.dispatchEvent(new Ev(type, {bubbles: true, cancelable: true, view: window}));
+                }
+            }"""
+        )
+        return True
+    except Exception:
+        return False
+
+
 def _edit_manual_slot_troops_ui(
+
     page,
     list_id: int,
     slot_id: Any,
@@ -647,21 +670,52 @@ def _edit_manual_slot_troops_ui(
     menu = row.first.locator("td.openContextMenu a")
     if menu.count() == 0:
         return False, "no_menu"
-    try:
-        menu.first.scroll_into_view_if_needed(timeout=2_000)
-        menu.first.click(timeout=5_000, force=True)
-    except Exception as exc:
-        return False, f"menu_click:{type(exc).__name__}"
-    page.wait_for_timeout(350)
-    edit_btn = page.locator(".contextMenuWrapper button.entry.edit")
-    if edit_btn.count() == 0:
+    edit_sel = ".contextMenuWrapper button.entry.edit"
+    edit_btn = None
+    last_fail = "no_edit_btn"
+    for attempt in range(3):
+        if attempt:
+            _dismiss_context_menu(page)
+            page.wait_for_timeout(300)
+            if row.count() == 0:
+                _scroll_slot_into_dom(page, int(list_id), slot_id)
+            if row.count() == 0:
+                return False, "row_missing"
+            menu = row.first.locator("td.openContextMenu a")
+            if menu.count() == 0:
+                return False, "no_menu"
+        try:
+            menu.first.scroll_into_view_if_needed(timeout=2_000)
+        except Exception:
+            pass
+        try:
+            if attempt == 0:
+                menu.first.click(timeout=5_000, force=True)
+            elif not _dom_click(menu.first):
+                last_fail = "menu_click:dom_failed"
+                continue
+        except Exception as exc:
+            last_fail = f"menu_click:{type(exc).__name__}"
+            if not _dom_click(menu.first):
+                continue
+        for _ in range(8):
+            page.wait_for_timeout(250)
+            cand = page.locator(edit_sel)
+            if cand.count() > 0:
+                edit_btn = cand
+                break
+        if edit_btn is not None:
+            break
+        last_fail = "no_edit_btn"
+    if edit_btn is None:
         _dismiss_context_menu(page)
-        return False, "no_edit_btn"
+        return False, last_fail
     try:
         edit_btn.first.click(timeout=5_000, force=True)
     except Exception as exc:
-        _dismiss_context_menu(page)
-        return False, f"edit_click:{type(exc).__name__}"
+        if not _dom_click(edit_btn.first):
+            _dismiss_context_menu(page)
+            return False, f"edit_click:{type(exc).__name__}"
 
     find_dialog_js = """(unit) => {
         const visible = (el) => !!(el && (el.offsetParent !== null || el.getClientRects().length));
