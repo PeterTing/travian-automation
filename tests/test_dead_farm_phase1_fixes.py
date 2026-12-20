@@ -59,13 +59,13 @@ class Phase1FixesTests(unittest.TestCase):
         rep2 = parse_scout_report_html(BATTLE_SINGLE_NON_SCOUT_HTML, report_id="r_t6")
         self.assertEqual(rep2.scout_type, SCOUT_MODE_NON_SCOUT)
 
-        self.store.upsert_candidates(
+        self.store.upsert_candidate(
             self.server,
-            [DeadFarmCandidate(
-                village_id=18851, field_id=2, x=-20, y=-7, tribe_id=1, village_name="JLT15",
+            DeadFarmCandidate(
+                village_id=18851, x=-20, y=-7, tribe_id=1, village_name="JLT15",
                 player_id=153, player_name="TLJ", alliance_id=6, alliance_name="^^",
                 population=599, inactive_days=3, distance=20.0,
-            )],
+            ),
         )
         self.store.update_target(self.server, 18851, state=STATE_SCOUT_DEF_QUEUED)
         tr = apply_scout_report(self.store, self.server, 18851, rep1)
@@ -75,13 +75,13 @@ class Phase1FixesTests(unittest.TestCase):
         self.assertIsNone(t["residence_level"])
 
     def test_steady_haul_shrinks_immediately_when_target_drained(self):
-        self.store.upsert_candidates(
+        self.store.upsert_candidate(
             self.server,
-            [DeadFarmCandidate(
-                village_id=10330, field_id=3, x=116, y=-46, tribe_id=1, village_name="Drained",
+            DeadFarmCandidate(
+                village_id=10330, x=116, y=-46, tribe_id=1, village_name="Drained",
                 player_id=1, player_name="P", alliance_id=None, alliance_name=None,
                 population=20, inactive_days=5, distance=30.0,
-            )],
+            ),
         )
         self.store.update_target(self.server, 10330, state="scouted_ready")
         # 5 fat stockpile-sweep raids followed by 5 drained raids (20-40 haul)
@@ -97,7 +97,7 @@ class Phase1FixesTests(unittest.TestCase):
                 sword_color="green",
                 raided_at=1000.0 + idx * 600.0,
             )
-        m = self.store.raid_metrics(self.server, 10330, window_hours=24.0, now=10000.0)
+        m = self.store.get_raid_metrics(self.server, 10330, window_hours=24.0, now=10000.0)
         # Recent 5 raids median = 25.0 (not inflated by the 2500-3500 stockpile raids)
         self.assertEqual(m.steady_haul, 25.0)
 
