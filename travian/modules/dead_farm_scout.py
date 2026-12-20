@@ -181,6 +181,17 @@ class _ScoutReportHTMLParser(HTMLParser):
         elif tag in {"td", "th"} and self.in_tr:
             self.in_cell = True
             self.cell_buf = []
+        elif tag == "i" and self.in_cell:
+            # T4.6 labels the troop / casualty rows with an icon whose name is only in
+            # title/class (troopCount_small "軍隊", troopDead_small "傷亡"), not in cell text.
+            icon_cls = cls.lower()
+            title = attr_map.get("title", "")
+            if "troopdead" in icon_cls or "casualt" in icon_cls:
+                self.cell_buf.append(" casualties ")
+            elif "troopcount" in icon_cls:
+                self.cell_buf.append(" troops ")
+            elif title and not self.cell_buf:
+                self.cell_buf.append(f" {title} ")
 
         res_attr = attr_map.get("data-resource", "").lower()
         cls_tokens = set(cls.lower().split())
@@ -267,6 +278,7 @@ def _extract_troop_row_numbers(rows: list[tuple[str, list[str]]]) -> tuple[list[
     troops: list[int] = []
     casualties: list[int] = []
     has_unknown = False
+    seen_troops = False
 
     for row_cls, cells in rows:
         if not cells:
@@ -312,12 +324,19 @@ def _extract_troop_row_numbers(rows: list[tuple[str, list[str]]]) -> tuple[list[
             continue
         if is_casualties:
             casualties = parsed
-        elif is_troops and not is_units_row:
-            troops = parsed
-        elif not troops:
-            troops = parsed
-        elif not casualties:
-            casualties = parsed
+            continue
+        # Every troop row counts: a report can hold the village's own defender table and one
+        # or more Reinforcement (援軍) tables, each a separate defender block. Sum them so a
+        # reinforcement is never hidden behind the village's own (possibly empty) table.
+        if not seen_troops:
+            troops = list(parsed)
+            seen_troops = True
+        else:
+            width = max(len(troops), len(parsed))
+            troops = [
+                (troops[i] if i < len(troops) else 0) + (parsed[i] if i < len(parsed) else 0)
+                for i in range(width)
+            ]
 
     return troops, casualties, has_unknown
 

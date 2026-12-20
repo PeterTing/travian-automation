@@ -1239,6 +1239,33 @@ class DeadFarmStore:
             )
             return int(cur.lastrowid)
 
+    def raid_sword_summary(self, server: str) -> dict[int, dict]:
+        """Per target: latest recorded raid sword, and whether any green raid brought loot.
+
+        confirmed_green_haul means at least one green (no-loss) raid returned resources,
+        i.e. the target proved empty and productive.
+        """
+        out: dict[int, dict] = {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT village_id, sword_color, haul_total, raided_at, id
+                FROM raid_history
+                WHERE server = ?
+                ORDER BY village_id ASC, raided_at ASC, id ASC
+                """,
+                (server,),
+            ).fetchall()
+        for r in rows:
+            vid = int(r["village_id"])
+            sword = str(r["sword_color"] or "").lower()
+            item = out.setdefault(vid, {"latest_sword": None, "confirmed_green_haul": False, "raids": 0})
+            item["latest_sword"] = sword
+            item["raids"] += 1
+            if sword == "green" and int(r["haul_total"] or 0) > 0:
+                item["confirmed_green_haul"] = True
+        return out
+
     def get_raid_metrics(
         self,
         server: str,

@@ -34,6 +34,9 @@ from travian.modules.runtime_config import get_param
 from travian.store import update
 
 name = "dead_farm"
+
+# Light probe wave for auto-dead-probe targets not yet proven by a green raid with loot.
+PROBE_UNPROVEN_MAX_TROOPS = 10
 DEFAULT_DB_PATH = Path("data/dead_farms.sqlite3")
 
 
@@ -1557,12 +1560,103 @@ def run_dead_farm_cycle(
                 # A coordinate can sit on several managed lists (e.g. inactive probe copy plus
                 # active tiered row): the active slot wins, then tiered > probe > failed > pending.
                 _sync_live_slot_state(db, server, tvid, lname, bool(sl.get("active")), pending_list_name, failed_list_name)
-                if lname.lower() not in {pending_list_name.lower(), failed_list_name.lower()} and sl.get("active"):
+                # Inactive rows too: a row the sword rule just closed still has the red/yellow
+                # report that must reach raid_history so the target gets locked out.
+                if lname.lower() not in {pending_list_name.lower(), failed_list_name.lower()}:
                     probe_entries.append((tvid, int(svid), lname))
         if probe_entries:
             raids_ingested = fetch_and_ingest_probe_raids(page, db, server, probe_entries, now=ts)
             if raids_ingested:
                 print(f"dead_farm: ingested {raids_ingested} probe raid reports into raid_history", flush=True)
+
+    # 2d. Red/yellow sword lockout. A raid that lost troops (yellow) or lost the fight (red) on an
+    # auto-dead target means it is defended: the target leaves scouted_ready for good-until-rescout
+    # and is routed to auto-dead-failed (inactive). Evidence is raid_history (latest raid) plus the
+    # live lastRaid icon of every managed slot of that target (covers sword closes whose report was
+    # not ingested yet). Without this the target stayed scouted_ready/probe and surplus rebalance
+    # re-opened it every cycle (live -20|97, raid_history id=357 red at 17:38, re-raided 19:19).
+    sword_locked: dict[int, str] = {}
+    raid_summary: dict[int, dict] = {}
+    try:
+        from travian.modules.patrol import sword_color as _sword_color
+
+        raid_summary = db.raid_sword_summary(server)
+        live_sword_by_tvid: dict[int, str] = {}
+        live_sword_active: dict[int, bool] = {}
+        for sl in live_slots or []:
+            if sl.get("x") is None or sl.get("y") is None:
+                continue
+            lid = sl.get("list_id")
+            lname = str(sl.get("list_name") or "").strip()
+            if not lname and lid is not None:
+                for fl in live_farm_lists or []:
+                    if fl.get("id") is not None and int(fl["id"]) == int(lid):
+                        lname = str(fl.get("name") or "").strip()
+                        break
+            if not is_managed_dead_farm_list(lname) or lname.lower() in {
+                pending_list_name.lower(),
+                failed_list_name.lower(),
+            }:
+                continue
+            colour = _sword_color(sl.get("raid_class")) or _sword_color(sl.get("icon"))
+            if colour in {"red", "yellow", "green"}:
+                tvid = next(
+                    (int(t["village_id"]) for t in all_targets if int(t["x"]) == int(sl["x"]) and int(t["y"]) == int(sl["y"])),
+                    None,
+                )
+                if tvid is not None:
+                    # An active row shows the target's current lastRaid; inactive copies (old
+                    # village after a move) can carry a stale icon, so active rows win.
+                    is_act = bool(sl.get("active"))
+                    prev = live_sword_by_tvid.get(tvid)
+                    prev_act = live_sword_active.get(tvid, False)
+                    rank = {"green": 0, "yellow": 1, "red": 2}
+                    if prev is None or (is_act and not prev_act) or (is_act == prev_act and rank[colour] > rank[prev]):
+                        live_sword_by_tvid[tvid] = colour
+                        live_sword_active[tvid] = is_act
+        for t in all_targets:
+            tvid = int(t["village_id"])
+            latest = (raid_summary.get(tvid) or {}).get("latest_sword")
+            colour = live_sword_by_tvid.get(tvid)
+            if colour == "green":
+                # The live lastRaid is newer than anything in raid_history: a later green raid
+                # means the earlier red/yellow report no longer describes the target.
+                colour = None
+            elif colour is None and latest in {"red", "yellow"}:
+                colour = latest
+            if colour is None:
+                continue
+            sword_locked[tvid] = colour
+            reason = f"raid_{colour}_sword"
+            if (
+                t.get("state") != STATE_SCOUT_FAILED_INACTIVE
+                or str(t.get("fail_reason") or "") != reason
+                or int(t.get("slot_active") or 0) != 0
+            ):
+                db.update_target(
+                    server,
+                    tvid,
+                    state=STATE_SCOUT_FAILED_INACTIVE,
+                    farm_list_name=failed_list_name,
+                    slot_active=0,
+                    fail_reason=reason,
+                    has_defenders=1,
+                    next_scout_after=float(ts) + float(get_param(config, "dead_farm.rescout_cooldown_hours")) * 3600.0,
+                    updated_at=ts,
+                )
+        if sword_locked:
+            all_targets = db.list_targets(server)
+            print(
+                "dead_farm: sword lockout "
+                + " ".join(
+                    f"{t['x']}|{t['y']}:{sword_locked[int(t['village_id'])]}"
+                    for t in all_targets
+                    if int(t["village_id"]) in sword_locked
+                ),
+                flush=True,
+            )
+    except Exception as exc:
+        print(f"dead_farm: sword lockout skipped {type(exc).__name__}: {exc}", flush=True)
 
     # 3. Per-village probe-first & efficiency-tiered allocation + diff plans
     metrics_by_vid = {
@@ -1952,6 +2046,47 @@ def run_dead_farm_cycle(
     except Exception as _exc:
         print(f"dead_farm: surplus rebalance skipped {type(_exc).__name__}: {_exc}", flush=True)
 
+    # 3b3. Unproven probe rows raid with a small probe wave. Probe sizing used the scouted
+    # resource estimate (up to the 50-troop probe cap), so unproven targets were hit with 30-50
+    # troops (carry 1,800-5,000) and lost them when defended (live -20|97: 50 Clubswingers, 49 lost).
+    # Until a green raid with loot proves the target empty, keep probe waves at a light probe size.
+    try:
+        from dataclasses import replace as _pc_replace
+
+        confirmed_green = {
+            vid for vid, item in (raid_summary or {}).items() if item.get("confirmed_green_haul")
+        }
+        capped_notes = []
+        for _vid, _vp in list(per_village_plans.items()):
+            new_probes = []
+            for opt in _vp.probe_allocations:
+                tvid = int(opt.target_village_id)
+                if tvid not in confirmed_green and int(opt.wave_troops or 0) > PROBE_UNPROVEN_MAX_TROOPS:
+                    capped_notes.append(f"{opt.target_x}|{opt.target_y}:{opt.wave_troops}->{PROBE_UNPROVEN_MAX_TROOPS}")
+                    waves = max(1, int(opt.waves_in_flight or 1))
+                    opt = _pc_replace(
+                        opt,
+                        wave_troops=PROBE_UNPROVEN_MAX_TROOPS,
+                        committed_troops=PROBE_UNPROVEN_MAX_TROOPS * waves,
+                    )
+                new_probes.append(opt)
+            per_village_plans[_vid] = _pc_replace(_vp, probe_allocations=new_probes)
+        for _vid, _fts in list(fast_track_by_raider.items()):
+            fast_track_by_raider[_vid] = [
+                _pc_replace(
+                    o,
+                    wave_troops=PROBE_UNPROVEN_MAX_TROOPS,
+                    committed_troops=PROBE_UNPROVEN_MAX_TROOPS * max(1, int(o.waves_in_flight or 1)),
+                )
+                if int(o.target_village_id) not in confirmed_green and int(o.wave_troops or 0) > PROBE_UNPROVEN_MAX_TROOPS
+                else o
+                for o in _fts
+            ]
+        if capped_notes:
+            print("dead_farm: unproven probe cap " + " ".join(capped_notes[:40]), flush=True)
+    except Exception as _exc:
+        print(f"dead_farm: unproven probe cap skipped {type(_exc).__name__}: {_exc}", flush=True)
+
     # Compute single canonical owner village per target coord across all bot-managed lists
     # so moved targets and any pre-existing cross-village duplicates are cleanly deactivated
     # on non-owner villages (never left active on two villages at once).
@@ -2202,6 +2337,49 @@ def run_dead_farm_cycle(
                     for fl in after_lists
                     if fl.get("id") is not None and fl.get("village_id") is not None
                 }
+            # Sword-locked targets: switch off every active managed probe/tier row on ANY village
+            # (a target can sit on its old village after a rebalance), so no village keeps raiding it.
+            if sword_locked:
+                from travian.modules.farm_list import deactivate_slot as _lock_deactivate
+                from travian.modules.patrol import _goto as _lock_goto
+
+                locked_coords = {
+                    (int(t["x"]), int(t["y"])) for t in all_targets if int(t["village_id"]) in sword_locked
+                }
+                locked_closed = []
+                waiting_lists = {pending_list_name.lower(), failed_list_name.lower()}
+                for sl in after.get("slots") or []:
+                    if sl.get("x") is None or sl.get("y") is None or sl.get("list_id") is None or not sl.get("active"):
+                        continue
+                    xy = (int(sl["x"]), int(sl["y"]))
+                    if xy not in locked_coords:
+                        continue
+                    lid = int(sl["list_id"])
+                    lname = str(sl.get("list_name") or after_names.get(lid, "")).strip()
+                    if not is_managed_dead_farm_list(lname) or lname.lower() in waiting_lists:
+                        continue
+                    if sl.get("slot_id") is None:
+                        continue
+                    try:
+                        if _lock_deactivate(page, lid, sl["slot_id"]):
+                            sl["active"] = False
+                            locked_closed.append(f"{lname}:{xy[0]}|{xy[1]}")
+                    except Exception as exc:
+                        print(f"dead_farm: sword lockout close failed {lname} {xy[0]}|{xy[1]}: {type(exc).__name__}", flush=True)
+                if locked_closed:
+                    print("dead_farm: sword lockout closed " + " ".join(locked_closed), flush=True)
+                    after = load_live_dead_farm_context(page, config, db, server)
+                    after_lists = after.get("farm_lists") or []
+                    after_names = {
+                        int(fl["id"]): str(fl.get("name") or "").strip()
+                        for fl in after_lists
+                        if fl.get("id") is not None
+                    }
+                    after_vids = {
+                        int(fl["id"]): int(fl["village_id"])
+                        for fl in after_lists
+                        if fl.get("id") is not None and fl.get("village_id") is not None
+                    }
             _LIVE_SYNC_SEEN.clear()
             for sl in after.get("slots") or []:
                 if sl.get("x") is None or sl.get("y") is None or sl.get("list_id") is None:

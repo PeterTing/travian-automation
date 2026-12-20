@@ -1387,7 +1387,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             if not isinstance(mark, dict) or not mark.get("at"):
                 continue
             open_here = [slot for slot in rows if str(slot["list_id"]) == lid and slot.get("active")]
-            if open_here and all(_last_send(slot) > float(mark["at"]) for slot in open_here):
+            if open_here and all(_last_send(slot) >= float(mark["at"]) for slot in open_here):
                 recovered.append(lid)
         if recovered:
             for lid in recovered:
@@ -1710,6 +1710,13 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             base = [item for item in village_rows if item.get("active")]
             seen_ = {row_key(item) for item in base}
             base += [item for item in opened if not item.get("active") and row_key(item) not in seen_]
+            # plan["total"] was computed before this round's clearing waves left home. Those
+            # troops are away for hours and are not oasis-usable, so take them off the budget;
+            # otherwise a substitute opens on troops that are gone and the next plan closes it.
+            total = {
+                k: max(0, int(v or 0) - int((clearing_out or {}).get(k, 0) or 0))
+                for k, v in total.items()
+            }
             queued = {row_key(item) for item in to_clear}
             start = blocked_slot.get("order")
             for cand in list_candidates:
