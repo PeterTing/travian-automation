@@ -611,7 +611,18 @@ class TestOasisPrioritySendProtection(unittest.TestCase):
             state_safe,
             now,
         )
-        self.assertEqual([b["list_id"] for b in ordered_safe], ["20"])
+        # Villages with active oasis rows never send auto-dead-* (staggered oasis batches need the troops).
+        self.assertEqual(ordered_safe, [])
+
+        # A village without active oasis lists still sends its auto-dead-* rows.
+        ordered_other = prioritize_send_batches(
+            [{"list_id": "30", "slots": rows_by_list["30"], "deadline": now}],
+            lists,
+            rows_by_list,
+            state_safe,
+            now,
+        )
+        self.assertEqual([b["list_id"] for b in ordered_other], ["30"])
 
         # If oasis-1 is in backoff (recently refused), same-village auto-dead (20) is STILL deferred.
         ordered_backoff = prioritize_send_batches(

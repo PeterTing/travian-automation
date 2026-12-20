@@ -1160,6 +1160,30 @@ def _read_village_total_troops(page) -> dict[str, int]:
         return {}
 
 
+_LIVE_SYNC_SEEN: dict[tuple[str, int], tuple[int, int]] = {}
+
+
+def _managed_list_rank(lname: str, pending_list_name: str, failed_list_name: str) -> int:
+    low = str(lname or "").strip().lower()
+    if low == pending_list_name.lower():
+        return 0
+    if low == "auto-dead-probe":
+        return 1
+    if low == failed_list_name.lower():
+        return 2
+    return 3
+
+
+def _sync_live_slot_state(db, server, tvid, lname, active, pending_list_name, failed_list_name) -> None:
+    key = (str(server), int(tvid))
+    score = (1 if active else 0, _managed_list_rank(lname, pending_list_name, failed_list_name))
+    prev = _LIVE_SYNC_SEEN.get(key)
+    if prev is not None and prev > score:
+        return
+    _LIVE_SYNC_SEEN[key] = score
+    db.update_target(server, tvid, farm_list_name=lname, slot_active=1 if active else 0)
+
+
 def run_dead_farm_cycle(
     page,
     config: dict,
@@ -1364,6 +1388,7 @@ def run_dead_farm_cycle(
             if fl.get("id") is not None and fl.get("village_id") is not None
         }
         probe_entries: list[tuple[int, int, str]] = []
+        _LIVE_SYNC_SEEN.clear()
         for sl in live_slots:
             if sl.get("x") is None or sl.get("y") is None:
                 continue
@@ -1376,13 +1401,10 @@ def run_dead_farm_cycle(
                 svid = _v_by_lid.get(int(lid))
             tvid = _vid_by_xy.get((int(sl["x"]), int(sl["y"])))
             if svid is not None and tvid is not None:
-                # Keep SQLite farm_list_name & slot_active in sync with live in-game state
-                db.update_target(
-                    server,
-                    tvid,
-                    farm_list_name=lname,
-                    slot_active=1 if sl.get("active") else 0,
-                )
+                # Keep SQLite farm_list_name & slot_active in sync with live in-game state.
+                # A coordinate can sit on several managed lists (e.g. inactive probe copy plus
+                # active tiered row): the active slot wins, then tiered > probe > failed > pending.
+                _sync_live_slot_state(db, server, tvid, lname, bool(sl.get("active")), pending_list_name, failed_list_name)
                 if lname.lower() not in {pending_list_name.lower(), failed_list_name.lower()} and sl.get("active"):
                     probe_entries.append((tvid, int(svid), lname))
         if probe_entries:

@@ -308,6 +308,11 @@ def prioritize_send_batches(
         open_rows = live_rows(rows)
         if not open_rows:
             continue
+        # Villages that run oasis lists never send auto-dead-* from the send lane: oasis rows of
+        # one village go out in staggered batches, and a dead-farm wave leaving between batches
+        # takes troops the later oasis batches still need (oasis partial sends / refusals).
+        guarded_villages.add(int(vid))
+        continue
         if lid in backoff_map and backoff_map[lid] > now:
             guarded_villages.add(int(vid))
             continue

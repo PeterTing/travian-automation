@@ -484,5 +484,27 @@ class TestRaidingUnitSelection(unittest.TestCase):
         self.assertEqual(calls, [(2236, 55, "t5", 50)])
 
 
+
+    def test_live_sync_prefers_active_slot_over_inactive_copy(self):
+        from travian.automations import dead_farm as df
+
+        class FakeDB:
+            def __init__(self):
+                self.rows = {}
+
+            def update_target(self, server, vid, **kw):
+                self.rows[vid] = kw
+
+        db = FakeDB()
+        df._LIVE_SYNC_SEEN.clear()
+        df._sync_live_slot_state(db, "s", 5, "auto-dead-1-10", True, "auto-dead-pending", "auto-dead-failed")
+        df._sync_live_slot_state(db, "s", 5, "auto-dead-probe", False, "auto-dead-pending", "auto-dead-failed")
+        self.assertEqual(db.rows[5], {"farm_list_name": "auto-dead-1-10", "slot_active": 1})
+        df._LIVE_SYNC_SEEN.clear()
+        df._sync_live_slot_state(db, "s", 6, "auto-dead-probe", False, "auto-dead-pending", "auto-dead-failed")
+        df._sync_live_slot_state(db, "s", 6, "auto-dead-failed", False, "auto-dead-pending", "auto-dead-failed")
+        self.assertEqual(db.rows[6]["farm_list_name"], "auto-dead-failed")
+
+
 if __name__ == "__main__":
     unittest.main()
