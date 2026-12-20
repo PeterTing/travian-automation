@@ -569,7 +569,10 @@ def dead_farm_surplus_budget(
     if int(open_pending or 0) > 0:
         cu = CLEAR_UNIT.get(tribe)
         if cu:
-            out[str(cu)] = 0
+            # Reserve one clearing wave (CLEAR_COUNT) on top of the full oasis burst reserve
+            # instead of zeroing the entire unit, so villages with large idle surplus above
+            # (oasis_burst + clear_wave) can still send ordinary/dead-farm waves safely.
+            out[str(cu)] = max(0, int(out.get(str(cu), 0) or 0) - int(CLEAR_COUNT))
         elif tribe is None:
             for r in oasis_rows:
                 for u, c in (r.get("troops") or {}).items():

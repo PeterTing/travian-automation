@@ -445,6 +445,31 @@ CREATE TABLE IF NOT EXISTS processed_scout_reports (
     processed_at REAL NOT NULL,
     PRIMARY KEY (server, report_id)
 );
+
+CREATE TABLE IF NOT EXISTS catapult_missions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    server TEXT NOT NULL,
+    target_village_id INTEGER NOT NULL,
+    source_village_id INTEGER NOT NULL,
+    target_x INTEGER NOT NULL,
+    target_y INTEGER NOT NULL,
+    building_type TEXT NOT NULL,
+    building_gid INTEGER NOT NULL,
+    initial_level INTEGER NOT NULL DEFAULT 0,
+    result_level INTEGER,
+    catapults_sent INTEGER NOT NULL DEFAULT 0,
+    escort_unit TEXT NOT NULL DEFAULT '',
+    escort_count INTEGER NOT NULL DEFAULT 0,
+    sent_at REAL NOT NULL,
+    eta_at REAL,
+    status TEXT NOT NULL DEFAULT 'in_flight',
+    report_id TEXT,
+    note TEXT,
+    updated_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_catapult_missions_target
+    ON catapult_missions (server, target_village_id, sent_at);
 """
 
 
@@ -1323,7 +1348,10 @@ class DeadFarmStore:
 
         steady_haul = None
         if raid_count >= 2:
-            later = sorted(int(r["haul_total"]) for r in window_rows[1:])
+            # Use the most recent up to 5 post-initial raids so a drained village shrinks
+            # immediately rather than staying inflated by earlier stockpile-sweep waves.
+            recent_later = [int(r["haul_total"]) for r in window_rows[1:][-5:]]
+            later = sorted(recent_later)
             mid = len(later) // 2
             steady_haul = float(later[mid]) if len(later) % 2 else (later[mid - 1] + later[mid]) / 2.0
 
@@ -1342,4 +1370,160 @@ class DeadFarmStore:
             last_raid_fill_ratio=(round(last_fill, 4) if last_fill is not None else None),
             last_raid_sword=(str(latest["sword_color"]) if latest is not None else None),
         )
+
+    def record_catapult_mission(
+        self,
+        server: str,
+        *,
+        target_village_id: int,
+        source_village_id: int,
+        target_x: int,
+        target_y: int,
+        building_type: str,
+        building_gid: int,
+        initial_level: int,
+        catapults_sent: int,
+        escort_unit: str,
+        escort_count: int,
+        sent_at: float | None = None,
+        eta_at: float | None = None,
+        status: str = "in_flight",
+        note: str | None = None,
+    ) -> int:
+        ts = time.time() if sent_at is None else float(sent_at)
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO catapult_missions (
+                    server, target_village_id, source_village_id, target_x, target_y,
+                    building_type, building_gid, initial_level, catapults_sent,
+                    escort_unit, escort_count, sent_at, eta_at, status, note, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    server,
+                    int(target_village_id),
+                    int(source_village_id),
+                    int(target_x),
+                    int(target_y),
+                    str(building_type),
+                    int(building_gid),
+                    int(initial_level),
+                    int(catapults_sent),
+                    str(escort_unit),
+                    int(escort_count),
+                    ts,
+                    (float(eta_at) if eta_at is not None else None),
+                    str(status),
+                    note,
+                    ts,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def active_or_recent_catapult_target_ids(
+        self,
+        server: str,
+        *,
+        cooldown_hours: float = 24.0,
+        now: float | None = None,
+    ) -> set[int]:
+        ts = time.time() if now is None else float(now)
+        cutoff = ts - max(0.0, float(cooldown_hours)) * 3600.0
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT target_village_id
+                FROM catapult_missions
+                WHERE server = ?
+                  AND (status = 'in_flight' OR sent_at >= ?)
+                """,
+                (server, cutoff),
+            ).fetchall()
+        return {int(r["target_village_id"]) for r in rows}
+
+    def list_catapult_missions(
+        self,
+        server: str,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        with self._connect() as conn:
+            if status:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM catapult_missions
+                    WHERE server = ? AND status = ?
+                    ORDER BY sent_at DESC LIMIT ?
+                    """,
+                    (server, status, int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM catapult_missions
+                    WHERE server = ?
+                    ORDER BY sent_at DESC LIMIT ?
+                    """,
+                    (server, int(limit)),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def complete_catapult_mission(
+        self,
+        server: str,
+        *,
+        target_village_id: int,
+        building_type: str | None = None,
+        result_level: int | None = None,
+        status: str = "completed",
+        report_id: str | None = None,
+        now: float | None = None,
+    ) -> int:
+        ts = time.time() if now is None else float(now)
+        with self._connect() as conn:
+            if building_type:
+                cur = conn.execute(
+                    """
+                    UPDATE catapult_missions
+                    SET status = ?, result_level = COALESCE(?, result_level),
+                        report_id = COALESCE(?, report_id), updated_at = ?
+                    WHERE server = ? AND target_village_id = ? AND building_type = ?
+                      AND status = 'in_flight'
+                    """,
+                    (status, result_level, report_id, ts, server, int(target_village_id), str(building_type)),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE catapult_missions
+                    SET status = ?, result_level = COALESCE(?, result_level),
+                        report_id = COALESCE(?, report_id), updated_at = ?
+                    WHERE server = ? AND target_village_id = ?
+                      AND status = 'in_flight'
+                    """,
+                    (status, result_level, report_id, ts, server, int(target_village_id)),
+                )
+            return int(cur.rowcount)
+
+    def expire_past_eta_catapult_missions(
+        self,
+        server: str,
+        *,
+        grace_seconds: float = 1800.0,
+        now: float | None = None,
+    ) -> int:
+        ts = time.time() if now is None else float(now)
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE catapult_missions
+                SET status = 'awaiting_rescout', updated_at = ?
+                WHERE server = ? AND status = 'in_flight'
+                  AND eta_at IS NOT NULL AND (eta_at + ?) < ?
+                """,
+                (ts, server, float(grace_seconds), ts),
+            )
+            return int(cur.rowcount)
 

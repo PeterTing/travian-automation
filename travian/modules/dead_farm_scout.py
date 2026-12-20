@@ -28,6 +28,9 @@ STATE_PAUSED_UNPROFITABLE = "paused_unprofitable"
 
 SCOUT_MODE_DEFENSE = "defense"
 SCOUT_MODE_RESOURCES = "resources"
+SCOUT_MODE_NON_SCOUT = "non_scout"
+_SCOUT_UNIT_SLOTS = frozenset({"t3", "t4"})
+_BOUNTY_INDICATOR_RE = re.compile(r"(?:\b(?:bounty|booty|carry)\b|掠奪|掠夺)", re.IGNORECASE)
 
 _WALL_PATTERNS = (
     re.compile(r"(?:city wall|earth wall|palisade|stone wall|makeshift wall|defensive wall|wall|城牆|城墙|土牆|土墙|木柵欄|木栅栏|石牆|石墙|臨時城牆|临时城墙|防禦牆|防御墙)\s*(?:level|lv\.?|等級|等级)?\s*(\d+)", re.IGNORECASE),
@@ -52,7 +55,7 @@ _NO_DEFENSE_PATTERN = re.compile(
 
 @dataclass(frozen=True)
 class ParsedScoutReport:
-    scout_type: str  # "defense" | "resources" | "both" | "failed"
+    scout_type: str  # "defense" | "resources" | "both" | "failed" | "non_scout"
     scout_sent: int
     scout_lost: int
     has_defenders: bool
@@ -350,6 +353,12 @@ def parse_scout_report_html(html: str, *, report_id: str | None = None, map_radi
     atk_troops, atk_losses, _ = _extract_troop_row_numbers(parser.attacker_rows)
     def_troops, _, def_unknown = _extract_troop_row_numbers(parser.defender_rows)
 
+    attacker_units: dict[str, int] = {
+        f"t{idx}": count for idx, count in enumerate(atk_troops, start=1) if count > 0
+    }
+    non_scout_attacker = bool(attacker_units) and (
+        len(attacker_units) > 1 or any(u not in _SCOUT_UNIT_SLOTS for u in attacker_units)
+    )
     scout_sent = sum(atk_troops)
     scout_lost = sum(atk_losses)
 
@@ -383,7 +392,13 @@ def parse_scout_report_html(html: str, *, report_id: str | None = None, map_radi
     )
     has_resource_info = total_resources is not None
 
-    if scout_sent > 0 and scout_lost >= scout_sent:
+    if non_scout_attacker or (
+        not has_defense_info
+        and not has_resource_info
+        and _BOUNTY_INDICATOR_RE.search(full_text)
+    ):
+        scout_type = SCOUT_MODE_NON_SCOUT
+    elif scout_sent > 0 and scout_lost >= scout_sent:
         scout_type = "failed"
         def_unknown = True
     elif has_defense_info and has_resource_info:
@@ -524,6 +539,16 @@ def apply_scout_report(
         raise KeyError(f"Unknown dead-farm target village_id={village_id} on {server}")
 
     prev_state = str(target["state"])
+    if report.scout_type == SCOUT_MODE_NON_SCOUT:
+        return ScoutTransition(
+            village_id=village_id,
+            previous_state=prev_state,
+            new_state=prev_state,
+            next_scout_mode=None,
+            farm_list_name=str(target.get("farm_list_name") or pending_list_name),
+            slot_active=bool(target.get("slot_active")),
+            fail_reason="non_scout_report_ignored",
+        )
     store.record_scout_report(
         server,
         village_id,

@@ -23,6 +23,7 @@ from travian.modules.dead_farm_planner import (
 )
 from travian.modules.dead_farm_scout import (
     SCOUT_MODE_DEFENSE,
+    SCOUT_MODE_NON_SCOUT,
     SCOUT_MODE_RESOURCES,
     STATE_SCOUT_FAILED_INACTIVE,
     apply_scout_report,
@@ -329,6 +330,10 @@ def fetch_and_ingest_scout_reports(
                 }"""
             ) or ""
             parsed = parse_scout_report_html(html, report_id=rid, map_radius=map_radius)
+            if parsed.scout_type == SCOUT_MODE_NON_SCOUT:
+                print(f"dead_farm: ignoring non-scout report {rid} (sent={parsed.scout_sent})", flush=True)
+                store.mark_scout_report_processed(server, rid, target_village_id=None, now=ts)
+                continue
             if parsed.target_x is None or parsed.target_y is None:
                 print(f"dead_farm: scout report {rid} missing target coords, will retry later", flush=True)
                 continue
@@ -892,7 +897,7 @@ def apply_tiered_sync_plan(
                 cur_u = meta.get("unit")
                 unit_changed = bool(act.unit) and bool(cur_u) and str(cur_u) != str(act.unit)
                 if (cur_t != int(act.troops or 0) or unit_changed) and int(act.troops or 0) > 0:
-                    if _update_slot_troops_ui(
+                    upd_ok = _update_slot_troops_ui(
                         page,
                         lid,
                         sid,
@@ -903,9 +908,26 @@ def apply_tiered_sync_plan(
                         troops=act.troops,
                         active=act.active,
                         list_prefix=list_prefix,
-                    ):
+                    )
+                    if not upd_ok:
+                        open_farm_lists(page, fresh=True)
+                        upd_ok = _update_slot_troops_ui(
+                            page,
+                            lid,
+                            sid,
+                            act.to_list,
+                            x=act.x,
+                            y=act.y,
+                            unit=act.unit,
+                            troops=act.troops,
+                            active=act.active,
+                            list_prefix=list_prefix,
+                        )
+                    if upd_ok:
                         summary["updated"] = int(summary.get("updated", 0)) + 1
                         applied += 1
+                    else:
+                        summary["errors"].append(f"update:{act.to_list}:{act.x}|{act.y}:ui_returned_false")
                 elif not meta.get("active"):
                     if activate_slot(page, lid, sid):
                         summary["activated"] = int(summary.get("activated", 0)) + 1
@@ -1105,6 +1127,8 @@ def load_live_dead_farm_context(
         if s_tok:
             needed_tokens.append(s_tok)
     needed_tokens.extend(parse_csv_tokens(scout_cfg))
+    cata_cfg = str(get_param(config, "dead_farm.catapult_villages") or "")
+    needed_tokens.extend(parse_csv_tokens(cata_cfg))
 
     villages_out: list[VillageSupply] = []
     roster_memory = _load_roster_memory()
@@ -1282,14 +1306,27 @@ def _dedupe_active_managed_slots(
         rank = _managed_list_rank(lname, pending_list_name, failed_list_name)
         key = (1 if owner is not None and int(owner) == int(svid) else 0, rank)
         by_xy.setdefault(xy, []).append((key, int(svid), lname, lid, sid))
+    from travian.modules.farm_list import open_farm_lists as _dedupe_open_lists
+
     done: list[tuple[int, str, int, int]] = []
+    opened_fl = False
     for (x, y), entries in by_xy.items():
         if len(entries) <= 1:
             continue
+        if not opened_fl and page is not None:
+            try:
+                _dedupe_open_lists(page, fresh=True)
+            except Exception:
+                pass
+            opened_fl = True
         entries.sort(key=lambda e: e[0], reverse=True)
         for _key, svid, lname, lid, sid in entries[1:]:
             try:
-                if deactivate_slot(page, lid, sid):
+                ok = deactivate_slot(page, lid, sid)
+                if not ok and page is not None:
+                    _dedupe_open_lists(page, fresh=True)
+                    ok = deactivate_slot(page, lid, sid)
+                if ok:
                     done.append((svid, lname, x, y))
             except Exception as exc:
                 print(f"dead_farm: post-sync dedupe failed {lname} {x}|{y}: {type(exc).__name__}", flush=True)
@@ -1336,9 +1373,15 @@ def run_dead_farm_cycle(
     min_pop = int(get_param(config, "dead_farm.min_population"))
     max_pop = int(get_param(config, "dead_farm.max_population"))
     raw_df_params = (config.get("params") or {}).get("dead_farm") or {}
+    _policy_raid_denied = [
+        str(k).strip()
+        for k, v in (raw_df_params.get("alliance_policies") or {}).items()
+        if isinstance(v, dict) and v.get("raid") is False and str(k).strip()
+    ]
     excl_alliances = list(dict.fromkeys(
         parse_csv_tokens(get_param(config, "dead_farm.excluded_alliances"))
         + parse_csv_tokens(raw_df_params.get("exclude_alliances"))
+        + _policy_raid_denied
     ))
     excl_players = list(dict.fromkeys(
         parse_csv_tokens(get_param(config, "dead_farm.excluded_players"))
@@ -2437,32 +2480,55 @@ def run_dead_farm_cycle(
                 }
             # Sword-locked targets: switch off every active managed probe/tier row on ANY village
             # (a target can sit on its old village after a rebalance), so no village keeps raiding it.
-            if sword_locked or zero_haul_locked:
-                from travian.modules.farm_list import deactivate_slot as _lock_deactivate
-                from travian.modules.patrol import _goto as _lock_goto
+            persisted_locked_ids = {
+                int(t["village_id"])
+                for t in all_targets
+                if str(t.get("state") or "") == STATE_SCOUT_FAILED_INACTIVE
+                or str(t.get("fail_reason") or "").startswith(
+                    ("zero_haul_cranny:", "raid_red_sword", "raid_yellow_sword")
+                )
+            }
+            locked_ids = set(sword_locked) | set(zero_haul_locked) | persisted_locked_ids
+            if locked_ids:
+                from travian.modules.farm_list import (
+                    deactivate_slot as _lock_deactivate,
+                    open_farm_lists as _lock_open_lists,
+                )
 
-                locked_ids = set(sword_locked) | set(zero_haul_locked)
                 locked_coords = {
                     (int(t["x"]), int(t["y"])) for t in all_targets if int(t["village_id"]) in locked_ids
                 }
                 locked_closed = []
                 waiting_lists = {pending_list_name.lower(), failed_list_name.lower()}
-                for sl in after.get("slots") or []:
-                    if sl.get("x") is None or sl.get("y") is None or sl.get("list_id") is None or not sl.get("active"):
-                        continue
+                lock_candidates = [
+                    sl
+                    for sl in (after.get("slots") or [])
+                    if sl.get("x") is not None
+                    and sl.get("y") is not None
+                    and sl.get("list_id") is not None
+                    and sl.get("slot_id") is not None
+                    and sl.get("active")
+                    and (int(sl["x"]), int(sl["y"])) in locked_coords
+                    and is_managed_dead_farm_list(str(sl.get("list_name") or after_names.get(int(sl["list_id"]), "")).strip())
+                    and str(sl.get("list_name") or after_names.get(int(sl["list_id"]), "")).strip().lower() not in waiting_lists
+                ]
+                if lock_candidates:
+                    try:
+                        # load_live_dead_farm_context leaves the browser on a village troops page;
+                        # navigate back to the farm-list page before switching off locked rows.
+                        _lock_open_lists(page, fresh=True)
+                    except Exception as exc:
+                        print(f"dead_farm: lockout open_farm_lists failed: {type(exc).__name__}", flush=True)
+                for sl in lock_candidates:
                     xy = (int(sl["x"]), int(sl["y"]))
-                    if xy not in locked_coords:
-                        continue
                     lid = int(sl["list_id"])
                     lname = str(sl.get("list_name") or after_names.get(lid, "")).strip()
-                    if not is_managed_dead_farm_list(lname) or lname.lower() in waiting_lists:
-                        continue
-                    if sl.get("slot_id") is None:
-                        continue
                     try:
-                        # The UI sync may have left the browser on another page; the row can only be
-                        # switched off from the farm-list page (live 20:1x: 4 zero-haul rows stayed on).
-                        if _lock_deactivate(page, lid, sl["slot_id"]):
+                        ok = _lock_deactivate(page, lid, sl["slot_id"])
+                        if not ok:
+                            _lock_open_lists(page, fresh=True)
+                            ok = _lock_deactivate(page, lid, sl["slot_id"])
+                        if ok:
                             sl["active"] = False
                             locked_closed.append(f"{lname}:{xy[0]}|{xy[1]}")
                         else:
@@ -2500,8 +2566,134 @@ def run_dead_farm_cycle(
         except Exception as exc:
             print(f"dead_farm: post-sync live reread failed: {type(exc).__name__}", flush=True)
 
+    # 5. Catapult demolition of Residence / Palace / Command Center on verified defender-free
+    #    non-ASI, non-KOALA dead farms (strictly Normal Attack c=3, never Raid c=4).
+    catapult_dispatches: list[dict[str, Any]] = []
+    try:
+        cata_enabled = bool(get_param(config, "dead_farm.catapult_enabled"))
+        if cata_enabled:
+            from dataclasses import replace as _cata_replace
+            from travian.modules.dead_farm_catapult import (
+                fetch_and_ingest_catapult_reports,
+                plan_catapult_demolitions,
+                send_catapult_attack,
+            )
+            from travian.modules.farm_rules import (
+                dead_farm_surplus_budget as _cata_surplus_budget,
+                speed_inputs as _cata_speed_inputs,
+            )
+            from travian.modules.farm_send import _list_kind_for_priority as _cata_list_kind
+
+            if page is not None and not effective_dry_run:
+                cata_reports = fetch_and_ingest_catapult_reports(page, db, server, now=ts)
+                if cata_reports:
+                    print(f"dead_farm: catapult reports ingested={len(cata_reports)}", flush=True)
+            db.expire_past_eta_catapult_missions(server, now=ts)
+            cata_dry_run = bool(effective_dry_run or get_param(config, "dead_farm.catapult_dry_run"))
+            cata_cooldown = float(get_param(config, "dead_farm.catapult_cooldown_hours"))
+            cata_max_dist = float(get_param(config, "dead_farm.catapult_max_distance"))
+            cata_max_cycle = int(get_param(config, "dead_farm.catapult_max_per_cycle"))
+            cata_villages = get_param(config, "dead_farm.catapult_villages")
+            cata_excl = get_param(config, "dead_farm.catapult_excluded_alliances")
+            cata_allow = get_param(config, "dead_farm.catapult_allowed_alliances")
+            alliance_policies = ((config.get("params") or {}).get("dead_farm") or {}).get("alliance_policies")
+            busy_cata = db.active_or_recent_catapult_target_ids(server, cooldown_hours=cata_cooldown, now=ts)
+
+            # Build oasis-safe village supplies for catapult planning so escorts never starve oasis troops
+            _fl_rules_cata = ((config.get("automations") or {}).get("farm_list") or {}).get("rules") or {}
+            _fl_by_id_cata = {
+                int(fl["id"]): fl for fl in (live_farm_lists or []) if fl.get("id") is not None
+            }
+            _rows_by_lid_cata: dict[int, list[dict]] = {}
+            for _sl in (live_slots or []):
+                if _sl.get("list_id") is not None:
+                    _rows_by_lid_cata.setdefault(int(_sl["list_id"]), []).append(_sl)
+            cata_village_supplies: list[VillageSupply] = []
+            escort_reserves: dict[tuple[int, str], int] = {}
+            for _v in villages_list:
+                _home = dict(_v.available_troops or {})
+                _oasis_rows = [
+                    _sl
+                    for _lid, _fl in _fl_by_id_cata.items()
+                    if _fl.get("village_id") is not None
+                    and int(_fl["village_id"]) == int(_v.village_id)
+                    and _cata_list_kind(_fl, _rows_by_lid_cata.get(_lid, [])) == "oasis"
+                    for _sl in _rows_by_lid_cata.get(_lid, [])
+                ]
+                if _oasis_rows:
+                    _v_art, _v_ts = _cata_speed_inputs(_fl_rules_cata, str(_v.village_id), ts)
+                    _v_pend = int((_fl_rules_cata.get("open_pending") or {}).get(str(_v.village_id)) or 0)
+                    _v_tot = (_fl_rules_cata.get("plan_total") or {}).get(str(_v.village_id))
+                    _budget = _cata_surplus_budget(
+                        _home,
+                        _oasis_rows,
+                        tribe=_v.tribe,
+                        total_owned=_v_tot,
+                        world_speed=float(get_param(config, "dead_farm.world_speed") or 1.0),
+                        artifact=_v_art,
+                        ts_level=_v_ts,
+                        open_pending=_v_pend,
+                    )
+                    for _u, _hcnt in _home.items():
+                        if _u != "t8":
+                            escort_reserves[(int(_v.village_id), _u)] = max(
+                                0, int(_hcnt or 0) - int(_budget.get(_u, 0) or 0)
+                            )
+                    _safe_troops = dict(_budget)
+                    if "t8" in _home:
+                        _safe_troops["t8"] = int(_home["t8"])
+                    cata_village_supplies.append(_cata_replace(_v, available_troops=_safe_troops))
+                else:
+                    cata_village_supplies.append(_v)
+
+            cata_plans = plan_catapult_demolitions(
+                db.list_targets(server),
+                cata_village_supplies,
+                busy_target_ids=busy_cata,
+                own_player_ids=own_player_ids,
+                alliance_policies=alliance_policies,
+                excluded_alliances=cata_excl,
+                allowed_alliances=cata_allow,
+                catapult_villages=cata_villages,
+                max_distance=cata_max_dist,
+                max_per_cycle=cata_max_cycle,
+                map_radius=map_radius,
+            )
+            for cplan in cata_plans:
+                cres = send_catapult_attack(
+                    page,
+                    cplan,
+                    store=db,
+                    server=server,
+                    dry_run=cata_dry_run,
+                    now=ts,
+                    min_escort_reserve=escort_reserves.get((cplan.source_village_id, cplan.escort_unit), 0),
+                    alliance_policies=alliance_policies,
+                    excluded_alliances=cata_excl,
+                    allowed_alliances=cata_allow,
+                    own_player_ids=own_player_ids,
+                )
+                catapult_dispatches.append(cres)
+                if cres.get("sent"):
+                    print(
+                        f"dead_farm: catapult SENT normal_attack {cplan.source_village_name}({cplan.source_village_id}) "
+                        f"-> {cplan.target_x}|{cplan.target_y} {cplan.building_type} lv{cplan.building_level} "
+                        f"t8={cplan.catapults} {cplan.escort_unit}={cplan.escort_count} dur={cres.get('duration')}",
+                        flush=True,
+                    )
+                elif cres.get("error"):
+                    print(
+                        f"dead_farm: catapult skipped {cplan.target_x}|{cplan.target_y} "
+                        f"{cplan.building_type} lv{cplan.building_level}: {cres.get('error')}",
+                        flush=True,
+                    )
+    except Exception as _cexc:
+        print(f"dead_farm: catapult phase error {type(_cexc).__name__}: {_cexc}", flush=True)
+
     scouts_sent = sum(1 for s in scout_dispatches if s.get("sent"))
     ui_added = sum(int(v.get("added", 0)) for v in ui_sync_results.values())
+    ui_updated = sum(int(v.get("updated", 0)) for v in ui_sync_results.values())
+    ui_deactivated = sum(int(v.get("deactivated", 0)) for v in ui_sync_results.values())
     ui_created = sum(len(v.get("created_lists", [])) for v in ui_sync_results.values())
     ui_errors = [err for v in ui_sync_results.values() for err in (v.get("errors") or [])]
     print(
@@ -2510,7 +2702,8 @@ def run_dead_farm_cycle(
         f"discovered={discovered} excluded_dedupe={excluded_by_dedupe} "
         f"existing_coords={len(all_existing_coords)} "
         f"scouts_sent={scouts_sent}/{len(scout_dispatches)} "
-        f"raiders={len(per_village_plans)} ui_created={ui_created} ui_added={ui_added} ui_errors={len(ui_errors)}",
+        f"raiders={len(per_village_plans)} ui_created={ui_created} ui_added={ui_added} "
+        f"ui_updated={ui_updated} ui_deactivated={ui_deactivated} ui_errors={len(ui_errors)}",
         flush=True,
     )
     if ui_errors:
@@ -2528,4 +2721,5 @@ def run_dead_farm_cycle(
         "per_village_plans": per_village_plans,
         "sync_plans": sync_plans,
         "ui_sync_results": ui_sync_results,
+        "catapult_dispatches": catapult_dispatches,
     }

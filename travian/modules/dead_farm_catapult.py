@@ -1,0 +1,841 @@
+"""Catapult demolition planner, Normal-Attack executor, and report parser for dead farms.
+
+Demolishes Residence (25), Palace (26), and Command Center (44) on verified
+defender-free dead farms so passive village defense drops to 0.
+
+Hard safety invariants:
+1. Strictly Normal Attack (eventType=3 / c=3), NEVER Raid (eventType=4 / c=4).
+2. Own alliance ASI (alliance_id=19) must NEVER be raided or catapulted.
+3. Friendly alliance KOALA (alliance_id=29) may be raided as dead farms, but must
+   NEVER be catapulted/demolished (hardcoded guard, cannot be overridden by config).
+4. Non-own alliances support per-alliance raid & catapult policy toggles.
+5. Never starve oasis troops: escort troops come from post-oasis-reserve surplus only.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from travian.modules.dead_farm_combat import (
+    DEFAULT_MAX_EXPECTED_LOSS,
+    get_unit_stats,
+    solve_min_zero_loss_troops,
+)
+from travian.modules.dead_farm_map import DeadFarmStore, toroidal_distance
+from travian.modules.dead_farm_planner import VillageSupply, parse_csv_tokens
+from travian.modules.dead_farm_scout import (
+    STATE_ACTIVE,
+    STATE_SCOUTED_READY,
+    STATE_SCOUT_RES_QUEUED,
+)
+
+# Hardcoded alliance safety guards (cannot be overridden by user config)
+OWN_ALLIANCE_IDS: frozenset[int] = frozenset({19})
+OWN_ALLIANCE_NAMES: frozenset[str] = frozenset({"ASI"})
+NO_CATAPULT_ALLIANCE_IDS: frozenset[int] = frozenset({19, 29})
+NO_CATAPULT_ALLIANCE_NAMES: frozenset[str] = frozenset({"ASI", "KOALA"})
+
+# Travian T4.6 building GIDs & bilingual labels for catapult target selection
+BUILDING_GIDS: dict[str, int] = {
+    "residence": 25,
+    "palace": 26,
+    "command_center": 44,
+}
+BUILDING_COLUMN: dict[str, str] = {
+    "residence": "residence_level",
+    "palace": "palace_level",
+    "command_center": "command_center_level",
+}
+BUILDING_LABELS: dict[str, tuple[str, ...]] = {
+    "residence": ("行宮", "行宫", "Residence"),
+    "palace": ("皇宮", "皇宫", "Palace"),
+    "command_center": ("指揮中心", "指挥中心", "Command Center"),
+}
+
+ELIGIBLE_CATAPULT_STATES: frozenset[str] = frozenset({
+    STATE_SCOUTED_READY,
+    STATE_SCOUT_RES_QUEUED,
+    STATE_ACTIVE,
+})
+
+# Prefer non-oasis-clearing units for catapult escort first; t4 last (often oasis-shared)
+_ESCORT_PREFERENCE: tuple[str, ...] = ("t2", "t5", "t6", "t1", "t3", "t4")
+
+# Post-attack catapult damage/destruction report regexes (ZH + EN)
+_CATA_DESTROYED_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
+    "residence": (
+        re.compile(r"(?:行宮|行宫|Residence)[^。\n]{0,30}(?:已被摧毀|已被摧毁|已經被摧毀|destroyed|completely destroyed)", re.IGNORECASE),
+    ),
+    "palace": (
+        re.compile(r"(?:皇宮|皇宫|Palace)[^。\n]{0,30}(?:已被摧毀|已被摧毁|已經被摧毀|destroyed|completely destroyed)", re.IGNORECASE),
+    ),
+    "command_center": (
+        re.compile(r"(?:指揮中心|指挥中心|Command Center)[^。\n]{0,30}(?:已被摧毀|已被摧毁|已經被摧毀|destroyed|completely destroyed)", re.IGNORECASE),
+    ),
+}
+_CATA_DAMAGED_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
+    "residence": (
+        re.compile(r"(?:行宮|行宫|Residence)[^0-9\n]{0,30}(?:從|从|from)\s*(?:等級|等级|level|lv\.?)?\s*(\d+)\s*(?:降到|降至|降為|降为|to)\s*(?:等級|等级|level|lv\.?)?\s*(\d+)", re.IGNORECASE),
+    ),
+    "palace": (
+        re.compile(r"(?:皇宮|皇宫|Palace)[^0-9\n]{0,30}(?:從|从|from)\s*(?:等級|等级|level|lv\.?)?\s*(\d+)\s*(?:降到|降至|降為|降为|to)\s*(?:等級|等级|level|lv\.?)?\s*(\d+)", re.IGNORECASE),
+    ),
+    "command_center": (
+        re.compile(r"(?:指揮中心|指挥中心|Command Center)[^0-9\n]{0,30}(?:從|从|from)\s*(?:等級|等级|level|lv\.?)?\s*(\d+)\s*(?:降到|降至|降為|降为|to)\s*(?:等級|等级|level|lv\.?)?\s*(\d+)", re.IGNORECASE),
+    ),
+}
+
+
+@dataclass(frozen=True)
+class CatapultPlan:
+    target_village_id: int
+    target_x: int
+    target_y: int
+    target_village_name: str
+    target_alliance_id: int | None
+    target_alliance_name: str | None
+    source_village_id: int
+    source_village_name: str
+    source_tribe: int
+    building_type: str  # "residence" | "palace" | "command_center"
+    building_gid: int
+    building_level: int
+    catapults: int
+    escort_unit: str
+    escort_count: int
+    distance: float
+    attack_type: str = "normal"  # Always "normal" (c=3 / eventType=3)
+
+
+@dataclass(frozen=True)
+class CatapultReportOutcome:
+    building_type: str
+    old_level: int | None
+    new_level: int
+    destroyed: bool
+
+
+def _norm_alliance_id(target: dict) -> int | None:
+    raw = target.get("alliance_id")
+    if raw is None or raw == "":
+        return None
+    try:
+        val = int(raw)
+        return val if val > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _norm_alliance_name(target: dict) -> str:
+    return str(target.get("alliance_name") or target.get("alliance") or "").strip().upper()
+
+
+def _lookup_alliance_policy(
+    alliance_policies: dict[str, dict[str, Any]] | None,
+    aid: int | None,
+    aname: str,
+) -> dict[str, Any] | None:
+    if not isinstance(alliance_policies, dict):
+        return None
+    for k, v in alliance_policies.items():
+        if not isinstance(v, dict):
+            continue
+        ku = str(k).strip().upper()
+        if aname and ku == aname:
+            return v
+        if aid is not None and ku == str(aid):
+            return v
+    return None
+
+
+def is_alliance_raid_allowed(
+    target: dict,
+    *,
+    alliance_policies: dict[str, dict[str, Any]] | None = None,
+    excluded_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    own_player_ids: set[int] | None = None,
+) -> bool:
+    """Return True if raiding this target is permitted by hardcoded & per-alliance policy."""
+    pid = target.get("player_id")
+    if own_player_ids and pid is not None:
+        try:
+            if int(pid) in own_player_ids:
+                return False
+        except (TypeError, ValueError):
+            pass
+
+    aid = _norm_alliance_id(target)
+    aname = _norm_alliance_name(target)
+    # Hardcoded: own alliance ASI may NEVER be raided
+    if (aid is not None and aid in OWN_ALLIANCE_IDS) or (aname and aname in OWN_ALLIANCE_NAMES):
+        return False
+
+    excl = {tok.upper() for tok in parse_csv_tokens(excluded_alliances)}
+    if excl:
+        if (aname and aname in excl) or (aid is not None and str(aid) in excl):
+            return False
+
+    pol = _lookup_alliance_policy(alliance_policies, aid, aname)
+    if pol is not None and "raid" in pol and pol["raid"] is not None:
+        return bool(pol["raid"])
+    return True
+
+
+def is_alliance_catapult_allowed(
+    target: dict,
+    *,
+    alliance_policies: dict[str, dict[str, Any]] | None = None,
+    excluded_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    allowed_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    own_player_ids: set[int] | None = None,
+) -> bool:
+    """Return True if catapult demolition on this target is permitted.
+
+    Hardcoded safety guards:
+    - ASI (aid=19) is NEVER allowed.
+    - KOALA (aid=29) is NEVER allowed (friendly alliance: raid ok, catapult forbidden).
+    - Own players are NEVER allowed.
+    """
+    pid = target.get("player_id")
+    if own_player_ids and pid is not None:
+        try:
+            if int(pid) in own_player_ids:
+                return False
+        except (TypeError, ValueError):
+            pass
+
+    aid = _norm_alliance_id(target)
+    aname = _norm_alliance_name(target)
+
+    # Hardcoded non-overridable guard for ASI and KOALA
+    if (aid is not None and aid in NO_CATAPULT_ALLIANCE_IDS) or (
+        aname and aname in NO_CATAPULT_ALLIANCE_NAMES
+    ):
+        return False
+
+    excl = {tok.upper() for tok in parse_csv_tokens(excluded_alliances)}
+    if excl:
+        if (aname and aname in excl) or (aid is not None and str(aid) in excl):
+            return False
+
+    pol = _lookup_alliance_policy(alliance_policies, aid, aname)
+    if pol is not None and "catapult" in pol and pol["catapult"] is not None:
+        return bool(pol["catapult"])
+
+    allow = {tok.upper() for tok in parse_csv_tokens(allowed_alliances)}
+    if allow and (aid is not None or aname):
+        # Unaffiliated dead farms (no alliance) are always eligible; affiliated ones require allowlist
+        if not ((aname and aname in allow) or (aid is not None and str(aid) in allow)):
+            return False
+
+    return True
+
+
+def select_target_building(target: dict) -> tuple[str, int, int] | None:
+    """Pick the highest-level Residence / Palace / Command Center (> 0) to demolish."""
+    candidates: list[tuple[int, str, int]] = []
+    for btype in ("palace", "command_center", "residence"):
+        col = BUILDING_COLUMN[btype]
+        raw = target.get(col)
+        if raw is None:
+            continue
+        try:
+            lvl = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if lvl > 0:
+            candidates.append((lvl, btype, BUILDING_GIDS[btype]))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    lvl, btype, gid = candidates[0]
+    return btype, gid, lvl
+
+
+def catapults_needed_for_level(level: int) -> int:
+    """Return safe catapult count to demolish a level-L building to 0 in one wave.
+
+    Includes ~25-35% safety headroom over base Travian T4 formula to absorb morale/pop
+    penalties without sending excessive catapults.
+    """
+    lvl = max(1, int(level))
+    return max(4, math.ceil((lvl * lvl + lvl + 1) / 5.5) + 2)
+
+
+def _select_escort(
+    village: VillageSupply,
+    target: dict,
+    remaining_troops: dict[str, int],
+    *,
+    max_expected_loss: float = DEFAULT_MAX_EXPECTED_LOSS,
+) -> tuple[str, int] | None:
+    """Pick a zero-loss escort unit & count from post-oasis-reserve surplus."""
+    def_tribe = int(target.get("tribe") or target.get("tribe_id") or 1)
+    wall = int(target.get("wall_level") or 0)
+    res_lvl = max(
+        int(target.get("residence_level") or 0),
+        int(target.get("palace_level") or 0),
+        int(target.get("command_center_level") or 0),
+    )
+    for unit in _ESCORT_PREFERENCE:
+        avail = int(remaining_troops.get(unit, 0) or 0)
+        if avail < 10:
+            continue
+        stats = get_unit_stats(village.tribe, unit)
+        if not stats or stats.get("category") == "scout" or int(stats.get("attack") or 0) <= 0:
+            continue
+        sol = solve_min_zero_loss_troops(
+            attacker_tribe=village.tribe,
+            unit=unit,
+            smithy_level=int(village.smithy_levels.get(unit, 0) or 0),
+            defender_tribe=def_tribe,
+            wall_level=wall,
+            residence_level=res_lvl,
+            attacker_pop=float(village.population or 100.0),
+            defender_pop=float(target.get("population") or 10.0),
+            max_expected_loss=max_expected_loss,
+        )
+        if sol is None:
+            continue
+        need = max(10, int(sol.n_min) + 5)
+        if avail >= need:
+            return unit, need
+    return None
+
+
+def _matches_village_filter(village: VillageSupply, tokens: set[str]) -> bool:
+    if not tokens:
+        return True
+    vid_s = str(village.village_id)
+    vname = str(village.name or "").strip().lower()
+    for tok in tokens:
+        tl = tok.lower()
+        if tl == vid_s or tl == vname or (tl and tl in vname):
+            return True
+    return False
+
+
+def plan_catapult_demolitions(
+    targets: list[dict],
+    villages: list[VillageSupply],
+    *,
+    busy_target_ids: set[int] | None = None,
+    own_player_ids: set[int] | None = None,
+    alliance_policies: dict[str, dict[str, Any]] | None = None,
+    excluded_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    allowed_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    catapult_villages: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    max_distance: float = 100.0,
+    max_per_cycle: int = 2,
+    map_radius: int = 200,
+    max_expected_loss: float = DEFAULT_MAX_EXPECTED_LOSS,
+) -> list[CatapultPlan]:
+    """Select verified defender-free dead farms needing Residence/Palace/CC demolition."""
+    limit = max(0, int(max_per_cycle))
+    if limit == 0 or not villages:
+        return []
+
+    busy = {int(v) for v in (busy_target_ids or set())}
+    vfilter = set(parse_csv_tokens(catapult_villages))
+    eligible_villages = [
+        v for v in villages
+        if _matches_village_filter(v, vfilter)
+        and int((v.available_troops or {}).get("t8", 0) or 0) >= 4
+    ]
+    if not eligible_villages:
+        return []
+
+    remaining: dict[int, dict[str, int]] = {
+        v.village_id: {str(k): max(0, int(val or 0)) for k, val in (v.available_troops or {}).items()}
+        for v in eligible_villages
+    }
+
+    # Filter & rank candidate targets: prefer active/ready targets and lower-level buildings
+    # (faster wins) or higher efficiency dead farms.
+    scored: list[tuple[tuple[int, int, float], dict, tuple[str, int, int]]] = []
+    for t in targets:
+        vid = int(t["village_id"])
+        if vid in busy:
+            continue
+        # Strictly require verified 0 defenders (never NULL/unknown or > 0)
+        if t.get("has_defenders") != 0:
+            continue
+        if str(t.get("state") or "") not in ELIGIBLE_CATAPULT_STATES:
+            continue
+        if str(t.get("fail_reason") or "").strip():
+            continue
+        if not is_alliance_catapult_allowed(
+            t,
+            alliance_policies=alliance_policies,
+            excluded_alliances=excluded_alliances,
+            allowed_alliances=allowed_alliances,
+            own_player_ids=own_player_ids,
+        ):
+            continue
+        binfo = select_target_building(t)
+        if binfo is None:
+            continue
+        btype, gid, lvl = binfo
+        tx, ty = int(t["x"]), int(t["y"])
+        best_dist = min(
+            toroidal_distance(v.x, v.y, tx, ty, map_radius=map_radius)
+            for v in eligible_villages
+        )
+        if best_dist > float(max_distance):
+            continue
+        # Prioritize: already active/scouted_ready first, then smaller building level, then closer
+        active_rank = 0 if (t.get("slot_active") or str(t.get("state")) == STATE_SCOUTED_READY) else 1
+        scored.append(((active_rank, lvl, best_dist), t, binfo))
+
+    scored.sort(key=lambda item: item[0])
+
+    plans: list[CatapultPlan] = []
+    for _, t, (btype, gid, lvl) in scored:
+        if len(plans) >= limit:
+            break
+        need_catas = catapults_needed_for_level(lvl)
+        tx, ty = int(t["x"]), int(t["y"])
+        # Pick closest eligible village that has enough t8 + escort surplus
+        by_dist = sorted(
+            eligible_villages,
+            key=lambda v: toroidal_distance(v.x, v.y, tx, ty, map_radius=map_radius),
+        )
+        for v in by_dist:
+            dist = toroidal_distance(v.x, v.y, tx, ty, map_radius=map_radius)
+            if dist > float(max_distance):
+                continue
+            rem = remaining[v.village_id]
+            if int(rem.get("t8", 0)) < need_catas:
+                continue
+            esc = _select_escort(v, t, rem, max_expected_loss=max_expected_loss)
+            if esc is None:
+                continue
+            esc_unit, esc_cnt = esc
+            rem["t8"] = rem.get("t8", 0) - need_catas
+            rem[esc_unit] = rem.get(esc_unit, 0) - esc_cnt
+            plans.append(
+                CatapultPlan(
+                    target_village_id=int(t["village_id"]),
+                    target_x=tx,
+                    target_y=ty,
+                    target_village_name=str(t.get("village_name") or ""),
+                    target_alliance_id=_norm_alliance_id(t),
+                    target_alliance_name=_norm_alliance_name(t) or None,
+                    source_village_id=v.village_id,
+                    source_village_name=v.name,
+                    source_tribe=v.tribe,
+                    building_type=btype,
+                    building_gid=gid,
+                    building_level=lvl,
+                    catapults=need_catas,
+                    escort_unit=esc_unit,
+                    escort_count=esc_cnt,
+                    distance=round(dist, 2),
+                    attack_type="normal",
+                )
+            )
+            break
+
+    return plans
+
+
+def _select_catapult_target_option(page, building_type: str, building_gid: int) -> bool:
+    """Select target building in Travian T4.6 confirm-page catapult dropdown(s)."""
+    selects = page.locator(
+        'select[name*="catapultTarget"], select[name="kata"], select[name$="[kata]"]'
+    )
+    count = selects.count()
+    if count == 0:
+        return False
+    labels = BUILDING_LABELS.get(building_type, ())
+    gid_str = str(int(building_gid))
+    selected_any = False
+    for idx in range(count):
+        sel = selects.nth(idx)
+        chosen = sel.evaluate(
+            """(el, args) => {
+                const { gid, labels } = args;
+                const opts = Array.from(el.options || []);
+                let match = opts.find(o => String(o.value).trim() === gid);
+                if (!match) {
+                    for (const lbl of labels) {
+                        const low = lbl.toLowerCase();
+                        match = opts.find(o => (o.textContent || '').toLowerCase().includes(low));
+                        if (match) break;
+                    }
+                }
+                if (!match) return "";
+                el.value = match.value;
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                return match.value;
+            }""",
+            {"gid": gid_str, "labels": list(labels)},
+        )
+        if chosen:
+            selected_any = True
+    return selected_any
+
+
+def send_catapult_attack(
+    page,
+    plan: CatapultPlan,
+    *,
+    store: DeadFarmStore | None = None,
+    server: str | None = None,
+    dry_run: bool = True,
+    now: float | None = None,
+    min_escort_reserve: int = 0,
+    alliance_policies: dict[str, dict[str, Any]] | None = None,
+    excluded_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    allowed_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    own_player_ids: set[int] | None = None,
+) -> dict[str, Any]:
+    """Execute one catapult demolition wave as a strict Normal Attack (eventType=3 / c=3).
+
+    NEVER sends a Raid (c=4). Re-verifies alliance safety guards before touching the browser.
+    """
+    ts = time.time() if now is None else float(now)
+    result: dict[str, Any] = {
+        "ok": False,
+        "sent": False,
+        "dry_run": bool(dry_run),
+        "attack_type": "normal",
+        "source_village_id": plan.source_village_id,
+        "target_village_id": plan.target_village_id,
+        "target_x": plan.target_x,
+        "target_y": plan.target_y,
+        "building_type": plan.building_type,
+        "building_gid": plan.building_gid,
+        "building_level": plan.building_level,
+        "catapults": plan.catapults,
+        "escort_unit": plan.escort_unit,
+        "escort_count": plan.escort_count,
+    }
+
+    # Defense-in-depth alliance guard
+    guard_target = {
+        "alliance_id": plan.target_alliance_id,
+        "alliance_name": plan.target_alliance_name,
+    }
+    if not is_alliance_catapult_allowed(
+        guard_target,
+        alliance_policies=alliance_policies,
+        excluded_alliances=excluded_alliances,
+        allowed_alliances=allowed_alliances,
+        own_player_ids=own_player_ids,
+    ):
+        result["error"] = f"alliance_catapult_forbidden:{plan.target_alliance_name or plan.target_alliance_id}"
+        return result
+
+    if plan.attack_type != "normal":
+        result["error"] = "catapult_must_be_normal_attack"
+        return result
+
+    if dry_run or page is None:
+        result["ok"] = True
+        return result
+
+    from travian.modules.patrol import (
+        _click_locator,
+        _goto,
+        _home_troops,
+        _send_url,
+        _set_input,
+        confirm_duration,
+        village_on_form,
+    )
+
+    _goto(page, _send_url(plan.source_village_id))
+    try:
+        page.locator('input[name="t8"], input[name$="[t8]"]').first.wait_for(timeout=8_000)
+    except Exception:
+        result["error"] = "rally_point_send_form_missing"
+        return result
+
+    vcheck = village_on_form(page, plan.source_village_id)
+    if vcheck.get("mismatch"):
+        result["error"] = f"wrong_village:{vcheck.get('active_id')}"
+        return result
+
+    home = _home_troops(page) or {}
+    if int(home.get("t8", 0) or 0) < plan.catapults:
+        result["error"] = f"insufficient_t8:have={home.get('t8', 0)},need={plan.catapults}"
+        return result
+    esc_have = int(home.get(plan.escort_unit, 0) or 0)
+    if esc_have - int(min_escort_reserve) < plan.escort_count:
+        result["error"] = (
+            f"insufficient_escort:{plan.escort_unit}:have={esc_have},"
+            f"reserve={min_escort_reserve},need={plan.escort_count}"
+        )
+        return result
+
+    t8_field = page.locator('input[name="t8"], input[name$="[t8]"]')
+    esc_field = page.locator(f'input[name="{plan.escort_unit}"], input[name$="[{plan.escort_unit}]"]')
+    if t8_field.count() == 0 or esc_field.count() == 0:
+        result["error"] = "unit_inputs_missing"
+        return result
+    _set_input(t8_field.first, str(plan.catapults))
+    _set_input(esc_field.first, str(plan.escort_count))
+
+    form = t8_field.first.locator("xpath=ancestor::form[1]")
+    x_box = form.locator('input[name="x"], input[name="xCoord"]')
+    y_box = form.locator('input[name="y"], input[name="yCoord"]')
+    if x_box.count() == 0 or y_box.count() == 0:
+        result["error"] = "coord_inputs_missing"
+        return result
+    _set_input(x_box.first, str(plan.target_x))
+    _set_input(y_box.first, str(plan.target_y))
+
+    # STRICT Normal Attack (eventType=3 / c=3) — NEVER Raid (value=4)
+    normal_radio = form.locator('input[name="eventType"][value="3"], input[name="c"][value="3"]')
+    if normal_radio.count() == 0:
+        result["error"] = "normal_attack_radio_missing"
+        return result
+    normal_radio.first.check()
+
+    submit = form.locator("button#btn_ok, button.green, button[type=submit]")
+    if submit.count() == 0 or not _click_locator(submit.first):
+        result["error"] = "send_submit_failed"
+        return result
+    page.wait_for_timeout(800)
+
+    confirm = page.locator("button#confirmSendTroops, button.rallyPointConfirm")
+    if confirm.count() == 0:
+        result["error"] = "confirm_page_missing"
+        return result
+
+    # Verify target coordinates on confirm page
+    shown = page.evaluate("() => (document.body && document.body.innerText) || ''") or ""
+    compact = (
+        str(shown)
+        .replace(" ", "")
+        .replace("\u2212", "-")
+        .replace("\u2013", "-")
+        .replace("\u2014", "-")
+    )
+    for mark in ("\u200e", "\u200f", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e"):
+        compact = compact.replace(mark, "")
+    wanted = f"{plan.target_x}|{plan.target_y}"
+    if wanted not in compact:
+        result["error"] = f"confirm_target_mismatch:{wanted}"
+        return result
+
+    # Select target building (Residence/Palace/Command Center) — never send Random
+    if not _select_catapult_target_option(page, plan.building_type, plan.building_gid):
+        result["error"] = f"catapult_target_option_missing:{plan.building_type}({plan.building_gid})"
+        return result
+
+    duration = confirm_duration(page)
+    result["duration"] = duration
+
+    if not _click_locator(confirm.first):
+        result["error"] = "confirm_click_failed"
+        return result
+    for _ in range(8):
+        page.wait_for_timeout(500)
+        try:
+            if confirm.count() == 0 or not confirm.first.is_visible():
+                break
+        except Exception:
+            break
+    try:
+        if confirm.count() and confirm.first.is_visible():
+            result["error"] = "still_on_confirm"
+            return result
+    except Exception:
+        pass
+    err_loc = page.locator(".error, .errorMessage")
+    if err_loc.count() > 0:
+        try:
+            if err_loc.first.is_visible():
+                msg = (err_loc.first.inner_text() or "").strip()
+                if msg:
+                    result["error"] = msg[:120]
+                    return result
+        except Exception:
+            pass
+
+    result["ok"] = True
+    result["sent"] = True
+    eta_at = (ts + float(duration)) if duration else (ts + 3600.0)
+    result["eta_at"] = eta_at
+    if store is not None and server:
+        store.record_catapult_mission(
+            server,
+            target_village_id=plan.target_village_id,
+            source_village_id=plan.source_village_id,
+            target_x=plan.target_x,
+            target_y=plan.target_y,
+            building_type=plan.building_type,
+            building_gid=plan.building_gid,
+            initial_level=plan.building_level,
+            catapults_sent=plan.catapults,
+            escort_unit=plan.escort_unit,
+            escort_count=plan.escort_count,
+            sent_at=ts,
+            eta_at=eta_at,
+            status="in_flight",
+        )
+    return result
+
+
+def parse_catapult_report_html(html: str) -> list[CatapultReportOutcome]:
+    """Parse catapult damage/destruction lines from a Travian battle report HTML/text."""
+    text = re.sub(r"<[^>]+>", " ", html or "")
+    text = re.sub(r"\s+", " ", text).strip()
+    outcomes: list[CatapultReportOutcome] = []
+    seen_types: set[str] = set()
+    for btype in ("residence", "palace", "command_center"):
+        matched = False
+        for pat in _CATA_DAMAGED_PATTERNS[btype]:
+            m = pat.search(text)
+            if m:
+                old_lvl = int(m.group(1))
+                new_lvl = int(m.group(2))
+                outcomes.append(
+                    CatapultReportOutcome(
+                        building_type=btype,
+                        old_level=old_lvl,
+                        new_level=new_lvl,
+                        destroyed=(new_lvl == 0),
+                    )
+                )
+                seen_types.add(btype)
+                matched = True
+                break
+        if matched:
+            continue
+        for pat in _CATA_DESTROYED_PATTERNS[btype]:
+            if pat.search(text):
+                outcomes.append(
+                    CatapultReportOutcome(
+                        building_type=btype,
+                        old_level=None,
+                        new_level=0,
+                        destroyed=True,
+                    )
+                )
+                seen_types.add(btype)
+                break
+    return outcomes
+
+
+def apply_catapult_report(
+    store: DeadFarmStore,
+    server: str,
+    target_village_id: int,
+    outcomes: list[CatapultReportOutcome],
+    *,
+    report_id: str | None = None,
+    now: float | None = None,
+) -> dict[str, int]:
+    """Update dead_farm_targets building levels & catapult_missions from parsed report outcomes."""
+    ts = time.time() if now is None else float(now)
+    updated: dict[str, int] = {}
+    for oc in outcomes:
+        col = BUILDING_COLUMN.get(oc.building_type)
+        if not col:
+            continue
+        store.update_target(server, target_village_id, **{col: int(oc.new_level)})
+        status = "completed" if oc.new_level == 0 else "partial"
+        store.complete_catapult_mission(
+            server,
+            target_village_id=target_village_id,
+            building_type=oc.building_type,
+            result_level=int(oc.new_level),
+            status=status,
+            report_id=report_id,
+            now=ts,
+        )
+        updated[oc.building_type] = int(oc.new_level)
+    return updated
+
+
+def fetch_and_ingest_catapult_reports(
+    page,
+    store: DeadFarmStore,
+    server: str,
+    *,
+    now: float | None = None,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Inspect recent offensive battle reports for in-flight catapult missions and update building levels."""
+    if page is None:
+        return []
+    ts = time.time() if now is None else float(now)
+    in_flight = store.list_catapult_missions(server, status="in_flight", limit=50)
+    if not in_flight:
+        return []
+    target_by_xy = {
+        (int(m["target_x"]), int(m["target_y"])): int(m["target_village_id"])
+        for m in in_flight
+    }
+    from urllib.parse import urljoin
+    from travian.modules.patrol import _goto
+
+    off_url = f"{server.rstrip('/')}/report/offensive"
+    try:
+        _goto(page, off_url)
+        page.wait_for_timeout(600)
+        rows = page.evaluate(
+            """() => {
+                const out = [];
+                for (const tr of document.querySelectorAll("table#overview tbody tr")) {
+                    const cb = tr.querySelector("input[type=checkbox]");
+                    const a = tr.querySelector("a[href^='?id='], a[href*='report?id='], a[href*='berichte.php?id=']");
+                    if (!a) continue;
+                    const href = a.getAttribute("href") || "";
+                    let rid = cb ? String(cb.value || "").trim() : "";
+                    if (!rid) {
+                        const m = href.match(/[?&]id=([^&%|]+)/);
+                        rid = m ? m[1] : href;
+                    }
+                    out.push({ report_id: rid, href: href, text: (a.innerText || "").trim() });
+                }
+                return out;
+            }"""
+        ) or []
+    except Exception:
+        return []
+
+    ingested: list[dict[str, Any]] = []
+    opened = 0
+    for row in rows:
+        if opened >= limit:
+            break
+        rid = str(row.get("report_id") or "").strip()
+        href = str(row.get("href") or "").strip()
+        if not rid or not href:
+            continue
+        opened += 1
+        try:
+            _goto(page, urljoin(off_url, href))
+            page.wait_for_timeout(500)
+            html = page.evaluate(
+                """() => {
+                    const root = document.querySelector("#reportWrapper, .report, #content .contentContainer, #content") || document.body;
+                    return root ? root.innerHTML : "";
+                }"""
+            ) or ""
+            outcomes = parse_catapult_report_html(html)
+            if not outcomes:
+                continue
+            # Match target coordinate in report HTML
+            matched_vid = None
+            for m_xy in re.finditer(r"[?&]x=(-?\d+)&y=(-?\d+)", html):
+                xy = (int(m_xy.group(1)), int(m_xy.group(2)))
+                if xy in target_by_xy:
+                    matched_vid = target_by_xy[xy]
+                    break
+            if matched_vid is None:
+                continue
+            upd = apply_catapult_report(store, server, matched_vid, outcomes, report_id=rid, now=ts)
+            if upd:
+                ingested.append({"report_id": rid, "target_village_id": matched_vid, "updated": upd})
+        except Exception:
+            continue
+    return ingested
