@@ -627,9 +627,17 @@ def _edit_manual_slot_troops_ui(
     except Exception as exc:
         _dismiss_context_menu(page)
         return False, f"edit_click:{type(exc).__name__}"
-    page.wait_for_timeout(650)
     try:
-        dlg = page.locator(".dialogWrapper, .dialogV2, .dialog").last
+        # Wait for React edit-target modal & its troop inputs to mount (fixes race condition)
+        try:
+            page.locator(f'input.unitAmount[name="{unit}"], .dialogWrapper input[name="{unit}"], .dialogV2 input[name="{unit}"]').first.wait_for(
+                state="visible", timeout=3_500
+            )
+        except Exception:
+            page.wait_for_timeout(600)
+        dlg = page.locator(".dialogWrapper:has(input.unitAmount), .dialogV2:has(input.unitAmount), .dialog:has(input.unitAmount)").last
+        if dlg.count() == 0:
+            dlg = page.locator(".dialogWrapper, .dialogV2, .dialog").last
         if dlg.count() == 0:
             return False, "no_dialog"
         unit_num = "".join(ch for ch in str(unit) if ch.isdigit()) or "1"
