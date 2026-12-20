@@ -180,12 +180,10 @@ def estimate_raw_haul(
     Prefers 24h rolling avg_haul from raid_history once sufficient raids exist;
     otherwise uses a conservative fraction of Stage-2 scouted resources.
     """
-    if (
-        raid_metrics is not None
-        and raid_metrics.raid_count >= min_history_raids
-        and raid_metrics.avg_haul > 0.0
-    ):
-        return float(raid_metrics.avg_haul), "raid_history_24h"
+    if raid_metrics is not None and raid_metrics.raid_count >= min_history_raids:
+        if raid_metrics.avg_haul > 0.0:
+            return float(raid_metrics.avg_haul), "raid_history_24h"
+        return 0.0, "raid_history_zero"
 
     scouted = float(target.get("scouted_resources") or 0.0)
     if scouted <= 0.0 and target.get("resources_json"):

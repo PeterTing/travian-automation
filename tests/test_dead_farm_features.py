@@ -185,6 +185,43 @@ class TestDeadFarmNewRequirements(unittest.TestCase):
         # Cross-tribe Teuton t1 (atk 40 < 60) respects min 2 & carry 600 -> 10 t1
         self.assertEqual(map_prior_raid_troops(intel, 2, {"t1": 100}), ("t1", 10))
 
+    def test_zero_loot_after_min_raids_marks_unprofitable_and_overview_parser(self):
+        from travian.automations.dead_farm import parse_raid_overview_rows
+        target = {
+            "village_id": 8279,
+            "x": 96,
+            "y": 92,
+            "tribe_id": 3,
+            "population": 100,
+            "state": STATE_SCOUTED_READY,
+            "resources_json": '{"total": 4800}',
+        }
+        zero_metrics = RaidMetrics(
+            village_id=8279,
+            window_hours=24.0,
+            raid_count=3,
+            total_haul=0,
+            avg_haul=0.0,
+            avg_fill_ratio=0.0,
+            any_red_or_yellow=False,
+            last_raid_at=1000.0,
+            last_raid_haul=0,
+            last_raid_capacity=2400,
+            last_raid_fill_ratio=0.0,
+            last_raid_sword="green",
+        )
+        haul, src = estimate_raw_haul(target, zero_metrics, min_history_raids=2)
+        self.assertEqual((haul, src), (0.0, "raid_history_zero"))
+
+        parsed = parse_raid_overview_rows([
+            {"rid": "101", "iconCls": "iReport iReport1", "carryAlt": "0/2400", "text": "10 raids DEMIRDEN"},
+            {"rid": "102", "iconCls": "iReport iReport2", "carryAlt": "513/112600", "text": "10 raids 07/1307"},
+            {"rid": "103", "iconCls": "iReport iReport17", "carryAlt": "", "text": "12 scouts X"},
+        ])
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual((parsed[0]["haul_total"], parsed[0]["carry_capacity"], parsed[0]["sword_color"]), (0, 2400, "green"))
+        self.assertEqual((parsed[1]["haul_total"], parsed[1]["carry_capacity"], parsed[1]["sword_color"]), (513, 112600, "yellow"))
+
 
 if __name__ == "__main__":
     unittest.main()

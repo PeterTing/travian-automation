@@ -328,6 +328,111 @@ def fetch_and_ingest_scout_reports(
     return ingested
 
 
+
+
+def parse_raid_overview_rows(rows: list[dict]) -> list[dict[str, Any]]:
+    """Parse /report/overview?villageId=... rows into structured raid records."""
+    import re as _re
+
+    out: list[dict[str, Any]] = []
+    for r in rows or []:
+        rid = str(r.get("rid") or "").strip()
+        icon_cls = str(r.get("iconCls") or "")
+        m = _re.search(r"\biReport(\d+)\b", icon_cls)
+        if not rid or not m:
+            continue
+        code = int(m.group(1))
+        if code == 1:
+            sword = "green"
+        elif code == 2:
+            sword = "yellow"
+        elif code == 3:
+            sword = "red"
+        else:
+            continue  # skip scout/trade/reinforce reports
+        carry_alt = str(r.get("carryAlt") or "")
+        cm = _re.search(r"(\d+)\s*/\s*(\d+)", carry_alt)
+        haul = int(cm.group(1)) if cm else 0
+        cap = int(cm.group(2)) if cm else 0
+        out.append({
+            "report_id": rid,
+            "sword_color": sword,
+            "haul_total": haul,
+            "carry_capacity": cap,
+            "text": str(r.get("text") or ""),
+        })
+    return out
+
+
+def fetch_and_ingest_probe_raids(
+    page,
+    store: DeadFarmStore,
+    server: str,
+    probe_entries: list[tuple[int, int, str]],
+    *,
+    now: float | None = None,
+    max_targets: int = 20,
+) -> int:
+    """Ingest raid reports for targets currently in auto-dead-probe / tiered lists into raid_history.
+
+    probe_entries: list of (target_village_id, source_village_id, list_name).
+    Idempotent via processed_scout_reports with key 'raid:{report_id}'.
+    """
+    if page is None or not probe_entries:
+        return 0
+    from travian.modules.patrol import _goto
+
+    ts = time.time() if now is None else float(now)
+    recorded = 0
+    seen_tvids: set[int] = set()
+    for tvid, svid, lname in probe_entries:
+        if tvid in seen_tvids or len(seen_tvids) >= max_targets:
+            continue
+        seen_tvids.add(tvid)
+        try:
+            url = f"{server.rstrip('/')}/report/overview?villageId={int(tvid)}"
+            _goto(page, url)
+            page.wait_for_timeout(500)
+            rows = page.evaluate(
+                """() => {
+                    const out = [];
+                    for (const tr of document.querySelectorAll("table#overview tbody tr")) {
+                        const cb = tr.querySelector("input[type=checkbox]");
+                        const a = tr.querySelector("a[href*='id=']");
+                        const icon = tr.querySelector("img.iReport");
+                        const carry = tr.querySelector("img.carry, img.reportInfo");
+                        if (!a) continue;
+                        out.push({
+                            rid: cb ? String(cb.value || "").trim() : "",
+                            text: (a.innerText || "").trim(),
+                            iconCls: icon ? icon.className : "",
+                            carryAlt: carry ? (carry.getAttribute("alt") || carry.getAttribute("title") || "") : ""
+                        });
+                    }
+                    return out.slice(0, 15);
+                }"""
+            ) or []
+            for rec in parse_raid_overview_rows(rows):
+                key = f"raid:{rec['report_id']}"
+                if store.is_scout_report_processed(server, key):
+                    continue
+                store.record_raid(
+                    server,
+                    int(tvid),
+                    haul_total=rec["haul_total"],
+                    carry_capacity=rec["carry_capacity"],
+                    sword_color=rec["sword_color"],
+                    farm_list_name=lname,
+                    source_village_id=int(svid),
+                    raided_at=ts,
+                )
+                store.mark_scout_report_processed(server, key, target_village_id=int(tvid), now=ts)
+                recorded += 1
+        except Exception as exc:
+            print(f"dead_farm: failed reading probe raids for vid={tvid}: {exc}", flush=True)
+    return recorded
+
+
 def _create_managed_farm_list_ui(page, village_id: int, list_name: str, *, list_prefix: str = "auto-dead") -> bool:
     """Create a new bot-managed auto-dead-* farm list via the game dialog."""
     if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
@@ -656,6 +761,34 @@ def apply_tiered_sync_plan(
                     summary["errors"].append(f"deactivate:{act.to_list}:{act.x}|{act.y}:failed")
             except Exception as exc:
                 summary["errors"].append(f"deactivate:{act.to_list}:{act.x}|{act.y}:{exc}")
+        elif act.action == "move":
+            to_lid = list_id_by_name.get(act.to_list)
+            if to_lid is None:
+                continue
+            try:
+                if act.from_list:
+                    from_lid = list_id_by_name.get(act.from_list)
+                    from_sid = slot_id_by_key.get((act.from_list, act.x, act.y))
+                    if from_lid is not None and from_sid is not None:
+                        deactivate_slot(page, from_lid, from_sid)
+                ok = _add_slot_to_managed_list_ui(
+                    page,
+                    to_lid,
+                    act.to_list,
+                    x=act.x,
+                    y=act.y,
+                    unit=act.unit,
+                    troops=max(1, int(act.troops or 1)),
+                    active=act.active,
+                    list_prefix=list_prefix,
+                )
+                if ok:
+                    summary["added"] += 1
+                    applied += 1
+                else:
+                    summary["errors"].append(f"move:{act.to_list}:{act.x}|{act.y}:ui_returned_false")
+            except Exception as exc:
+                summary["errors"].append(f"move:{act.to_list}:{act.x}|{act.y}:{exc}")
         elif act.action == "update_troops" and act.active:
             lid = list_id_by_name.get(act.to_list)
             skey = (act.to_list, act.x, act.y)
@@ -1073,8 +1206,48 @@ def run_dead_farm_cycle(
                 "error": str(exc),
             })
 
-    # 3. Per-village probe-first & efficiency-tiered allocation + diff plans
+    # 2c. Ingest raid reports for active auto-dead-probe / tiered targets into raid_history
     all_targets = db.list_targets(server)
+    if page is not None and live_slots is not None:
+        _vid_by_xy = {(int(t["x"]), int(t["y"])): int(t["village_id"]) for t in all_targets}
+        _lname_by_lid = {
+            int(fl["id"]): str(fl.get("name") or "").strip()
+            for fl in (live_farm_lists or [])
+            if fl.get("id") is not None
+        }
+        _v_by_lid = {
+            int(fl["id"]): int(fl["village_id"])
+            for fl in (live_farm_lists or [])
+            if fl.get("id") is not None and fl.get("village_id") is not None
+        }
+        probe_entries: list[tuple[int, int, str]] = []
+        for sl in live_slots:
+            if sl.get("x") is None or sl.get("y") is None:
+                continue
+            lid = sl.get("list_id")
+            lname = str(sl.get("list_name") or (_lname_by_lid.get(int(lid), "") if lid is not None else "")).strip()
+            if not is_managed_dead_farm_list(lname):
+                continue
+            svid = sl.get("village_id")
+            if svid is None and lid is not None:
+                svid = _v_by_lid.get(int(lid))
+            tvid = _vid_by_xy.get((int(sl["x"]), int(sl["y"])))
+            if svid is not None and tvid is not None:
+                # Keep SQLite farm_list_name & slot_active in sync with live in-game state
+                db.update_target(
+                    server,
+                    tvid,
+                    farm_list_name=lname,
+                    slot_active=1 if sl.get("active") else 0,
+                )
+                if lname.lower() not in {pending_list_name.lower(), failed_list_name.lower()} and sl.get("active"):
+                    probe_entries.append((tvid, int(svid), lname))
+        if probe_entries:
+            raids_ingested = fetch_and_ingest_probe_raids(page, db, server, probe_entries, now=ts)
+            if raids_ingested:
+                print(f"dead_farm: ingested {raids_ingested} probe raid reports into raid_history", flush=True)
+
+    # 3. Per-village probe-first & efficiency-tiered allocation + diff plans
     metrics_by_vid = {
         int(t["village_id"]): db.get_raid_metrics(server, int(t["village_id"]), window_hours=haul_window, now=ts)
         for t in all_targets

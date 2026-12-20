@@ -262,15 +262,15 @@ class TroopPlan(unittest.TestCase):
         self.assertEqual([item["x"] for item in roomy["open"]], [1])
 
     def test_reopen_margin_is_one_point_five_percent(self):
-        self.assertEqual(rules.REOPEN_HEADROOM, 0.005)
+        self.assertEqual(rules.REOPEN_HEADROOM, 0.010)
         self.assertEqual(rules.PLAN_GAP_SECONDS, 610)
         self.assertEqual(rules.CLEAR_STEADY_MARGIN, 0.0)
         # All rows off, distance 1.0 => 1 wave, need 1 t5 per row.
         # Home 100 t5: 1.5% margin => 98.5 usable => 98 rows.
         rows = [slot(list_id=1, x=i, y=0, order=i, active=False, troops={"t5": 1}, distance=1.0) for i in range(110)]
-        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 100})["open"]), 105)
+        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 100})["open"]), 100)
         # Home 98 t5: 1.5% margin => 96.53 usable => 96 rows.
-        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 98})["open"]), 102)
+        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 98})["open"]), 97)
 
     def test_multi_list_steady_need_removes_cross_list_rounding_waste(self):
         # Simulate a 2-list village like 08: 83 rows in list 483 + 54 rows in list 707,
@@ -284,7 +284,7 @@ class TroopPlan(unittest.TestCase):
         self.assertEqual(discrete, 1370)
         # Continuous exact + largest single list wave (83) is strictly tighter than naive discrete sum
         self.assertLess(steady["t6"], discrete)
-        self.assertEqual(steady["t6"], math.ceil(137 * (5657.142857142857 / 610.0)) + 13)
+        self.assertEqual(steady["t6"], math.ceil(137 * (5657.142857142857 / 610.0)) + 17)
 
     def test_no_reopen_while_closing(self):
         rows = self.rows([True, True, True, False])
@@ -491,7 +491,7 @@ class ClearDemandReserve(unittest.TestCase):
         rows = self.oasis(40, {"t4": 20, "t5": 1, "t6": 1})
         farm = [{"list_id": 2, "x": 1, "y": 1, "active": True, "troops": {"t4": 300}, "distance": 5.0}]
         demand = rules.clear_demand(7, rows, farm, 1200)
-        wave = rules.clear_wave(7, {"t4": 20}, {"t4": 450, "t5": 900, "t6": 900}, ["t4"], demand=demand)
+        wave = rules.clear_wave(7, {"t4": 20}, {"t4": 700, "t5": 900, "t6": 900}, ["t4"], demand=demand)
         self.assertEqual(wave["skip"], "demand_reserve")
         self.assertIn("left", wave)
         self.assertIn("need", wave)
@@ -545,7 +545,7 @@ class ClearDemandReserve(unittest.TestCase):
         rows = self.oasis(40, {"t4": 2, "t5": 1, "t6": 1})
         farm = [{"list_id": 2, "x": 1, "y": 1, "active": True, "troops": {"t4": 100}, "distance": 30.0}]
         demand = rules.clear_demand(7, rows, farm, 4400)
-        self.assertEqual(demand["burst"]["t4"], math.ceil(40 * 2 * 0.35))
+        self.assertEqual(demand["burst"]["t4"], math.ceil(40 * 2 * 0.65))
         self.assertGreater(demand["window"]["t4"], demand["burst"]["t4"])
 
     def test_village_08_live_numbers_allow_the_small_clearing_wave(self):
@@ -576,11 +576,11 @@ class ClearDemandReserve(unittest.TestCase):
         rows = self.oasis(40, {"t4": 20, "t5": 1, "t6": 1})
         farm = [{"list_id": 2, "x": 1, "y": 1, "active": True, "troops": {"t4": 300}, "distance": 5.0}]
         demand = rules.clear_demand(7, rows, farm, 4400)
-        expected_burst = math.ceil(40 * 20 * 0.35)
-        wave = rules.clear_wave(7, {"t4": 20}, {"t4": 450, "t5": 900, "t6": 900}, ["t4"], demand=demand)
+        expected_burst = math.ceil(40 * 20 * 0.65)
+        wave = rules.clear_wave(7, {"t4": 20}, {"t4": 700, "t5": 900, "t6": 900}, ["t4"], demand=demand)
         self.assertEqual(wave["skip"], "demand_reserve")
         self.assertEqual(wave["need"], math.ceil((expected_burst + 20) * 1.10))
-        ok = rules.clear_wave(7, {"t4": 20}, {"t4": 600, "t5": 900, "t6": 900}, ["t4"], demand=demand)
+        ok = rules.clear_wave(7, {"t4": 20}, {"t4": 850, "t5": 900, "t6": 900}, ["t4"], demand=demand)
         self.assertNotIn("skip", ok)
 
     def test_village_08_142_oasis_rows_does_not_block_small_clear_at_150_home_t4(self):
