@@ -584,12 +584,24 @@ def red_sword_slots(page) -> list[dict]:
                         list_id: farmList.id,
                         village_id: farmList.ownerVillage ? farmList.ownerVillage.id : null,
                         slot_id: slot.id,
+                        target_id: target.id != null ? Number(target.id) : null,
                         x: target.x,
                         y: target.y,
                         distance: Number(slot.distance || target.distance || 0) || null,
                         icon: String(icon),
                         raid_class: drawnClass(slot.id),
                         raid_at: String(raid.time || raid.date || raid.id || ""),
+                        last_raid_haul: (() => {
+                            const rr = raid.raidedResources;
+                            if (rr == null) return null;
+                            if (typeof rr === "number" && Number.isFinite(rr)) return rr;
+                            if (typeof rr === "object") {
+                                return Number(rr.wood || 0) + Number(rr.clay || 0) + Number(rr.iron || 0) + Number(rr.crop || 0);
+                            }
+                            return null;
+                        })(),
+                        last_raid_booty_max: raid.bootyMax != null ? Number(raid.bootyMax) || 0 : 0,
+                        total_booty: slot.totalBooty != null ? slot.totalBooty : null,
                         raid_fields: Object.fromEntries(
                             Object.entries(raid).filter(([, value]) => (
                                 value == null || ["string", "number", "boolean"].includes(typeof value)

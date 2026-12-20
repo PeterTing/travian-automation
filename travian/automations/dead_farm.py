@@ -852,6 +852,37 @@ def apply_tiered_sync_plan(
                     from_sid = slot_id_by_key.get((act.from_list, act.x, act.y))
                     if from_lid is not None and from_sid is not None:
                         deactivate_slot(page, from_lid, from_sid)
+                existing_to_sid = slot_id_by_key.get((act.to_list, act.x, act.y))
+                if existing_to_sid is not None:
+                    # Target already sits in to_list: update troops & active state in-place instead of duplicate add
+                    to_meta = slot_meta_by_key.get((act.to_list, act.x, act.y)) or {}
+                    ok = True
+                    want_t = max(1, int(act.troops or 1))
+                    if act.active and (int(to_meta.get("troops") or 0) != want_t or (act.unit and str(to_meta.get("unit") or "") != str(act.unit))):
+                        ok = _update_slot_troops_ui(
+                            page,
+                            to_lid,
+                            existing_to_sid,
+                            act.to_list,
+                            x=act.x,
+                            y=act.y,
+                            unit=act.unit,
+                            troops=want_t,
+                            active=act.active,
+                            list_prefix=list_prefix,
+                        )
+                    if ok:
+                        if act.active and not to_meta.get("active"):
+                            activate_slot(page, to_lid, existing_to_sid)
+                        elif not act.active and to_meta.get("active"):
+                            deactivate_slot(page, to_lid, existing_to_sid)
+                        summary["updated"] = int(summary.get("updated", 0)) + 1
+                        applied += 1
+                        if store is not None and server:
+                            store.update_target(server, act.village_id, farm_list_name=act.to_list, slot_active=1 if act.active else 0)
+                    else:
+                        summary["errors"].append(f"move_update:{act.to_list}:{act.x}|{act.y}:ui_returned_false")
+                    continue
                 ok = _add_slot_to_managed_list_ui(
                     page,
                     to_lid,
@@ -1960,12 +1991,27 @@ def run_dead_farm_cycle(
                     sl_troops = sum(v for _, v in pos)
                 else:
                     sl_troops = int(raw_troops or 0)
-                live_slots_by_village.setdefault(int(svid), {})[tvid] = {
+                _cand_slot = {
                     "list_name": lname,
                     "active": bool(sl.get("active")),
                     "unit": sl_unit,
                     "troops": sl_troops,
                 }
+                _vmap = live_slots_by_village.setdefault(int(svid), {})
+                _prev_slot = _vmap.get(tvid)
+                if _prev_slot is None:
+                    _vmap[tvid] = _cand_slot
+                else:
+                    _prev_key = (
+                        1 if _prev_slot.get("active") else 0,
+                        _managed_list_rank(str(_prev_slot.get("list_name") or ""), pending_list_name, failed_list_name),
+                    )
+                    _cand_key = (
+                        1 if _cand_slot.get("active") else 0,
+                        _managed_list_rank(lname, pending_list_name, failed_list_name),
+                    )
+                    if _cand_key >= _prev_key:
+                        _vmap[tvid] = _cand_slot
 
     effective_slots_by_village = (
         existing_slots_by_village if existing_slots_by_village is not None else live_slots_by_village
@@ -2568,6 +2614,114 @@ def run_dead_farm_cycle(
 
     # 5. Catapult demolition of Residence / Palace / Command Center on verified defender-free
     #    non-ASI, non-KOALA dead farms (strictly Normal Attack c=3, never Raid c=4).
+    # 4b. Existing manual non-oasis farm-list optimization (ASI guard, sword lockout,
+    # cross-list dedupe, zero-haul/cranny lockout, dynamic troop downsizing & gentle upsizing).
+    manual_opt_summary: dict[str, Any] = {"skipped": True}
+    try:
+        if bool(get_param(config, "dead_farm.optimize_manual_lists")) and page is not None:
+            from travian.modules.manual_farm_optimizer import (
+                apply_manual_optimization_plan,
+                build_manual_optimization_plan,
+                ingest_manual_slot_raids,
+            )
+
+            m_lists = (after.get("farm_lists") if "after" in locals() and isinstance(after, dict) else None) or live_farm_lists or []
+            m_slots = (after.get("slots") if "after" in locals() and isinstance(after, dict) else None) or live_slots or []
+            # Build coord -> snapshot & target lookups from SQLite
+            snap_by_coord: dict[tuple[int, int], dict[str, Any]] = {}
+            target_vid_by_coord: dict[tuple[int, int], int] = {}
+            try:
+                with db._connect() as _mconn:
+                    _ld = _mconn.execute(
+                        "SELECT MAX(snapshot_date) FROM village_snapshots WHERE server = ?",
+                        (server,),
+                    ).fetchone()[0]
+                    if _ld:
+                        for _sr in _mconn.execute(
+                            "SELECT village_id, x, y, tribe_id, player_id, player_name, alliance_id, alliance_name, population "
+                            "FROM village_snapshots WHERE server = ? AND snapshot_date = ?",
+                            (server, _ld),
+                        ):
+                            _xy = (int(_sr["x"]), int(_sr["y"]))
+                            snap_by_coord[_xy] = dict(_sr)
+                            target_vid_by_coord[_xy] = int(_sr["village_id"])
+            except Exception:
+                pass
+            tgt_by_coord = {(int(t["x"]), int(t["y"])): t for t in all_targets}
+            for _xy, _t in tgt_by_coord.items():
+                target_vid_by_coord.setdefault(_xy, int(_t["village_id"]))
+
+            # Ingest live manual slot lastRaid + zero-haul overviews into raid_history
+            m_ingested = ingest_manual_slot_raids(
+                page,
+                db,
+                server,
+                m_lists,
+                m_slots,
+                target_vid_by_coord=target_vid_by_coord,
+                now=ts,
+                fetch_zero_haul_overviews=not effective_dry_run,
+            )
+            # Load raid metrics for all manual target village IDs
+            m_tvids = set(target_vid_by_coord.values())
+            for _sl in m_slots:
+                if _sl.get("target_id"):
+                    m_tvids.add(int(_sl["target_id"]))
+            m_metrics = {
+                int(_tvid): db.get_raid_metrics(server, int(_tvid), window_hours=max(haul_window, 168.0), now=ts)
+                for _tvid in m_tvids
+                if _tvid > 0
+            }
+            v_tribes = {int(v.village_id): int(v.tribe) for v in villages_list}
+            v_pops = {int(v.village_id): float(v.population or 500.0) for v in villages_list}
+            # Supplement village tribes from saved patrol config if any manual village wasn't in raid_villages
+            _saved_v = (((config.get("automations") or {}).get("farm_list") or {}).get("patrol") or {}).get("villages") or {}
+            for _rk, _rv in _saved_v.items():
+                try:
+                    _rvid = int(_rk)
+                    if _rvid not in v_tribes and isinstance(_rv, dict) and _rv.get("tribe"):
+                        v_tribes[_rvid] = int(_rv["tribe"])
+                except (TypeError, ValueError):
+                    pass
+
+            m_plan = build_manual_optimization_plan(
+                m_lists,
+                m_slots,
+                village_tribes=v_tribes,
+                village_pops=v_pops,
+                snapshot_by_coord=snap_by_coord,
+                target_by_coord=tgt_by_coord,
+                raid_metrics_by_vid=m_metrics,
+                store=db,
+                server=server,
+                own_alliance_ids=own_alliance_ids,
+                own_player_ids=own_player_ids,
+            )
+            m_max_acts = int(get_param(config, "dead_farm.manual_max_actions_per_cycle") or 150)
+            manual_opt_summary = apply_manual_optimization_plan(
+                page,
+                m_plan,
+                farm_lists=m_lists,
+                slots=m_slots,
+                dry_run=effective_dry_run,
+                max_actions=m_max_acts,
+            )
+            manual_opt_summary["ingested_raids"] = m_ingested
+            print(
+                f"dead_farm: manual_opt lists={manual_opt_summary.get('lists_inspected', 0)} "
+                f"active={manual_opt_summary.get('active_rows_inspected', 0)} "
+                f"planned={manual_opt_summary.get('planned', 0)} "
+                f"deactivated={manual_opt_summary.get('deactivated', 0)} "
+                f"downsized={manual_opt_summary.get('downsized', 0)} "
+                f"upsized={manual_opt_summary.get('upsized', 0)} "
+                f"troops_saved={manual_opt_summary.get('troops_saved', 0)} "
+                f"by_reason={manual_opt_summary.get('by_reason', {})} "
+                f"errors={len(manual_opt_summary.get('errors') or [])}",
+                flush=True,
+            )
+    except Exception as _mexc:
+        print(f"dead_farm: manual_opt phase error {type(_mexc).__name__}: {_mexc}", flush=True)
+
     catapult_dispatches: list[dict[str, Any]] = []
     try:
         cata_enabled = bool(get_param(config, "dead_farm.catapult_enabled"))
@@ -2722,4 +2876,5 @@ def run_dead_farm_cycle(
         "sync_plans": sync_plans,
         "ui_sync_results": ui_sync_results,
         "catapult_dispatches": catapult_dispatches,
+        "manual_opt_summary": manual_opt_summary,
     }

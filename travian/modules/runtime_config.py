@@ -101,6 +101,8 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
     ParamSpec("dead_farm.catapult_cooldown_hours", "dead_farm", "float", ("params", "dead_farm", "catapult_cooldown_hours"), 24.0, "同目標投石車冷卻(小時)", 1.0, 168.0),
     ParamSpec("dead_farm.catapult_excluded_alliances", "dead_farm", "csv", ("params", "dead_farm", "catapult_excluded_alliances"), "", "禁止投石車聯盟(ASI/KOALA永遠禁止)"),
     ParamSpec("dead_farm.catapult_allowed_alliances", "dead_farm", "csv", ("params", "dead_farm", "catapult_allowed_alliances"), "", "允許投石車聯盟(空=非禁皆可)"),
+    ParamSpec("dead_farm.optimize_manual_lists", "dead_farm", "bool", ("params", "dead_farm", "optimize_manual_lists"), True, "既有手動羊單自動最佳化開關"),
+    ParamSpec("dead_farm.manual_max_actions_per_cycle", "dead_farm", "int", ("params", "dead_farm", "manual_max_actions_per_cycle"), 150, "手動羊單每輪最大調整數", 0, 500),
 )
 
 SPECS_BY_KEY: dict[str, ParamSpec] = {spec.key: spec for spec in PARAM_SPECS}
