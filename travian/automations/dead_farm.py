@@ -2351,7 +2351,7 @@ def run_dead_farm_cycle(
             }
             _zt_vid = {(int(t["x"]), int(t["y"])): int(t["village_id"]) for t in all_targets}
             for sl in live_slots or []:
-                if sl.get("x") is None or sl.get("y") is None or not sl.get("active"):
+                if sl.get("x") is None or sl.get("y") is None:
                     continue
                 lid = sl.get("list_id")
                 lname = str(sl.get("list_name") or (_zt_lname.get(int(lid), "") if lid is not None else "")).strip()
@@ -2364,10 +2364,13 @@ def run_dead_farm_cycle(
                 if tb is None:
                     continue
                 raids, booty = tb
+                # Locked rows are inactive, so loot evidence is read from inactive copies too.
                 if booty > 0:
                     _pos = sl.get("target_id") or _zt_vid.get((int(sl["x"]), int(sl["y"])))
                     if _pos:
                         live_booty_positive.add(int(_pos))
+                if not sl.get("active"):
+                    continue
                 if raids < ZERO_HAUL_LOCK_RAIDS or booty != 0:
                     continue
                 colour = _zt_sword(sl.get("raid_class")) or _zt_sword(sl.get("icon"))
