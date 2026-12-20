@@ -627,6 +627,31 @@ class InflightTroopsTests(unittest.TestCase):
         rules.prune_rules(state, now + 7028.0)
         self.assertEqual(state["clearing_waves"], {})
 
+    def test_clearing_waves_out_are_not_oasis_usable_for_plan_or_dead_farm_surplus(self):
+        # Live 09-3C shape: oasis rows of 1/1/1 plus long clearing waves still out.
+        rows = [
+            {"list_id": 1397, "x": i, "y": 1, "order": i, "active": True, "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 7.0}
+            for i in range(200)
+        ]
+        now = 10_000.0
+        state = rules.normalize_rules({})
+        for i, units in enumerate(({"t4": 874}, {"t4": 467}, {"t4": 1116}, {"t4": 579})):
+            rules.record_clearing_wave(state, "18818", f"1397:{i}|9", units, now, 20000.0)
+        self.assertEqual(rules.clearing_waves_inflight(state, "18818", now + 600.0), {"t4": 3036})
+        inflight = rules.village_inflight_troops(rows, state, "18818", 7, now + 600.0, gap=600)
+        self.assertEqual(inflight, {})
+        home = {"t4": 100, "t5": 2500, "t6": 2500}
+        plan = rules.plan_village(rows, 7, home, gap=600, inflight=inflight, state=state, now=now + 600.0)
+        without = rules.plan_village(rows, 7, home, gap=600, state=state, now=now + 600.0)
+        self.assertEqual(plan["total"], without["total"])
+        # Dead-farm surplus is capped by total_owned = plan_total, so troops away on clearing
+        # waves are not offered to probes either.
+        away = dict(plan["total"]); away["t4"] -= 3036
+        home_big = {"t4": 3000, "t5": 2500, "t6": 2500}
+        real = rules.dead_farm_surplus_budget(home_big, rows, tribe=7, total_owned=away)
+        fake = rules.dead_farm_surplus_budget(home_big, rows, tribe=7, total_owned=plan["total"])
+        self.assertLess(real.get("t4", 0), fake.get("t4", 0))
+
     def test_plan_village_inflight_prevents_close_spiral(self):
         # 2 active rows + 1 recently closed row (distance=7, trip=3600, out=6, need=7 each).
         # Village actually owns 21 of each unit: 14 on the 2 active rows (12 out, 2 home) + 6 still out from the closed row + 1 spare home = 3 at home.
@@ -643,9 +668,11 @@ class InflightTroopsTests(unittest.TestCase):
         state = rules.normalize_rules({"row_sent": {rules.row_key(rows[2]): 9900.0}})
         rules.record_clearing_wave(state, "17314", "1:3|1", {"t4": 5, "t6": 1}, 9900.0, 3600.0)
         inflight = rules.village_inflight_troops(rows, state, "17314", 7, 10_000.0, gap=600)
+        # Clearing waves stay out for hours and cannot serve the oasis cycle, so they are not counted.
+        self.assertEqual(inflight, {"t4": 6, "t5": 6, "t6": 6})
         with_inf = rules.plan_village(rows, 7, home, gap=600, inflight=inflight)
         self.assertEqual(with_inf["close"], [])
-        self.assertEqual(with_inf["total"]["t4"], 1 + 12 + 6 + 5)
+        self.assertEqual(with_inf["total"]["t4"], 1 + 12 + 6)
 
 
     def test_newly_opened_long_travel_rows_do_not_inflate_total_or_over_open(self):
@@ -698,9 +725,15 @@ class InflightTroopsTests(unittest.TestCase):
         t2 = now + 300.0
         inflight = rules.village_inflight_troops(rows, state, "17314", 7, t2, ts_level=20)
         second = rules.plan_village(rows, 7, home_after, ts_level=20, inflight=inflight, state=state, now=t2)
-        self.assertEqual(second["total"], true_total)
+        # Clearing waves (43 x t4:5, t6:1) are still out and are not oasis-usable, so the total
+        # drops by exactly those troops instead of being inflated back to true_total.
+        clearing = rules.clearing_waves_inflight(state, "17314", t2)
+        self.assertEqual(clearing, {"t4": 215, "t6": 43})
+        self.assertEqual(second["total"], {u: true_total[u] - clearing.get(u, 0) for u in true_total})
         self.assertEqual(second["open"], [])
-        self.assertEqual(second["close"], [])
+        # Only the tail of the newly opened long rows closes; steady oasis-1 rows stay open.
+        self.assertTrue(all(slot["list_id"] == 707 for slot in second["close"]))
+        self.assertLessEqual(len(second["close"]), 2)
 
     def test_cold_start_steady_state_rows_do_not_undercount_then_switch_to_actual_sends(self):
         # distance=7 => trip=3600s, out=6.
