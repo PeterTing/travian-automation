@@ -361,18 +361,33 @@ def surplus_rows_for_auto_dead(
 ) -> list:
     """Rows of an auto-dead-* batch on an oasis village that fit the surplus.
 
-    Surplus = home troops minus one staggered burst of every open oasis row of the village
-    (the same burst reserve clearing waves keep). Rows are taken smallest first while the
+    Surplus = home troops minus the steady-state oasis burst of the village
+    (20% of the largest oasis list's wave, as in steady_troop_need), plus the 10% buffer. Rows are taken smallest first while the
     remaining surplus covers them, so probe / tiered raids still go out without taking
     troops the oasis batches of this cycle need.
     """
-    from travian.modules.farm_rules import CLEAR_DEMAND_BUFFER, clear_demand
+    from travian.modules.farm_rules import CLEAR_DEMAND_BUFFER
     import math
 
     if not home:
         return []
-    demand = clear_demand(tribe, [r for r in oasis_rows if r.get("active")], [], None)
-    burst = demand.get("burst") or {}
+    # Keep the steady-state oasis burst (20% of the largest oasis list's wave, the same burst the
+    # troop plan uses for staggered oasis rows), not the 65% clearing burst: oasis rows are sent
+    # staggered across the cycle, and the clearing burst (~60 on 08) sat above 08's usual home
+    # t5 (~45-70), so every probe row of 21-50 troops was skipped (rows=0/9).
+    by_list: dict = {}
+    for slot in oasis_rows:
+        if not slot.get("active"):
+            continue
+        bag = by_list.setdefault(slot.get("list_id"), {})
+        for unit, value in (slot.get("troops") or {}).items():
+            value = int(value or 0)
+            if value > 0:
+                bag[unit] = bag.get(unit, 0) + value
+    burst: dict = {}
+    for bag in by_list.values():
+        for unit, wave in bag.items():
+            burst[unit] = max(burst.get(unit, 0), min(wave, max(10, math.ceil(wave * 0.20))))
     left = {
         unit: int(home.get(unit, 0) or 0) - math.ceil(int(burst.get(unit, 0) or 0) * CLEAR_DEMAND_BUFFER)
         for unit in set(home) | set(burst)

@@ -645,10 +645,33 @@ class TestAutoDeadSurplusOnOasisVillage(unittest.TestCase):
         oasis += [{"list_id": 707, "slot_id": 100 + i, "active": True, "x": i, "y": 2,
                    "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 14.0} for i in range(49)]
         rows = [{"slot_id": 1, "troops": {"t5": 50}}, {"slot_id": 2, "troops": {"t5": 8}}]
+        # Steady oasis burst for 08: 20% of 83 = 17, x1.10 -> 19 kept per unit.
         fit = surplus_rows_for_auto_dead(rows, {"t4": 150, "t5": 73, "t6": 42}, oasis)
-        self.assertEqual([r["slot_id"] for r in fit], [2])
+        self.assertEqual([r["slot_id"] for r in fit], [2])  # 73-19-8 = 46 < 50
+        fit = surplus_rows_for_auto_dead(rows, {"t4": 150, "t5": 80, "t6": 42}, oasis)
+        self.assertEqual([r["slot_id"] for r in fit], [2, 1])
         self.assertEqual(surplus_rows_for_auto_dead(rows, {}, oasis), [])
-        self.assertEqual(surplus_rows_for_auto_dead(rows, {"t5": 30}, oasis), [])
+        self.assertEqual(surplus_rows_for_auto_dead(rows, {"t5": 30}, oasis), [rows[1]])
+
+    def test_large_probe_rows_fit_08_usual_home_but_oasis_burst_is_kept(self):
+        from travian.modules.farm_send import surplus_rows_for_auto_dead
+        oasis = [{"list_id": 483, "slot_id": i, "active": True, "x": i, "y": 1,
+                  "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 14.0} for i in range(83)]
+        oasis += [{"list_id": 707, "slot_id": 100 + i, "active": True, "x": i, "y": 2,
+                   "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 14.0} for i in range(51)]
+        rows = [{"slot_id": 1, "troops": {"t5": 50}}, {"slot_id": 2, "troops": {"t5": 23}},
+                {"slot_id": 3, "troops": {"t5": 21}}, {"slot_id": 4, "troops": {"t5": 39}}]
+        # Usual 08 home t5 ~60: 21 and 23 go (smallest first), 39/50 wait.
+        fit = surplus_rows_for_auto_dead(rows, {"t4": 190, "t5": 60, "t6": 63}, oasis)
+        self.assertEqual([r["slot_id"] for r in fit], [3])  # 60-19-21 = 20 < 23
+        fit = surplus_rows_for_auto_dead(rows[1:], {"t4": 190, "t5": 60, "t6": 63}, oasis)
+        self.assertEqual([r["slot_id"] for r in fit], [3])
+        # A 50-troop probe row goes once home t5 reaches reserve + 50.
+        fit = surplus_rows_for_auto_dead(rows[:1], {"t4": 190, "t5": 70, "t6": 63}, oasis)
+        self.assertEqual([r["slot_id"] for r in fit], [1])
+        # Home at or below the oasis burst reserve: nothing goes.
+        self.assertEqual(surplus_rows_for_auto_dead(rows, {"t5": 19}, oasis), [])
+        self.assertEqual(surplus_rows_for_auto_dead(rows, {"t5": 38}, oasis), [])
 
 
 if __name__ == "__main__":
