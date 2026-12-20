@@ -701,14 +701,14 @@ def _delete_slot_from_managed_list_ui(
     _dismiss_context_menu(page)
     if not _ensure_farm_list_expanded(page, int(list_id)):
         if diag_log is not None and len(diag_log) < 3:
-            diag_log.append(f"del:not_expanded:{list_id}")
+            diag_log.append(f"del:not_expanded:{list_id}"); print(f"dead_farm: delete_diag {diag_log[-1]}", flush=True)
         return False
     row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
     if row.count() == 0:
         _scroll_slot_into_dom(page, int(list_id), slot_id)
     if row.count() == 0:
         if diag_log is not None and len(diag_log) < 3:
-            diag_log.append(f"del:row_missing:{list_id}:{slot_id}")
+            diag_log.append(f"del:row_missing:{list_id}:{slot_id}"); print(f"dead_farm: delete_diag {diag_log[-1]}", flush=True)
         return False
 
     del_sel = ".contextMenuWrapper button.entry.delete, .contextMenuWrapper button.entry.remove"
@@ -803,7 +803,7 @@ def _delete_slot_from_managed_list_ui(
             if diag_log is not None and len(diag_log) < 3:
                 try:
                     btns_info = page.evaluate("""() => [...document.querySelectorAll('.dialogWrapper button, .dialogV2 button, .dialog button')].map(b => b.className + ':' + (b.innerText || '').trim()).slice(0, 10)""")
-                    diag_log.append(f"del:no_dlg_del_btn:{btns_info}")
+                    diag_log.append(f"del:no_dlg_del_btn:{btns_info}"); print(f"dead_farm: delete_diag {diag_log[-1]}", flush=True)
                 except Exception:
                     diag_log.append("del:no_dlg_del_btn")
             _dismiss_open_dialogs(page)
@@ -820,7 +820,7 @@ def _delete_slot_from_managed_list_ui(
         if diag_log is not None and len(diag_log) < 3:
             try:
                 ctx_info = page.evaluate("""() => [...document.querySelectorAll('.contextMenuWrapper button')].map(b => b.className + ':' + (b.innerText || '').trim())""")
-                diag_log.append(f"del:no_ctx_btn:{ctx_info}")
+                diag_log.append(f"del:no_ctx_btn:{ctx_info}"); print(f"dead_farm: delete_diag {diag_log[-1]}", flush=True)
             except Exception:
                 diag_log.append("del:no_ctx_btn")
         _dismiss_context_menu(page)
@@ -847,7 +847,7 @@ def _delete_slot_from_managed_list_ui(
             return True
         page.wait_for_timeout(200)
     if diag_log is not None and len(diag_log) < 3:
-        diag_log.append(f"del:still_in_dom:{list_id}:{slot_id}")
+        diag_log.append(f"del:still_in_dom:{list_id}:{slot_id}"); print(f"dead_farm: delete_diag {diag_log[-1]}", flush=True)
     _dismiss_open_dialogs(page)
     return page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])').count() == 0
 
@@ -1043,6 +1043,7 @@ def apply_tiered_sync_plan(
 
     # 2. Apply slot actions (strictly capped and strictly guarded)
     applied = 0
+    consec_del_fail = 0
     started_at = time.monotonic()
     for act in sync_plan.actions:
         if applied >= max_actions:
@@ -1089,6 +1090,8 @@ def apply_tiered_sync_plan(
             except Exception as exc:
                 summary["errors"].append(f"add:{act.to_list}:{act.x}|{act.y}:{exc}")
         elif act.action == "delete":
+            if consec_del_fail >= 3:
+                continue
             lid = list_id_by_name.get(act.to_list)
             sid = slot_id_by_key.get((act.to_list, act.x, act.y))
             if lid is None or sid is None:
@@ -1099,12 +1102,13 @@ def apply_tiered_sync_plan(
                     open_farm_lists(page, fresh=True)
                     ok = _delete_slot_from_managed_list_ui(page, lid, sid, act.to_list, list_prefix=list_prefix, diag_log=summary.setdefault("diag", []))
                 if ok:
+                    consec_del_fail = 0
                     summary["deleted"] = int(summary.get("deleted", 0)) + 1
                     applied += 1
                     if store is not None and server and act.reason != "moved_or_duplicate_on_other_village":
                         store.update_target(server, act.village_id, farm_list_name=None, slot_active=0)
                 else:
-                    # Fallback: ensure row is at least deactivated if delete failed
+                    consec_del_fail += 1
                     deactivate_slot(page, lid, sid)
                     summary["errors"].append(f"delete:{act.to_list}:{act.x}|{act.y}:failed")
             except Exception as exc:
