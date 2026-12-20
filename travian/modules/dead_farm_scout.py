@@ -590,7 +590,11 @@ def apply_scout_report(
         "defender_summary_json": "{}",
         "last_scout_at": ts,
         "next_scout_after": None,
-        "fail_reason": None,
+        "fail_reason": (
+            target.get("fail_reason")
+            if str(target.get("fail_reason") or "").startswith("zero_haul_cranny")
+            else None
+        ),
         "slot_active": preserved_active,
         "farm_list_name": preserved_list,
         "updated_at": ts,

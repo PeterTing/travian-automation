@@ -37,6 +37,8 @@ name = "dead_farm"
 
 # Light probe wave for auto-dead-probe targets not yet proven by a green raid with loot.
 PROBE_UNPROVEN_MAX_TROOPS = 10
+# Consecutive green raids with haul 0 (carry > 0) before a probe target is parked as zero_haul_cranny.
+ZERO_HAUL_LOCK_RAIDS = 2
 DEFAULT_DB_PATH = Path("data/dead_farms.sqlite3")
 
 
@@ -1576,6 +1578,7 @@ def run_dead_farm_cycle(
     # not ingested yet). Without this the target stayed scouted_ready/probe and surplus rebalance
     # re-opened it every cycle (live -20|97, raid_history id=357 red at 17:38, re-raided 19:19).
     sword_locked: dict[int, str] = {}
+    zero_haul_locked: set[int] = set()
     raid_summary: dict[int, dict] = {}
     try:
         from travian.modules.patrol import sword_color as _sword_color
@@ -1657,6 +1660,58 @@ def run_dead_farm_cycle(
             )
     except Exception as exc:
         print(f"dead_farm: sword lockout skipped {type(exc).__name__}: {exc}", flush=True)
+
+    # 2e. Repeated zero-haul green raids: the target is protected (e.g. Gaul Cranny holds the
+    # resources: live Jeanette -24|69 returned 0/3000 on 3 green raids with 9,200 scouted).
+    # Probe sizing used the scout estimate, so such rows kept sending empty waves. After
+    # ZERO_HAUL_LOCK_RAIDS consecutive green raids with haul 0 (carry > 0), park the target in
+    # auto-dead-failed (inactive) with fail_reason=zero_haul_cranny for a cooldown, then allow a
+    # fresh probe.
+    try:
+        zero_notes = []
+        cooldown_s = float(get_param(config, "dead_farm.rescout_cooldown_hours")) * 3600.0
+        for t in all_targets:
+            tvid = int(t["village_id"])
+            if tvid in sword_locked:
+                continue
+            item = raid_summary.get(tvid) or {}
+            reason = str(t.get("fail_reason") or "")
+            if reason.startswith("zero_haul_cranny"):
+                # fail_reason keeps the cooldown end ("zero_haul_cranny:<until>") because the
+                # scout flow reuses next_scout_after for in-flight scout deadlines.
+                try:
+                    until = float(reason.split(":", 1)[1])
+                except (IndexError, ValueError):
+                    until = None
+                if t.get("state") == STATE_SCOUT_FAILED_INACTIVE and until is not None and float(ts) < until:
+                    zero_haul_locked.add(tvid)
+                    continue
+                # Cooldown over (or the scout flow already moved it on): only lock again when a
+                # raid recorded after the cooldown ended was itself a zero-haul green raid.
+                last_at = item.get("last_raid_at")
+                if until is None or last_at is None or float(last_at) <= until:
+                    continue
+            if int(item.get("trailing_green_zero") or 0) >= ZERO_HAUL_LOCK_RAIDS:
+                zero_haul_locked.add(tvid)
+                zero_notes.append(f"{t['x']}|{t['y']}:{item.get('trailing_green_zero')}")
+                db.update_target(
+                    server,
+                    tvid,
+                    state=STATE_SCOUT_FAILED_INACTIVE,
+                    farm_list_name=failed_list_name,
+                    slot_active=0,
+                    fail_reason=f"zero_haul_cranny:{float(ts) + cooldown_s:.0f}",
+                    next_scout_after=float(ts) + cooldown_s,
+                    updated_at=ts,
+                )
+        if zero_haul_locked:
+            all_targets = db.list_targets(server)
+            print(
+                f"dead_farm: zero-haul lockout locked={len(zero_haul_locked)} new=" + " ".join(zero_notes[:30]),
+                flush=True,
+            )
+    except Exception as exc:
+        print(f"dead_farm: zero-haul lockout skipped {type(exc).__name__}: {exc}", flush=True)
 
     # 3. Per-village probe-first & efficiency-tiered allocation + diff plans
     metrics_by_vid = {
@@ -2339,12 +2394,13 @@ def run_dead_farm_cycle(
                 }
             # Sword-locked targets: switch off every active managed probe/tier row on ANY village
             # (a target can sit on its old village after a rebalance), so no village keeps raiding it.
-            if sword_locked:
+            if sword_locked or zero_haul_locked:
                 from travian.modules.farm_list import deactivate_slot as _lock_deactivate
                 from travian.modules.patrol import _goto as _lock_goto
 
+                locked_ids = set(sword_locked) | set(zero_haul_locked)
                 locked_coords = {
-                    (int(t["x"]), int(t["y"])) for t in all_targets if int(t["village_id"]) in sword_locked
+                    (int(t["x"]), int(t["y"])) for t in all_targets if int(t["village_id"]) in locked_ids
                 }
                 locked_closed = []
                 waiting_lists = {pending_list_name.lower(), failed_list_name.lower()}

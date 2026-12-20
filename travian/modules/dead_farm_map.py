@@ -1259,9 +1259,17 @@ class DeadFarmStore:
         for r in rows:
             vid = int(r["village_id"])
             sword = str(r["sword_color"] or "").lower()
-            item = out.setdefault(vid, {"latest_sword": None, "confirmed_green_haul": False, "raids": 0})
+            item = out.setdefault(
+                vid,
+                {"latest_sword": None, "confirmed_green_haul": False, "raids": 0, "trailing_green_zero": 0, "last_raid_at": None},
+            )
             item["latest_sword"] = sword
+            item["last_raid_at"] = float(r["raided_at"] or 0)
             item["raids"] += 1
+            if sword == "green" and int(r["haul_total"] or 0) == 0 and int(r["carry_capacity"] or 0) > 0:
+                item["trailing_green_zero"] += 1
+            else:
+                item["trailing_green_zero"] = 0
             if sword == "green" and int(r["haul_total"] or 0) > 0:
                 item["confirmed_green_haul"] = True
         return out
