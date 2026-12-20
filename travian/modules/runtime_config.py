@@ -47,7 +47,7 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
     ParamSpec("farm.send_earliest_sec", "farm", "int", ("params", "farm", "send_earliest_sec"), 600, "每列最早送出間隔(秒)", 300, 900),
     ParamSpec("farm.send_latest_sec", "farm", "int", ("params", "farm", "send_latest_sec"), 640, "每列目標最晚送出(秒)", 300, 900),
     ParamSpec("farm.send_hard_sec", "farm", "int", ("params", "farm", "send_hard_sec"), 650, "每列強制送出上限(秒)", 300, 900),
-    ParamSpec("farm.reopen_headroom", "farm", "float", ("params", "farm", "reopen_headroom"), 0.005, "開列預留比例", 0.0, 0.5),
+    ParamSpec("farm.reopen_headroom", "farm", "float", ("params", "farm", "reopen_headroom"), 0.015, "開列預留比例", 0.0, 0.5),
     ParamSpec("farm.clear_steady_margin", "farm", "float", ("params", "farm", "clear_steady_margin"), 0.0, "清兵穩態保留比例", 0.0, 0.5),
     ParamSpec("farm.stage2_max_loss_rate", "farm", "float", ("params", "farm", "stage2_max_loss_rate"), 0.30, "綠洲第二波最大損失率", 0.01, 0.49),
     # --- Patrol / Clearing ---

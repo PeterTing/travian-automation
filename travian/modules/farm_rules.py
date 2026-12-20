@@ -39,7 +39,7 @@ GRACE_SLACK_SECONDS = 90
 # The follow-up wave must land at least this long after the clearing wave.
 FOLLOW_MARGIN_SECONDS = 30
 GRACE_MAX_SECONDS = 3 * 3600
-REOPEN_HEADROOM = 0.005
+REOPEN_HEADROOM = 0.010
 PLAN_INTERVAL_SECONDS = 20 * 60
 NOTE_KEEP_SECONDS = 7 * 24 * 3600
 ROW_SENDS_KEEP_SECONDS = 6 * 3600
@@ -439,7 +439,7 @@ def steady_troop_need(
     for key, disc in discrete.items():
         max_list = max((bag.get(key, 0) for bag in by_list.values()), default=0)
         # Rows are sent staggered across [600, 640]s rather than as one 100-row simultaneous burst.
-        burst = min(max_list, max(10, math.ceil(max_list * 0.08)))
+        burst = min(max_list, max(10, math.ceil(max_list * 0.20)))
         cont = math.ceil(exact.get(key, 0.0)) + burst
         out[key] = min(disc, cont)
     return out
