@@ -592,46 +592,117 @@ def _edit_manual_slot_troops_ui(
     *,
     unit: str,
     troops: int,
-) -> bool:
-    """In-place edit of a manual farm-list slot's troop count (never deletes the slot)."""
+    diag_log: list[str] | None = None,
+) -> tuple[bool, str]:
+    """In-place edit of a manual farm-list slot's troop count (never deletes the slot).
+
+    Returns (ok, fail_reason).
+    """
     from travian.automations.dead_farm import _dismiss_open_dialogs
-    from travian.modules.farm_list import _ensure_farm_list_expanded
+    from travian.modules.farm_list import _dismiss_context_menu, _ensure_farm_list_expanded
     from travian.modules.patrol import _click_locator, _set_input
 
     _dismiss_open_dialogs(page)
+    _dismiss_context_menu(page)
     if not _ensure_farm_list_expanded(page, int(list_id)):
-        return False
+        return False, "not_expanded"
     row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
     if row.count() == 0:
-        return False
+        return False, "row_missing"
     menu = row.first.locator("td.openContextMenu a")
     if menu.count() == 0:
-        return False
-    menu.first.click(force=True)
+        return False, "no_menu"
+    try:
+        menu.first.scroll_into_view_if_needed(timeout=2_000)
+        menu.first.click(timeout=5_000, force=True)
+    except Exception as exc:
+        return False, f"menu_click:{type(exc).__name__}"
     page.wait_for_timeout(350)
     edit_btn = page.locator(".contextMenuWrapper button.entry.edit")
     if edit_btn.count() == 0:
-        _dismiss_open_dialogs(page)
-        return False
-    edit_btn.first.click(force=True)
-    page.wait_for_timeout(700)
+        _dismiss_context_menu(page)
+        return False, "no_edit_btn"
     try:
-        dlg = page.locator(".dialogWrapper, .dialogV2, .dialog").first
-        unit_inp = dlg.locator(f'input[name="{unit}"], input[name="troops[{unit}]"]')
-        if unit_inp.count() == 0:
+        edit_btn.first.click(timeout=5_000, force=True)
+    except Exception as exc:
+        _dismiss_context_menu(page)
+        return False, f"edit_click:{type(exc).__name__}"
+    page.wait_for_timeout(650)
+    try:
+        dlg = page.locator(".dialogWrapper, .dialogV2, .dialog").last
+        if dlg.count() == 0:
+            return False, "no_dialog"
+        unit_num = "".join(ch for ch in str(unit) if ch.isdigit()) or "1"
+
+        def _find_unit_input(u_key: str):
+            u_num = "".join(ch for ch in str(u_key) if ch.isdigit())
+            sels = [
+                f'input[name="{u_key}"]',
+                f'input[name="troops[{u_key}]"]',
+                f'input[name="troops[{u_num}]"]',
+                f'input[name="t[{u_num}]"]',
+                f'input[id="{u_key}"]',
+                f'input[data-unit="{u_key}"]',
+                f'input[data-unit="{u_num}"]',
+            ]
+            for sel in sels:
+                loc = dlg.locator(sel)
+                if loc.count() > 0:
+                    return loc.first
+            return None
+
+        target_inp = _find_unit_input(unit)
+        if target_inp is None:
+            # Fallback: inspect visible troop inputs inside dialog in order (t1..t6)
+            # Many Travian T4.6 edit-slot modals render 6-10 troop <input>s inside .troops/.troopWrapper
+            troop_inps = dlg.locator('.troopWrapper input[type="text"], .troopWrapper input[type="number"], .troops input[type="text"], .troops input[type="number"], .unitWrapper input')
+            idx = int(unit_num) - 1
+            if troop_inps.count() > idx >= 0:
+                target_inp = troop_inps.nth(idx)
+                for i in range(min(troop_inps.count(), 6)):
+                    _set_input(troop_inps.nth(i), str(max(1, int(troops))) if i == idx else "0")
+            else:
+                if diag_log is not None and len(diag_log) < 3:
+                    try:
+                        info = dlg.evaluate(
+                            """(el) => ({
+                                inputs: [...el.querySelectorAll('input')].map(i => ({name: i.name, id: i.id, type: i.type, cls: i.className, val: i.value})).slice(0, 15),
+                                buttons: [...el.querySelectorAll('button')].map(b => ({type: b.type, cls: b.className, txt: (b.innerText||'').trim().slice(0,20)})).slice(0, 10)
+                            })"""
+                        )
+                        diag_log.append(f"no_unit_inp({unit}): {info}")
+                    except Exception:
+                        pass
+                _dismiss_open_dialogs(page)
+                return False, f"no_unit_inp:{unit}"
+        else:
+            for k in _RAID_UNIT_KEYS:
+                inp = _find_unit_input(k)
+                if inp is not None:
+                    _set_input(inp, str(max(1, int(troops))) if k == unit else "0")
+
+        save_btn = dlg.locator(
+            'button[type="submit"].save, button.save, button.green[type="submit"], '
+            'button.green.textButtonV1:not(.delete), button.green.textButtonV2:not(.delete), '
+            'button[type="submit"]:not(.delete)'
+        )
+        if save_btn.count() == 0:
+            if diag_log is not None and len(diag_log) < 3:
+                try:
+                    btns = dlg.evaluate(
+                        """(el) => [...el.querySelectorAll('button')].map(b => ({type: b.type, cls: b.className, txt: (b.innerText||'').trim().slice(0,20)}))"""
+                    )
+                    diag_log.append(f"no_save_btn: {btns}")
+                except Exception:
+                    pass
             _dismiss_open_dialogs(page)
-            return False
-        for k in _RAID_UNIT_KEYS:
-            inp = dlg.locator(f'input[name="{k}"], input[name="troops[{k}]"]')
-            if inp.count() > 0:
-                _set_input(inp.first, str(max(1, int(troops))) if k == unit else "0")
-        save_btn = dlg.locator('button[type="submit"].save, button.save, button.green[type="submit"]')
-        if save_btn.count() > 0 and _click_locator(save_btn.first):
-            page.wait_for_timeout(700)
+            return False, "no_save_btn"
+        if _click_locator(save_btn.first):
+            page.wait_for_timeout(550)
             _dismiss_open_dialogs(page)
-            return True
+            return True, ""
         _dismiss_open_dialogs(page)
-        return False
+        return False, "save_click_failed"
     finally:
         _dismiss_open_dialogs(page)
 
@@ -658,6 +729,7 @@ def apply_manual_optimization_plan(
         "troops_saved": 0,
         "by_reason": {},
         "errors": [],
+        "diag": [],
     }
     if dry_run or page is None or not plan.actions:
         return summary
@@ -679,6 +751,7 @@ def apply_manual_optimization_plan(
 
     open_farm_lists(page, fresh=True)
     applied = 0
+    consec_edit_fail = 0
     for act in plan.actions:
         if applied >= max_actions:
             break
@@ -698,23 +771,29 @@ def apply_manual_optimization_plan(
                 else:
                     summary["errors"].append(f"deactivate:{act.list_name}:{act.x}|{act.y}:failed")
             elif act.action == "update_troops" and act.unit and act.to_troops > 0:
-                ok = _edit_manual_slot_troops_ui(
+                if consec_edit_fail >= 5:
+                    summary["errors"].append("edit:circuit_breaker_tripped")
+                    break
+                ok, fail_why = _edit_manual_slot_troops_ui(
                     page,
                     int(act.list_id),
                     act.slot_id,
                     unit=str(act.unit),
                     troops=int(act.to_troops),
+                    diag_log=summary["diag"],
                 )
-                if not ok:
+                if not ok and fail_why in ("not_expanded", "row_missing"):
                     open_farm_lists(page, fresh=True)
-                    ok = _edit_manual_slot_troops_ui(
+                    ok, fail_why = _edit_manual_slot_troops_ui(
                         page,
                         int(act.list_id),
                         act.slot_id,
                         unit=str(act.unit),
                         troops=int(act.to_troops),
+                        diag_log=summary["diag"],
                     )
                 if ok:
+                    consec_edit_fail = 0
                     delta = int(act.from_troops) - int(act.to_troops)
                     if delta > 0:
                         summary["downsized"] += 1
@@ -725,8 +804,11 @@ def apply_manual_optimization_plan(
                     summary["by_reason"][act.reason] = summary["by_reason"].get(act.reason, 0) + 1
                     applied += 1
                 else:
-                    summary["errors"].append(f"edit:{act.list_name}:{act.x}|{act.y}:failed")
+                    consec_edit_fail += 1
+                    summary["errors"].append(f"edit:{act.list_name}:{act.x}|{act.y}:{fail_why}")
         except Exception as exc:
             summary["errors"].append(f"{act.action}:{act.list_name}:{act.x}|{act.y}:{exc}")
 
+    if summary["diag"]:
+        print(f"dead_farm: manual_opt diag={summary['diag'][:2]}", flush=True)
     return summary
