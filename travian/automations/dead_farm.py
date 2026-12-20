@@ -850,27 +850,35 @@ def _delete_slot_from_managed_list_ui(
         }
         return null;
     }"""
-    for _ in range(8):
+    red_confirm_sel = (
+        ".dialogWrapper button.textButtonV2.red, .dialogV2 button.textButtonV2.red, "
+        ".dialog button.textButtonV2.red, [role=dialog] button.textButtonV2.red"
+    )
+    # Wait for confirmation dialog (or immediate slot removal) and click confirm reliably
+    for tick in range(18):
         if page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])').count() == 0:
             _dismiss_open_dialogs(page)
             return True
-        cbtn = page.evaluate_handle(find_confirm_js).as_element()
-        if cbtn is not None:
-            try:
-                cbtn.click(force=True)
-            except Exception:
+        if tick in (0, 2, 5, 9):
+            red_btn = page.locator(red_confirm_sel)
+            if red_btn.count() > 0:
                 try:
-                    cbtn.evaluate("el => el.click()")
+                    red_btn.last.click(timeout=2_000)
                 except Exception:
-                    pass
-            break
-        page.wait_for_timeout(200)
-
-    # Verify slot row disappears from DOM
-    for _ in range(15):
-        if page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])').count() == 0:
-            _dismiss_open_dialogs(page)
-            return True
+                    try:
+                        red_btn.last.evaluate("el => el.click()")
+                    except Exception:
+                        pass
+            else:
+                cbtn = page.evaluate_handle(find_confirm_js).as_element()
+                if cbtn is not None:
+                    try:
+                        cbtn.click()
+                    except Exception:
+                        try:
+                            cbtn.evaluate("el => el.click()")
+                        except Exception:
+                            pass
         page.wait_for_timeout(200)
     if diag_log is not None and len(diag_log) < 3:
         try:
@@ -2902,8 +2910,8 @@ def run_dead_farm_cycle(
                     after.get("slots") or [],
                     after_lists,
                     waiting_list_name=pending_list_name,
-                    max_deletes=250,
-                    max_seconds=180.0,
+                    max_deletes=350,
+                    max_seconds=300.0,
                 )
                 if clutter_res.get("deleted") or clutter_res.get("errors"):
                     print(
