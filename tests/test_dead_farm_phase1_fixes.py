@@ -59,7 +59,7 @@ class Phase1FixesTests(unittest.TestCase):
         rep2 = parse_scout_report_html(BATTLE_SINGLE_NON_SCOUT_HTML, report_id="r_t6")
         self.assertEqual(rep2.scout_type, SCOUT_MODE_NON_SCOUT)
 
-        self.store.upsert_targets(
+        self.store.upsert_candidates(
             self.server,
             [DeadFarmCandidate(
                 village_id=18851, field_id=2, x=-20, y=-7, tribe_id=1, village_name="JLT15",
@@ -75,7 +75,7 @@ class Phase1FixesTests(unittest.TestCase):
         self.assertIsNone(t["residence_level"])
 
     def test_steady_haul_shrinks_immediately_when_target_drained(self):
-        self.store.upsert_targets(
+        self.store.upsert_candidates(
             self.server,
             [DeadFarmCandidate(
                 village_id=10330, field_id=3, x=116, y=-46, tribe_id=1, village_name="Drained",

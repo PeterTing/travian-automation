@@ -188,7 +188,7 @@ class CatapultExecutionAndReportTests(unittest.TestCase):
         self.assertEqual(res2["error"], "catapult_must_be_normal_attack")
 
     def test_parse_and_apply_catapult_reports_zh_and_en(self):
-        self.store.upsert_targets(
+        self.store.upsert_candidates(
             self.server,
             [DeadFarmCandidate(
                 village_id=16420, field_id=1, x=5, y=66, tribe_id=1, village_name="Gold",
