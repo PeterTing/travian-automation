@@ -1126,13 +1126,17 @@ def village_inflight_troops(
     artifact: float = 1.0,
     ts_level=0,
 ) -> dict[str, int]:
-    """Combined in-flight troops not covered by active oasis rows: recently closed rows + clearing waves."""
-    out = closed_rows_inflight(
+    """In-flight troops not covered by active oasis rows: waves of recently closed oasis rows.
+
+    Clearing waves are deliberately not counted. They stay away for hours (live 09-3C: 4 waves,
+    3036 t4, out 13:52-20:10) and cannot serve the ~10-minute oasis cycle. Counting them made
+    plan_total t4 ~5431 while only ~2395 t4 could serve the oasis rows, so the plan kept 214 rows,
+    the game refused sends, and the refusal handler closed rows from the tail. The same plan_total
+    feeds the dead-farm surplus budget, so probes could spend oasis t4 as well.
+    """
+    return closed_rows_inflight(
         rows, state, tribe, now, gap=gap, world_speed=world_speed, artifact=artifact, ts_level=ts_level
     )
-    for unit, value in clearing_waves_inflight(state, village_key, now).items():
-        out[unit] = out.get(unit, 0) + value
-    return out
 
 
 def substitute_fits(
