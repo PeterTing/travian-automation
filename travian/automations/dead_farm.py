@@ -676,6 +676,12 @@ def _update_slot_troops_ui(
         _dismiss_open_dialogs(page)
 
 
+CLUTTER_CLEANUP_MAX_DELETES = 20
+CLUTTER_CLEANUP_MAX_SECONDS = 45.0
+SYNC_DELETE_MAX_ACTIONS_PER_VILLAGE = 10
+SYNC_DELETE_MAX_SECONDS_PER_VILLAGE = 25.0
+
+
 def _delete_slot_from_managed_list_ui(
     page,
     list_id: int,
@@ -2796,235 +2802,53 @@ def run_dead_farm_cycle(
         print(f"dead_farm: player_pause pre-sync skipped {type(_pp_exc).__name__}: {_pp_exc}", flush=True)
 
     player_pause_blocked_sync: list[str] = []
-    # 4. Apply tiered sync plans to bot-managed auto-dead-* lists (never touches non-auto-dead-* lists).
-    # Pass 4a: execute all deactivate actions across all villages FIRST so moved/duplicate rows
-    # are deactivated on the old village before being added on the new village.
-    ui_sync_results: dict[int, dict[str, Any]] = {}
-    if page is not None and not effective_dry_run:
-        from travian.modules.dead_farm_sync import TieredSyncPlan as _TieredSyncPlan
+    # 4c. Player-wide troop pause: switch off every active row of every village owned by a
+    # troop-locked player across all non-oasis lists (auto-dead-* and manual), and send one
+    # Telegram alert per incident.
+    player_pause_summary: dict[str, Any] = {"skipped": True}
+    try:
+        from travian.modules.dead_farm_player_pause import run_player_troop_pause
 
-        for vid, splan in sync_plans.items():
-            deact_actions = [a for a in splan.actions if a.action in ("deactivate", "delete")]
-            if not deact_actions:
-                continue
-            dres = apply_tiered_sync_plan(
-                page,
-                vid,
-                _TieredSyncPlan(lists_to_create=[], actions=deact_actions),
-                farm_lists=live_farm_lists,
-                slots=live_slots,
-                global_existing_coords=all_existing_coords,
-                dry_run=effective_dry_run,
-                max_actions=80,
-                store=db,
-                server=server,
-            )
-            ui_sync_results[vid] = dres
+        def _pp_reload_live():
+            _lv = load_live_dead_farm_context(page, config, db, server)
+            return _lv.get("farm_lists") or [], _lv.get("slots") or []
 
-        for vid, splan in sync_plans.items():
-            rest_actions = [a for a in splan.actions if a.action not in ("deactivate", "delete")]
-            if player_locked_coords:
-                from travian.modules.dead_farm_player_pause import filter_locked_sync_actions
+        _pp_lists = (after.get("farm_lists") if "after" in locals() and isinstance(after, dict) else None) or live_farm_lists
+        _pp_slots = (after.get("slots") if "after" in locals() and isinstance(after, dict) else None) or live_slots
+        player_pause_summary = run_player_troop_pause(
+            page,
+            db,
+            server,
+            farm_lists=_pp_lists,
+            slots=_pp_slots,
+            own_player_ids=own_player_ids,
+            dry_run=effective_dry_run or page is None,
+            now=ts,
+            reload_live=_pp_reload_live if page is not None else None,
+        )
+        player_pause_summary["blocked_sync"] = list(player_pause_blocked_sync)
+        print(
+            f"dead_farm: player_pause triggers={player_pause_summary.get('triggers', 0)} "
+            f"new_incidents={player_pause_summary.get('new_incidents', 0)} "
+            f"locked_players={player_pause_summary.get('locked_players', 0)} "
+            f"active_rows_found={player_pause_summary.get('active_rows_found', 0)} "
+            f"paused={player_pause_summary.get('paused', 0)} "
+            f"alerts_sent={player_pause_summary.get('alerts_sent', 0)} "
+            f"alert_errors={player_pause_summary.get('alert_errors', 0)} "
+            f"blocked_sync={len(player_pause_blocked_sync)} "
+            f"errors={len(player_pause_summary.get('errors') or [])}",
+            flush=True,
+        )
+        if player_pause_summary.get("paused_rows"):
+            print("dead_farm: player_pause paused " + " ".join(player_pause_summary["paused_rows"][:40]), flush=True)
+        if player_pause_blocked_sync:
+            print("dead_farm: player_pause blocked_sync " + " ".join(player_pause_blocked_sync[:20]), flush=True)
+        if player_pause_summary.get("errors"):
+            print(f"dead_farm: player_pause errors {player_pause_summary['errors'][:6]}", flush=True)
+    except Exception as _pp_exc:
+        print(f"dead_farm: player_pause phase error {type(_pp_exc).__name__}: {_pp_exc}", flush=True)
 
-                rest_actions, _pp_blocked = filter_locked_sync_actions(rest_actions, player_locked_coords)
-                player_pause_blocked_sync.extend(_pp_blocked)
-            if not splan.lists_to_create and not any(a.action != "noop" for a in rest_actions):
-                continue
-            rres = apply_tiered_sync_plan(
-                page,
-                vid,
-                _TieredSyncPlan(lists_to_create=splan.lists_to_create, actions=rest_actions),
-                farm_lists=live_farm_lists,
-                slots=live_slots,
-                global_existing_coords=(
-                    all_existing_coords
-                    - {
-                        c for c in rebalanced_coords
-                        if rebalanced_to.get(c) == vid
-                        and c not in external_coords
-                        and c not in managed_by_vid.get(vid, set())
-                    }
-                ),
-                dry_run=effective_dry_run,
-                max_actions=40,
-                store=db,
-                server=server,
-            )
-            prev = ui_sync_results.get(vid)
-            if prev:
-                prev["created_lists"] = list(prev.get("created_lists") or []) + list(rres.get("created_lists") or [])
-                prev["added"] = int(prev.get("added", 0)) + int(rres.get("added", 0))
-                prev["deactivated"] = int(prev.get("deactivated", 0)) + int(rres.get("deactivated", 0))
-                prev["deleted"] = int(prev.get("deleted", 0)) + int(rres.get("deleted", 0))
-                prev["updated"] = int(prev.get("updated", 0)) + int(rres.get("updated", 0))
-                prev["errors"] = list(prev.get("errors") or []) + list(rres.get("errors") or [])
-            else:
-                ui_sync_results[vid] = rres
 
-    # The sync above ran on the snapshot taken before the UI changes, so re-read the managed
-    # lists afterwards and write the final in-game list/active state back to SQLite.
-    if page is not None and not effective_dry_run:
-        try:
-            after = load_live_dead_farm_context(page, config, db, server)
-            after_lists = after.get("farm_lists") or []
-            after_names = {
-                int(fl["id"]): str(fl.get("name") or "").strip()
-                for fl in after_lists
-                if fl.get("id") is not None
-            }
-            after_vids = {
-                int(fl["id"]): int(fl["village_id"])
-                for fl in after_lists
-                if fl.get("id") is not None and fl.get("village_id") is not None
-            }
-            deduped = _dedupe_active_managed_slots(
-                page,
-                after.get("slots") or [],
-                after_lists,
-                canonical_owner=canonical_owner,
-                pending_list_name=pending_list_name,
-                failed_list_name=failed_list_name,
-            )
-            if deduped:
-                print(
-                    "dead_farm: post-sync dedupe deactivated "
-                    + " ".join(f"{ln}:{x}|{y}@{vid}" for vid, ln, x, y in deduped),
-                    flush=True,
-                )
-                after = load_live_dead_farm_context(page, config, db, server)
-                after_lists = after.get("farm_lists") or []
-                after_names = {
-                    int(fl["id"]): str(fl.get("name") or "").strip()
-                    for fl in after_lists
-                    if fl.get("id") is not None
-                }
-                after_vids = {
-                    int(fl["id"]): int(fl["village_id"])
-                    for fl in after_lists
-                    if fl.get("id") is not None and fl.get("village_id") is not None
-                }
-            # Clean up any leftover inactive clutter in active auto-dead-* lists & legacy failed/pending lists
-            try:
-                clutter_res = cleanup_managed_inactive_clutter(
-                    page,
-                    after.get("slots") or [],
-                    after_lists,
-                    waiting_list_name=pending_list_name,
-                    max_deletes=350,
-                    max_seconds=300.0,
-                )
-                if clutter_res.get("deleted") or clutter_res.get("errors"):
-                    print(
-                        f"dead_farm: clutter_cleanup deleted={clutter_res.get('deleted', 0)} "
-                        f"by_list={clutter_res.get('by_list', {})} errors={len(clutter_res.get('errors', []))} "
-                        f"diag={clutter_res.get('diag', [])[:3]}",
-                        flush=True,
-                    )
-                    after = load_live_dead_farm_context(page, config, db, server)
-                    after_lists = after.get("farm_lists") or []
-                    after_names = {
-                        int(fl["id"]): str(fl.get("name") or "").strip()
-                        for fl in after_lists
-                        if fl.get("id") is not None
-                    }
-                    after_vids = {
-                        int(fl["id"]): int(fl["village_id"])
-                        for fl in after_lists
-                        if fl.get("id") is not None and fl.get("village_id") is not None
-                    }
-            except Exception as _cexc:
-                print(f"dead_farm: clutter_cleanup skipped {type(_cexc).__name__}: {_cexc}", flush=True)
-
-            # Sword-locked targets: switch off every active managed probe/tier row on ANY village
-            # (a target can sit on its old village after a rebalance), so no village keeps raiding it.
-            persisted_locked_ids = {
-                int(t["village_id"])
-                for t in all_targets
-                if str(t.get("state") or "") == STATE_SCOUT_FAILED_INACTIVE
-                or str(t.get("fail_reason") or "").startswith(
-                    ("zero_haul_cranny:", "raid_red_sword", "raid_yellow_sword")
-                )
-            }
-            locked_ids = set(sword_locked) | set(zero_haul_locked) | persisted_locked_ids
-            if locked_ids:
-                from travian.modules.farm_list import (
-                    deactivate_slot as _lock_deactivate,
-                    open_farm_lists as _lock_open_lists,
-                )
-
-                locked_coords = {
-                    (int(t["x"]), int(t["y"])) for t in all_targets if int(t["village_id"]) in locked_ids
-                }
-                locked_closed = []
-                waiting_lists = {pending_list_name.lower(), failed_list_name.lower()}
-                lock_candidates = [
-                    sl
-                    for sl in (after.get("slots") or [])
-                    if sl.get("x") is not None
-                    and sl.get("y") is not None
-                    and sl.get("list_id") is not None
-                    and sl.get("slot_id") is not None
-                    and sl.get("active")
-                    and (int(sl["x"]), int(sl["y"])) in locked_coords
-                    and is_managed_dead_farm_list(str(sl.get("list_name") or after_names.get(int(sl["list_id"]), "")).strip())
-                    and str(sl.get("list_name") or after_names.get(int(sl["list_id"]), "")).strip().lower() not in waiting_lists
-                ]
-                if lock_candidates:
-                    try:
-                        # load_live_dead_farm_context leaves the browser on a village troops page;
-                        # navigate back to the farm-list page before switching off locked rows.
-                        _lock_open_lists(page, fresh=True)
-                    except Exception as exc:
-                        print(f"dead_farm: lockout open_farm_lists failed: {type(exc).__name__}", flush=True)
-                for sl in lock_candidates:
-                    xy = (int(sl["x"]), int(sl["y"]))
-                    lid = int(sl["list_id"])
-                    lname = str(sl.get("list_name") or after_names.get(lid, "")).strip()
-                    try:
-                        ok = _lock_deactivate(page, lid, sl["slot_id"])
-                        if not ok:
-                            _lock_open_lists(page, fresh=True)
-                            ok = _lock_deactivate(page, lid, sl["slot_id"])
-                        if ok:
-                            sl["active"] = False
-                            locked_closed.append(f"{lname}:{xy[0]}|{xy[1]}")
-                        else:
-                            from travian.modules.farm_list import LAST_CLOSE_FAIL as _lcf
-                            print(f"dead_farm: lockout close failed {lname} {xy[0]}|{xy[1]}: {_lcf}", flush=True)
-                    except Exception as exc:
-                        print(f"dead_farm: sword lockout close failed {lname} {xy[0]}|{xy[1]}: {type(exc).__name__}", flush=True)
-                if locked_closed:
-                    print("dead_farm: sword lockout closed " + " ".join(locked_closed), flush=True)
-                    after = load_live_dead_farm_context(page, config, db, server)
-                    after_lists = after.get("farm_lists") or []
-                    after_names = {
-                        int(fl["id"]): str(fl.get("name") or "").strip()
-                        for fl in after_lists
-                        if fl.get("id") is not None
-                    }
-                    after_vids = {
-                        int(fl["id"]): int(fl["village_id"])
-                        for fl in after_lists
-                        if fl.get("id") is not None and fl.get("village_id") is not None
-                    }
-            _LIVE_SYNC_SEEN.clear()
-            for sl in after.get("slots") or []:
-                if sl.get("x") is None or sl.get("y") is None or sl.get("list_id") is None:
-                    continue
-                lid = int(sl["list_id"])
-                lname = str(sl.get("list_name") or after_names.get(lid, "")).strip()
-                if not is_managed_dead_farm_list(lname):
-                    continue
-                svid = sl.get("village_id") if sl.get("village_id") is not None else after_vids.get(lid)
-                tvid = _vid_by_xy.get((int(sl["x"]), int(sl["y"])))
-                if svid is None or tvid is None:
-                    continue
-                _sync_live_slot_state(db, server, tvid, lname, bool(sl.get("active")), pending_list_name, failed_list_name)
-        except Exception as exc:
-            print(f"dead_farm: post-sync live reread failed: {type(exc).__name__}", flush=True)
-
-    # 5. Catapult demolition of Residence / Palace / Command Center on verified defender-free
-    #    non-ASI, non-KOALA dead farms (strictly Normal Attack c=3, never Raid c=4).
     # 4b. Existing manual non-oasis farm-list optimization (ASI guard, sword lockout,
     # cross-list dedupe, zero-haul/cranny lockout, dynamic troop downsizing & gentle upsizing).
     manual_opt_summary: dict[str, Any] = {"skipped": True}
@@ -3115,7 +2939,8 @@ def run_dead_farm_cycle(
                 farm_lists=m_lists,
                 slots=m_slots,
                 dry_run=effective_dry_run,
-                max_actions=m_max_acts,
+                max_actions=min(m_max_acts, 40),
+                max_seconds=60.0,
             )
             manual_opt_summary["ingested_raids"] = m_ingested
             print(
@@ -3143,52 +2968,242 @@ def run_dead_farm_cycle(
     except Exception as _mexc:
         print(f"dead_farm: manual_opt phase error {type(_mexc).__name__}: {_mexc}", flush=True)
 
-    # 4c. Player-wide troop pause: switch off every active row of every village owned by a
-    # troop-locked player across all non-oasis lists (auto-dead-* and manual), and send one
-    # Telegram alert per incident.
-    player_pause_summary: dict[str, Any] = {"skipped": True}
-    try:
-        from travian.modules.dead_farm_player_pause import run_player_troop_pause
 
-        def _pp_reload_live():
-            _lv = load_live_dead_farm_context(page, config, db, server)
-            return _lv.get("farm_lists") or [], _lv.get("slots") or []
+    if page is not None and not effective_dry_run and (
+        int(player_pause_summary.get("paused") or 0) > 0
+        or int(manual_opt_summary.get("deactivated") or 0) > 0
+    ):
+        try:
+            _post_safety = load_live_dead_farm_context(page, config, db, server)
+            live_farm_lists = _post_safety.get("farm_lists") or live_farm_lists
+            live_slots = _post_safety.get("slots") or live_slots
+        except Exception:
+            pass
 
-        _pp_lists = (after.get("farm_lists") if "after" in locals() and isinstance(after, dict) else None) or live_farm_lists
-        _pp_slots = (after.get("slots") if "after" in locals() and isinstance(after, dict) else None) or live_slots
-        player_pause_summary = run_player_troop_pause(
-            page,
-            db,
-            server,
-            farm_lists=_pp_lists,
-            slots=_pp_slots,
-            own_player_ids=own_player_ids,
-            dry_run=effective_dry_run or page is None,
-            now=ts,
-            reload_live=_pp_reload_live if page is not None else None,
-        )
-        player_pause_summary["blocked_sync"] = list(player_pause_blocked_sync)
-        print(
-            f"dead_farm: player_pause triggers={player_pause_summary.get('triggers', 0)} "
-            f"new_incidents={player_pause_summary.get('new_incidents', 0)} "
-            f"locked_players={player_pause_summary.get('locked_players', 0)} "
-            f"active_rows_found={player_pause_summary.get('active_rows_found', 0)} "
-            f"paused={player_pause_summary.get('paused', 0)} "
-            f"alerts_sent={player_pause_summary.get('alerts_sent', 0)} "
-            f"alert_errors={player_pause_summary.get('alert_errors', 0)} "
-            f"blocked_sync={len(player_pause_blocked_sync)} "
-            f"errors={len(player_pause_summary.get('errors') or [])}",
-            flush=True,
-        )
-        if player_pause_summary.get("paused_rows"):
-            print("dead_farm: player_pause paused " + " ".join(player_pause_summary["paused_rows"][:40]), flush=True)
-        if player_pause_blocked_sync:
-            print("dead_farm: player_pause blocked_sync " + " ".join(player_pause_blocked_sync[:20]), flush=True)
-        if player_pause_summary.get("errors"):
-            print(f"dead_farm: player_pause errors {player_pause_summary['errors'][:6]}", flush=True)
-    except Exception as _pp_exc:
-        print(f"dead_farm: player_pause phase error {type(_pp_exc).__name__}: {_pp_exc}", flush=True)
+    # 4. Apply tiered sync plans to bot-managed auto-dead-* lists (never touches non-auto-dead-* lists).
+    # Pass 4a: execute all deactivate actions across all villages FIRST so moved/duplicate rows
+    # are deactivated on the old village before being added on the new village.
+    ui_sync_results: dict[int, dict[str, Any]] = {}
+    if page is not None and not effective_dry_run:
+        from travian.modules.dead_farm_sync import TieredSyncPlan as _TieredSyncPlan
 
+        for vid, splan in sync_plans.items():
+            deact_actions = [a for a in splan.actions if a.action in ("deactivate", "delete")]
+            if not deact_actions:
+                continue
+            dres = apply_tiered_sync_plan(
+                page,
+                vid,
+                _TieredSyncPlan(lists_to_create=[], actions=deact_actions),
+                farm_lists=live_farm_lists,
+                slots=live_slots,
+                global_existing_coords=all_existing_coords,
+                dry_run=effective_dry_run,
+                max_actions=SYNC_DELETE_MAX_ACTIONS_PER_VILLAGE,
+                max_seconds=SYNC_DELETE_MAX_SECONDS_PER_VILLAGE,
+                store=db,
+                server=server,
+            )
+            ui_sync_results[vid] = dres
+
+        for vid, splan in sync_plans.items():
+            rest_actions = [a for a in splan.actions if a.action not in ("deactivate", "delete")]
+            if player_locked_coords:
+                from travian.modules.dead_farm_player_pause import filter_locked_sync_actions
+
+                rest_actions, _pp_blocked = filter_locked_sync_actions(rest_actions, player_locked_coords)
+                player_pause_blocked_sync.extend(_pp_blocked)
+            if not splan.lists_to_create and not any(a.action != "noop" for a in rest_actions):
+                continue
+            rres = apply_tiered_sync_plan(
+                page,
+                vid,
+                _TieredSyncPlan(lists_to_create=splan.lists_to_create, actions=rest_actions),
+                farm_lists=live_farm_lists,
+                slots=live_slots,
+                global_existing_coords=(
+                    all_existing_coords
+                    - {
+                        c for c in rebalanced_coords
+                        if rebalanced_to.get(c) == vid
+                        and c not in external_coords
+                        and c not in managed_by_vid.get(vid, set())
+                    }
+                ),
+                dry_run=effective_dry_run,
+                max_actions=25,
+                max_seconds=45.0,
+                store=db,
+                server=server,
+            )
+            prev = ui_sync_results.get(vid)
+            if prev:
+                prev["created_lists"] = list(prev.get("created_lists") or []) + list(rres.get("created_lists") or [])
+                prev["added"] = int(prev.get("added", 0)) + int(rres.get("added", 0))
+                prev["deactivated"] = int(prev.get("deactivated", 0)) + int(rres.get("deactivated", 0))
+                prev["deleted"] = int(prev.get("deleted", 0)) + int(rres.get("deleted", 0))
+                prev["updated"] = int(prev.get("updated", 0)) + int(rres.get("updated", 0))
+                prev["errors"] = list(prev.get("errors") or []) + list(rres.get("errors") or [])
+            else:
+                ui_sync_results[vid] = rres
+
+    # The sync above ran on the snapshot taken before the UI changes, so re-read the managed
+    # lists afterwards and write the final in-game list/active state back to SQLite.
+    if page is not None and not effective_dry_run:
+        try:
+            after = load_live_dead_farm_context(page, config, db, server)
+            after_lists = after.get("farm_lists") or []
+            after_names = {
+                int(fl["id"]): str(fl.get("name") or "").strip()
+                for fl in after_lists
+                if fl.get("id") is not None
+            }
+            after_vids = {
+                int(fl["id"]): int(fl["village_id"])
+                for fl in after_lists
+                if fl.get("id") is not None and fl.get("village_id") is not None
+            }
+            deduped = _dedupe_active_managed_slots(
+                page,
+                after.get("slots") or [],
+                after_lists,
+                canonical_owner=canonical_owner,
+                pending_list_name=pending_list_name,
+                failed_list_name=failed_list_name,
+            )
+            if deduped:
+                print(
+                    "dead_farm: post-sync dedupe deactivated "
+                    + " ".join(f"{ln}:{x}|{y}@{vid}" for vid, ln, x, y in deduped),
+                    flush=True,
+                )
+                after = load_live_dead_farm_context(page, config, db, server)
+                after_lists = after.get("farm_lists") or []
+                after_names = {
+                    int(fl["id"]): str(fl.get("name") or "").strip()
+                    for fl in after_lists
+                    if fl.get("id") is not None
+                }
+                after_vids = {
+                    int(fl["id"]): int(fl["village_id"])
+                    for fl in after_lists
+                    if fl.get("id") is not None and fl.get("village_id") is not None
+                }
+            # Sword-locked targets: switch off every active managed probe/tier row on ANY village
+            # (a target can sit on its old village after a rebalance), so no village keeps raiding it.
+            persisted_locked_ids = {
+                int(t["village_id"])
+                for t in all_targets
+                if str(t.get("state") or "") == STATE_SCOUT_FAILED_INACTIVE
+                or str(t.get("fail_reason") or "").startswith(
+                    ("zero_haul_cranny:", "raid_red_sword", "raid_yellow_sword")
+                )
+            }
+            locked_ids = set(sword_locked) | set(zero_haul_locked) | persisted_locked_ids
+            if locked_ids:
+                from travian.modules.farm_list import (
+                    deactivate_slot as _lock_deactivate,
+                    open_farm_lists as _lock_open_lists,
+                )
+
+                locked_coords = {
+                    (int(t["x"]), int(t["y"])) for t in all_targets if int(t["village_id"]) in locked_ids
+                }
+                locked_closed = []
+                waiting_lists = {pending_list_name.lower(), failed_list_name.lower()}
+                lock_candidates = [
+                    sl
+                    for sl in (after.get("slots") or [])
+                    if sl.get("x") is not None
+                    and sl.get("y") is not None
+                    and sl.get("list_id") is not None
+                    and sl.get("slot_id") is not None
+                    and sl.get("active")
+                    and (int(sl["x"]), int(sl["y"])) in locked_coords
+                    and is_managed_dead_farm_list(str(sl.get("list_name") or after_names.get(int(sl["list_id"]), "")).strip())
+                    and str(sl.get("list_name") or after_names.get(int(sl["list_id"]), "")).strip().lower() not in waiting_lists
+                ]
+                if lock_candidates:
+                    try:
+                        # load_live_dead_farm_context leaves the browser on a village troops page;
+                        # navigate back to the farm-list page before switching off locked rows.
+                        _lock_open_lists(page, fresh=True)
+                    except Exception as exc:
+                        print(f"dead_farm: lockout open_farm_lists failed: {type(exc).__name__}", flush=True)
+                for sl in lock_candidates:
+                    xy = (int(sl["x"]), int(sl["y"]))
+                    lid = int(sl["list_id"])
+                    lname = str(sl.get("list_name") or after_names.get(lid, "")).strip()
+                    try:
+                        ok = _lock_deactivate(page, lid, sl["slot_id"])
+                        if not ok:
+                            _lock_open_lists(page, fresh=True)
+                            ok = _lock_deactivate(page, lid, sl["slot_id"])
+                        if ok:
+                            sl["active"] = False
+                            locked_closed.append(f"{lname}:{xy[0]}|{xy[1]}")
+                        else:
+                            from travian.modules.farm_list import LAST_CLOSE_FAIL as _lcf
+                            print(f"dead_farm: lockout close failed {lname} {xy[0]}|{xy[1]}: {_lcf}", flush=True)
+                    except Exception as exc:
+                        print(f"dead_farm: sword lockout close failed {lname} {xy[0]}|{xy[1]}: {type(exc).__name__}", flush=True)
+                if locked_closed:
+                    print("dead_farm: sword lockout closed " + " ".join(locked_closed), flush=True)
+                    after = load_live_dead_farm_context(page, config, db, server)
+                    after_lists = after.get("farm_lists") or []
+                    after_names = {
+                        int(fl["id"]): str(fl.get("name") or "").strip()
+                        for fl in after_lists
+                        if fl.get("id") is not None
+                    }
+                    after_vids = {
+                        int(fl["id"]): int(fl["village_id"])
+                        for fl in after_lists
+                        if fl.get("id") is not None and fl.get("village_id") is not None
+                    }
+            _LIVE_SYNC_SEEN.clear()
+            for sl in after.get("slots") or []:
+                if sl.get("x") is None or sl.get("y") is None or sl.get("list_id") is None:
+                    continue
+                lid = int(sl["list_id"])
+                lname = str(sl.get("list_name") or after_names.get(lid, "")).strip()
+                if not is_managed_dead_farm_list(lname):
+                    continue
+                svid = sl.get("village_id") if sl.get("village_id") is not None else after_vids.get(lid)
+                tvid = _vid_by_xy.get((int(sl["x"]), int(sl["y"])))
+                if svid is None or tvid is None:
+                    continue
+                _sync_live_slot_state(db, server, tvid, lname, bool(sl.get("active")), pending_list_name, failed_list_name)
+        except Exception as exc:
+            print(f"dead_farm: post-sync live reread failed: {type(exc).__name__}", flush=True)
+
+
+    # 4d. Tightly-capped clutter cleanup LAST: drain legacy inactive rows from active auto-dead-*
+    # lists and legacy auto-dead-failed/pending without ever blocking player_pause, manual_opt, or oasis sends.
+    clutter_cleanup_summary: dict[str, Any] = {"deleted": 0, "by_list": {}, "errors": []}
+    if page is not None and not effective_dry_run:
+        try:
+            _cl_ctx = after if "after" in locals() and isinstance(after, dict) else load_live_dead_farm_context(page, config, db, server)
+            clutter_cleanup_summary = cleanup_managed_inactive_clutter(
+                page,
+                _cl_ctx.get("slots") or [],
+                _cl_ctx.get("farm_lists") or [],
+                waiting_list_name=pending_list_name,
+                max_deletes=CLUTTER_CLEANUP_MAX_DELETES,
+                max_seconds=CLUTTER_CLEANUP_MAX_SECONDS,
+            )
+            if clutter_cleanup_summary.get("deleted") or clutter_cleanup_summary.get("errors"):
+                print(
+                    f"dead_farm: clutter_cleanup deleted={clutter_cleanup_summary.get('deleted', 0)} "
+                    f"by_list={clutter_cleanup_summary.get('by_list', {})} "
+                    f"errors={len(clutter_cleanup_summary.get('errors', []))} "
+                    f"diag={clutter_cleanup_summary.get('diag', [])[:3]}",
+                    flush=True,
+                )
+        except Exception as _cexc:
+            print(f"dead_farm: clutter_cleanup skipped {type(_cexc).__name__}: {_cexc}", flush=True)
+
+    # 5. Catapult demolition of Residence / Palace / Command Center
     catapult_dispatches: list[dict[str, Any]] = []
     try:
         cata_enabled = bool(get_param(config, "dead_farm.catapult_enabled"))
