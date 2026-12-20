@@ -646,6 +646,9 @@ class TestAutoDeadSurplusOnOasisVillage(unittest.TestCase):
                    "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 14.0} for i in range(49)]
         rows = [{"slot_id": 1, "troops": {"t5": 50}}, {"slot_id": 2, "troops": {"t5": 8}}]
         fit = surplus_rows_for_auto_dead(rows, {"t4": 150, "t5": 73, "t6": 42}, oasis)
+        # 132 open oasis rows of t5 send as one batch: home t5 73 cannot spare any for probes.
+        self.assertEqual([r["slot_id"] for r in fit], [])
+        fit = surplus_rows_for_auto_dead(rows, {"t4": 150, "t5": 160, "t6": 42}, oasis)
         self.assertEqual([r["slot_id"] for r in fit], [2])
         self.assertEqual(surplus_rows_for_auto_dead(rows, {}, oasis), [])
         self.assertEqual(surplus_rows_for_auto_dead(rows, {"t5": 30}, oasis), [])

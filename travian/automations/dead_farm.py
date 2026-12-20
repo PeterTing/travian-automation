@@ -2460,9 +2460,14 @@ def run_dead_farm_cycle(
                     if sl.get("slot_id") is None:
                         continue
                     try:
+                        # The UI sync may have left the browser on another page; the row can only be
+                        # switched off from the farm-list page (live 20:1x: 4 zero-haul rows stayed on).
                         if _lock_deactivate(page, lid, sl["slot_id"]):
                             sl["active"] = False
                             locked_closed.append(f"{lname}:{xy[0]}|{xy[1]}")
+                        else:
+                            from travian.modules.farm_list import LAST_CLOSE_FAIL as _lcf
+                            print(f"dead_farm: lockout close failed {lname} {xy[0]}|{xy[1]}: {_lcf}", flush=True)
                     except Exception as exc:
                         print(f"dead_farm: sword lockout close failed {lname} {xy[0]}|{xy[1]}: {type(exc).__name__}", flush=True)
                 if locked_closed:

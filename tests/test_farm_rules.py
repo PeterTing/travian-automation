@@ -543,7 +543,8 @@ class ClearDemandReserve(unittest.TestCase):
         rows = self.oasis(40, {"t4": 2, "t5": 1, "t6": 1})
         farm = [{"list_id": 2, "x": 1, "y": 1, "active": True, "troops": {"t4": 100}, "distance": 30.0}]
         demand = rules.clear_demand(7, rows, farm, 4400)
-        self.assertEqual(demand["burst"]["t4"], math.ceil(40 * 2 * 0.65))
+        # The open oasis rows send as one batch, so the burst is every open row.
+        self.assertEqual(demand["burst"]["t4"], 40 * 2)
         self.assertGreater(demand["window"]["t4"], demand["burst"]["t4"])
 
     def test_village_08_live_numbers_allow_the_small_clearing_wave(self):
@@ -574,11 +575,11 @@ class ClearDemandReserve(unittest.TestCase):
         rows = self.oasis(40, {"t4": 20, "t5": 1, "t6": 1})
         farm = [{"list_id": 2, "x": 1, "y": 1, "active": True, "troops": {"t4": 300}, "distance": 5.0}]
         demand = rules.clear_demand(7, rows, farm, 4400)
-        expected_burst = math.ceil(40 * 20 * 0.65)
+        expected_burst = 40 * 20
         wave = rules.clear_wave(7, {"t4": 20}, {"t4": 700, "t5": 900, "t6": 900}, ["t4"], demand=demand)
         self.assertEqual(wave["skip"], "demand_reserve")
         self.assertEqual(wave["need"], math.ceil((expected_burst + 20) * 1.10))
-        ok = rules.clear_wave(7, {"t4": 20}, {"t4": 850, "t5": 900, "t6": 900}, ["t4"], demand=demand)
+        ok = rules.clear_wave(7, {"t4": 20}, {"t4": 1150, "t5": 900, "t6": 900}, ["t4"], demand=demand)
         self.assertNotIn("skip", ok)
 
     def test_village_08_142_oasis_rows_does_not_block_small_clear_at_150_home_t4(self):
@@ -586,8 +587,12 @@ class ClearDemandReserve(unittest.TestCase):
         oasis2 = [slot(list_id=707, x=i, y=2, order=i, active=True, troops={"t4": 1, "t5": 1, "t6": 1}, distance=14.0) for i in range(59)]
         demand = rules.clear_demand(7, oasis1 + oasis2, [], 2 * 5400)
         wave = rules.clear_wave(7, {"t4": 1, "t5": 1, "t6": 1}, {"t4": 150, "t5": 450, "t6": 120}, ["t4", "t5", "t6"], count=9, demand=demand)
-        self.assertNotIn("skip", wave)
-        self.assertEqual(wave["units"], {"t4": 9, "t6": 1})
+        # 142 open oasis rows send together, so a 9-troop clear that leaves 141 t4 home
+        # cannot cover the next oasis batch (ceil(143 * 1.10) = 158) and must wait.
+        self.assertEqual(wave.get("skip"), "demand_reserve")
+        ok = rules.clear_wave(7, {"t4": 1, "t5": 1, "t6": 1}, {"t4": 170, "t5": 450, "t6": 200}, ["t4", "t5", "t6"], count=9, demand=demand)
+        self.assertNotIn("skip", ok)
+        self.assertEqual(ok["units"], {"t4": 9, "t6": 1})
         low = rules.clear_wave(7, {"t4": 1, "t5": 1, "t6": 1}, {"t4": 30, "t5": 450, "t6": 120}, ["t4", "t5", "t6"], count=9, demand=demand)
         self.assertEqual(low["skip"], "demand_reserve")
 
