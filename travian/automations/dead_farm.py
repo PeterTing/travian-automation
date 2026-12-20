@@ -482,6 +482,7 @@ def _add_slot_to_managed_list_ui(
     add_btn = wrapper.locator("td.addTarget")
     if add_btn.count() == 0:
         add_btn = page.locator("td.addTarget")
+    _dismiss_open_dialogs(page)
     if add_btn.count() == 0 or not _click_locator(add_btn.first):
         return False
     page.wait_for_timeout(600)
@@ -537,6 +538,25 @@ def _add_slot_to_managed_list_ui(
 
 
 
+def _dismiss_open_dialogs(page) -> None:
+    """Close any open Travian modal dialog so a failed UI action never blocks later actions."""
+    for _ in range(3):
+        dlg = page.locator(".dialogWrapper, .dialogV2, .dialog")
+        if dlg.count() == 0:
+            return
+        close_btn = dlg.first.locator(".dialogCancelButton, .closeButton, button.close, a.close")
+        if close_btn.count() > 0:
+            try:
+                close_btn.first.click(force=True, timeout=1000)
+            except Exception:
+                pass
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+        page.wait_for_timeout(300)
+
+
 def _update_slot_troops_ui(
     page,
     list_id: int,
@@ -552,14 +572,15 @@ def _update_slot_troops_ui(
 ) -> bool:
     """Update troop count on an existing bot-managed auto-dead-* slot in-game.
 
-    Tries inline edit dialog first; if Travian omits troop inputs in the edit modal,
-    deletes the managed slot and re-adds it with the new troop count.
+    Edits troops directly in Travian's edit-target modal (never touching disabled x/y
+    inputs) and always dismisses modals before returning so no dialog stays stuck.
     """
     if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
         raise ValueError(f"Refusing to update non-managed farm list: {list_name!r}")
     from travian.modules.farm_list import _ensure_farm_list_expanded
     from travian.modules.patrol import _click_locator, _set_input
 
+    _dismiss_open_dialogs(page)
     _ensure_farm_list_expanded(page, int(list_id))
     row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
     if row.count() == 0:
@@ -571,46 +592,53 @@ def _update_slot_troops_ui(
     page.wait_for_timeout(400)
     edit_btn = page.locator(".contextMenuWrapper button.entry.edit")
     if edit_btn.count() == 0:
-        page.keyboard.press("Escape")
+        _dismiss_open_dialogs(page)
         return False
     edit_btn.first.click(force=True)
-    page.wait_for_timeout(600)
-    dlg = page.locator(".dialogWrapper, .dialogV2, .dialog").first
-    unit_key = str(unit or "t1")
-    unit_inp = dlg.locator(f'input[name="{unit_key}"]')
-    if unit_inp.count() > 0:
-        for k in ("t1", "t2", "t3", "t4", "t5", "t6"):
-            inp = dlg.locator(f'input[name="{k}"]')
-            if inp.count() > 0:
-                _set_input(inp.first, str(max(1, int(troops or 1))) if k == unit_key else "0")
-        save_btn = dlg.locator('button[type="submit"].save, button.save')
-        if save_btn.count() > 0 and _click_locator(save_btn.first):
-            page.wait_for_timeout(700)
-            return True
-        page.keyboard.press("Escape")
-        return False
+    page.wait_for_timeout(800)
+    try:
+        dlg = page.locator(".dialogWrapper, .dialogV2, .dialog").first
+        unit_key = str(unit or "t1")
+        unit_inp = dlg.locator(f'input[name="{unit_key}"], input[name="troops[{unit_key}]"]')
+        if unit_inp.count() > 0:
+            for k in ("t1", "t2", "t3", "t4", "t5", "t6"):
+                inp = dlg.locator(f'input[name="{k}"], input[name="troops[{k}]"]')
+                if inp.count() > 0:
+                    _set_input(inp.first, str(max(1, int(troops or 1))) if k == unit_key else "0")
+            save_btn = dlg.locator('button[type="submit"].save, button.save, button.green[type="submit"]')
+            if save_btn.count() > 0 and _click_locator(save_btn.first):
+                page.wait_for_timeout(800)
+                _dismiss_open_dialogs(page)
+                return True
+            _dismiss_open_dialogs(page)
+            return False
 
-    # Fallback: delete managed slot and re-add with updated troop count
-    del_btn = dlg.locator("button.delete")
-    if del_btn.count() == 0 or not _click_locator(del_btn.first):
-        page.keyboard.press("Escape")
-        return False
-    page.wait_for_timeout(500)
-    confirm = page.locator('.dialogWrapper button.green, .dialogV2 button.green, button.ok')
-    if confirm.count() > 0:
-        _click_locator(confirm.first)
-        page.wait_for_timeout(700)
-    return _add_slot_to_managed_list_ui(
-        page,
-        int(list_id),
-        list_name,
-        x=x,
-        y=y,
-        unit=unit_key,
-        troops=troops,
-        active=active,
-        list_prefix=list_prefix,
-    )
+        # Fallback: delete managed slot via edit modal, ensure modal is closed, then re-add
+        del_btn = dlg.locator("button.delete")
+        if del_btn.count() == 0 or not _click_locator(del_btn.first):
+            _dismiss_open_dialogs(page)
+            return False
+        page.wait_for_timeout(500)
+        confirm = page.locator('.dialogWrapper button.green, .dialogV2 button.green, button.ok')
+        if confirm.count() > 0:
+            _click_locator(confirm.first)
+            page.wait_for_timeout(700)
+        _dismiss_open_dialogs(page)
+        if page.locator(".dialogWrapper, .dialogV2, .dialog").count() > 0:
+            return False
+        return _add_slot_to_managed_list_ui(
+            page,
+            int(list_id),
+            list_name,
+            x=x,
+            y=y,
+            unit=unit_key,
+            troops=troops,
+            active=active,
+            list_prefix=list_prefix,
+        )
+    finally:
+        _dismiss_open_dialogs(page)
 
 
 def apply_tiered_sync_plan(
