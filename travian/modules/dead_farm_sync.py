@@ -304,3 +304,72 @@ def build_tiered_sync_plan(
 
     lists_to_create = sorted(name for name in needed_lists if name not in existing_lists)
     return TieredSyncPlan(lists_to_create=lists_to_create, actions=actions)
+
+
+def apply_surplus_activation(
+    plan: TieredSyncPlan,
+    *,
+    budget: dict[str, int] | None,
+    current_active: dict[int, bool],
+    waiting_list_names: set[str] | frozenset[str],
+    excluded_village_ids: set[int] | None = None,
+) -> tuple[TieredSyncPlan, list[tuple[int, str, bool, str]]]:
+    """Default-inactive under-surplus rule (「先加但預設停用」).
+
+    Qualified probe / tiered auto-dead-* rows are still placed in their list, but a row whose
+    troops do not fit the village surplus (after the oasis reserve) is kept INACTIVE. Rows that
+    fit are active, and waiting inactive qualified rows are enabled once surplus covers them.
+    budget=None means surplus is unknown: leave the plan unchanged. auto-dead-failed /
+    auto-dead-pending (waiting_list_names) and excluded (own-alliance) targets are never enabled
+    and never touched here. Rows already active get first claim on the surplus, then the rest
+    smallest first. Returns the new plan and (village_id, list, active, reason) decisions.
+    """
+    from dataclasses import replace
+
+    if budget is None:
+        return plan, []
+    excl = {int(v) for v in (excluded_village_ids or set())}
+    waiting = {str(n).strip().lower() for n in waiting_list_names}
+    left = {str(u): max(0, int(c or 0)) for u, c in budget.items()}
+    idx_candidates = []
+    for i, act in enumerate(plan.actions):
+        to_list = str(act.to_list or "").strip().lower()
+        if not to_list.startswith("auto-dead-") or to_list in waiting:
+            continue
+        if int(act.village_id) in excl or act.reason == "excluded_alliance_or_player":
+            continue
+        if not act.active:
+            continue  # failed / unprofitable / pending decisions stay inactive
+        idx_candidates.append(i)
+    idx_candidates.sort(key=lambda i: (
+        0 if current_active.get(int(plan.actions[i].village_id)) else 1,
+        int(plan.actions[i].troops or 0),
+        int(plan.actions[i].village_id),
+    ))
+    decisions: dict[int, bool] = {}
+    for i in idx_candidates:
+        act = plan.actions[i]
+        unit = str(act.unit or "")
+        need = max(1, int(act.troops or 0))
+        if unit and left.get(unit, 0) >= need:
+            left[unit] -= need
+            decisions[i] = True
+        else:
+            decisions[i] = False
+    actions = list(plan.actions)
+    log: list[tuple[int, str, bool, str]] = []
+    for i, want in decisions.items():
+        act = actions[i]
+        vid = int(act.village_id)
+        is_active_now = bool(current_active.get(vid))
+        if want:
+            log.append((vid, act.to_list, True, "surplus_ok"))
+            continue
+        if act.action in ("add", "move"):
+            actions[i] = replace(act, active=False, reason=act.reason + "|under_surplus_inactive")
+        elif is_active_now:
+            actions[i] = replace(act, action="deactivate", active=False, reason="under_surplus_inactive")
+        else:
+            actions[i] = replace(act, action="noop", active=False, reason="under_surplus_inactive")
+        log.append((vid, act.to_list, False, "under_surplus_inactive"))
+    return replace(plan, actions=actions), log

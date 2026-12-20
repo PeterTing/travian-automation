@@ -74,3 +74,57 @@ class TestSwitchProbesOffOasisUnits(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+from travian.modules.dead_farm_sync import TieredSlotAction, TieredSyncPlan, apply_surplus_activation
+
+
+def act(vid, action, to_list, unit, troops, active=True, from_list=None, reason="probe_measure_efficiency"):
+    return TieredSlotAction(
+        action=action, village_id=vid, x=-60 - vid, y=70, from_list=from_list, to_list=to_list,
+        unit=unit, troops=troops, active=active, efficiency_ratio=None, reason=reason,
+    )
+
+
+class TestSurplusActivation(unittest.TestCase):
+    WAIT = {"auto-dead-pending", "auto-dead-failed"}
+
+    def test_new_under_surplus_row_added_inactive(self):
+        plan = TieredSyncPlan([], [act(1, "add", "auto-dead-probe", "t5", 50)])
+        new, log = apply_surplus_activation(plan, budget={"t5": 10, "t1": 300}, current_active={},
+                                            waiting_list_names=self.WAIT)
+        a = new.actions[0]
+        self.assertEqual((a.action, a.active, a.to_list), ("add", False, "auto-dead-probe"))
+
+    def test_new_row_with_surplus_added_active_and_waiting_row_enabled(self):
+        plan = TieredSyncPlan([], [
+            act(1, "add", "auto-dead-probe", "t1", 36),
+            act(2, "update_troops", "auto-dead-probe", "t1", 40, from_list="auto-dead-probe"),
+        ])
+        new, log = apply_surplus_activation(plan, budget={"t1": 300}, current_active={2: False},
+                                            waiting_list_names=self.WAIT)
+        self.assertTrue(all(a.active for a in new.actions))
+        self.assertEqual([a.action for a in new.actions], ["add", "update_troops"])
+
+    def test_existing_active_under_surplus_is_deactivated(self):
+        plan = TieredSyncPlan([], [act(3, "noop", "auto-dead-1-10", "t5", 30, from_list="auto-dead-1-10")])
+        new, _ = apply_surplus_activation(plan, budget={"t5": 0}, current_active={3: True},
+                                          waiting_list_names=self.WAIT)
+        self.assertEqual((new.actions[0].action, new.actions[0].active), ("deactivate", False))
+
+    def test_failed_pending_and_own_alliance_never_enabled(self):
+        plan = TieredSyncPlan([], [
+            act(4, "noop", "auto-dead-failed", "t1", 5, active=False, from_list="auto-dead-failed"),
+            act(5, "noop", "auto-dead-pending", "t1", 5, active=False, from_list="auto-dead-pending"),
+            act(6, "deactivate", "auto-dead-probe", "t1", 5, active=False, from_list="auto-dead-probe",
+                reason="excluded_alliance_or_player"),
+            act(7, "noop", "auto-dead-probe", "t1", 5, from_list="auto-dead-probe"),
+        ])
+        new, _ = apply_surplus_activation(plan, budget={"t1": 300}, current_active={7: True},
+                                          waiting_list_names=self.WAIT, excluded_village_ids={6})
+        self.assertEqual(new.actions[:3], plan.actions[:3])
+
+    def test_unknown_budget_leaves_plan(self):
+        plan = TieredSyncPlan([], [act(1, "add", "auto-dead-probe", "t5", 50)])
+        new, log = apply_surplus_activation(plan, budget=None, current_active={}, waiting_list_names=self.WAIT)
+        self.assertEqual(new, plan)

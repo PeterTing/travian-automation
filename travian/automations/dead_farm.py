@@ -1755,6 +1755,77 @@ def run_dead_farm_cycle(
             excluded_village_ids=excluded_vids,
         )
 
+    # 3c. 「先加但預設停用」: qualified probe/tier rows that do not fit the village surplus (home troops
+    # minus the oasis burst reserve, as the send lane computes it) are still placed but kept inactive; rows that fit
+    # are enabled, including waiting inactive qualified rows. failed/pending/own-alliance untouched.
+    try:
+        import math as _math
+        from travian.modules.dead_farm_map import toroidal_distance as _dist
+        from travian.modules.dead_farm_sync import apply_surplus_activation
+        from travian.modules.farm_rules import clear_demand as _clear_demand
+
+        _vill = {int(v.village_id): v for v in villages_list}
+        _lists_by_id = {str(fl.get("id")): fl for fl in (live_farm_lists or [])}
+        _rows_by_list2: dict[str, list] = {}
+        for _sl in live_slots or []:
+            _rows_by_list2.setdefault(str(_sl.get("list_id")), []).append(_sl)
+        for _vid in list(sync_plans.keys()):
+            _v = _vill.get(int(_vid))
+            if _v is None or live_slots is None:
+                continue
+            _oasis_rows = []
+            for _lid, _rows in _rows_by_list2.items():
+                _fl = _lists_by_id.get(_lid) or {}
+                _name = str(_fl.get("name") or "").strip().lower()
+                if _name.startswith("auto-dead-"):
+                    continue
+                _sv = _fl.get("village_id")
+                if _sv is None or int(_sv) != int(_vid):
+                    continue
+                if "oasis" not in _name and not _name.startswith("brick-iron"):
+                    from travian.modules.farm_send import _list_kind_for_priority as _kind
+                    if _kind(_fl, _rows) != "oasis":
+                        continue
+                for _sl in _rows:
+                    if _sl.get("active"):
+                        _row = dict(_sl)
+                        if not _row.get("distance") and _row.get("x") is not None:
+                            _row["distance"] = _dist(_v.x, _v.y, int(_row["x"]), int(_row["y"]), map_radius=map_radius)
+                        _oasis_rows.append(_row)
+            # Same surplus the send lane uses: home troops minus the oasis clearing burst reserve
+            # (x1.10). Village totals would count troops away on oasis trips and overstate surplus.
+            _home = {str(u): int(c or 0) for u, c in (_v.available_troops or {}).items()}
+            if not _home:
+                continue
+            _budget: dict[str, int] = dict(_home)
+            if _oasis_rows:
+                _dem = _clear_demand(_v.tribe, _oasis_rows, [], None)
+                _burst = _dem.get("burst") or {}
+                for _u, _b in _burst.items():
+                    _budget[str(_u)] = max(0, int(_home.get(str(_u), 0) or 0) - _math.ceil(int(_b or 0) * 1.10))
+            _cur_active: dict[int, bool] = {}
+            for _tvid, _meta in ((effective_slots_by_village or {}).get(int(_vid), {}) or {}).items():
+                _ln = str(_meta.get("list_name") or "").lower()
+                if _ln.startswith("auto-dead-") and _ln not in (pending_list_name.lower(), failed_list_name.lower()):
+                    _cur_active[int(_tvid)] = bool(_meta.get("active"))
+            _new_plan, _log = apply_surplus_activation(
+                sync_plans[_vid],
+                budget=_budget,
+                current_active=_cur_active,
+                waiting_list_names={pending_list_name, failed_list_name},
+                excluded_village_ids=excluded_vids,
+            )
+            sync_plans[_vid] = _new_plan
+            _inactive = [t for t, _l, a, _r in _log if not a]
+            print(
+                f"dead_farm: surplus village={_vid} oasis_rows={len(_oasis_rows)} "
+                f"budget={{{', '.join(f'{u}:{c}' for u, c in sorted(_budget.items()) if c)}}} "
+                f"qualified={len(_log)} under_surplus_inactive={len(_inactive)}",
+                flush=True,
+            )
+    except Exception as _exc:
+        print(f"dead_farm: surplus activation skipped {type(_exc).__name__}: {_exc}", flush=True)
+
     # 4. Apply tiered sync plans to bot-managed auto-dead-* lists (never touches non-auto-dead-* lists)
     ui_sync_results: dict[int, dict[str, Any]] = {}
     if page is not None and not effective_dry_run:
