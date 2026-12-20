@@ -19,7 +19,7 @@ from travian.modules.dead_farm_catapult import (
     select_target_building,
     send_catapult_attack,
 )
-from travian.modules.dead_farm_map import DeadFarmStore
+from travian.modules.dead_farm_map import DeadFarmCandidate, DeadFarmStore
 from travian.modules.dead_farm_planner import VillageSupply
 
 
@@ -188,12 +188,15 @@ class CatapultExecutionAndReportTests(unittest.TestCase):
         self.assertEqual(res2["error"], "catapult_must_be_normal_attack")
 
     def test_parse_and_apply_catapult_reports_zh_and_en(self):
-        self.store.upsert_target(
+        self.store.upsert_targets(
             self.server,
-            village_id=16420, x=5, y=66, tribe_id=1, village_name="Gold",
-            player_id=99, player_name="Gold", population=40, inactive_days=5,
-            state="scouted_ready", residence_level=10,
+            [DeadFarmCandidate(
+                village_id=16420, field_id=1, x=5, y=66, tribe_id=1, village_name="Gold",
+                player_id=99, player_name="Gold", alliance_id=None, alliance_name=None,
+                population=40, inactive_days=5, distance=10.0,
+            )],
         )
+        self.store.update_target(self.server, 16420, state="scouted_ready", residence_level=10)
         self.store.record_catapult_mission(
             self.server,
             target_village_id=16420, source_village_id=18256, target_x=5, target_y=66,
