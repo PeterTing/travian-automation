@@ -75,7 +75,7 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
     ParamSpec("dead_farm.max_population", "dead_farm", "int", ("params", "dead_farm", "max_population"), 0, "最大村莊人口(0不限)", 0, 5000),
     ParamSpec("dead_farm.excluded_alliances", "dead_farm", "csv", ("params", "dead_farm", "excluded_alliances"), "", "排除聯盟(逗號分隔)"),
     ParamSpec("dead_farm.excluded_players", "dead_farm", "csv", ("params", "dead_farm", "excluded_players"), "", "排除玩家(逗號分隔)"),
-    ParamSpec("dead_farm.pending_list_name", "dead_farm", "str", ("params", "dead_farm", "pending_list_name"), "auto-dead-pending", "新死羊停用清單名"),
+    ParamSpec("dead_farm.pending_list_name", "dead_farm", "str", ("params", "dead_farm", "pending_list_name"), "auto-dead-waiting", "等待啟動羊單名"),
     ParamSpec("dead_farm.failed_list_name", "dead_farm", "str", ("params", "dead_farm", "failed_list_name"), "auto-dead-failed", "偵察失敗停用清單名"),
     ParamSpec("dead_farm.rescout_cooldown_hours", "dead_farm", "float", ("params", "dead_farm", "rescout_cooldown_hours"), 24.0, "偵察失敗重偵冷卻(小時)", 1.0, 720.0),
     ParamSpec("dead_farm.min_efficiency_ratio", "dead_farm", "float", ("params", "dead_farm", "min_efficiency_ratio"), 1.05, "最低效率比(>1高於米耗)", 1.0, 100.0),

@@ -63,7 +63,7 @@ def assign_efficiency_bucket(
 
 @dataclass(frozen=True)
 class TieredSlotAction:
-    action: str  # "add" | "move" | "update_troops" | "deactivate" | "noop"
+    action: str  # "add" | "move" | "update_troops" | "deactivate" | "delete" | "noop"
     village_id: int
     x: int
     y: int
@@ -101,6 +101,7 @@ def build_tiered_sync_plan(
     deactivate_coords: set[tuple[int, int]] | None = None,
     trust_live_slots: bool = False,
     excluded_village_ids: set[int] | None = None,
+    delete_ineligible: bool = False,
 ) -> TieredSyncPlan:
     """Compute deterministic farm-list create/add/move/update/deactivate diff plan."""
     alloc_by_vid = {opt.target_village_id: opt for opt in allocations}
@@ -122,20 +123,35 @@ def build_tiered_sync_plan(
         x, y = int(target["x"]), int(target["y"])
         cur_slot_pre = slots_map.get(vid)
         if (x, y) in deact:
-            if has_live_slots and cur_slot_pre and cur_slot_pre.get("list_name") and cur_slot_pre.get("active"):
-                actions.append(TieredSlotAction(
-                    action="deactivate",
-                    village_id=vid,
-                    x=x,
-                    y=y,
-                    from_list=cur_slot_pre.get("list_name"),
-                    to_list=cur_slot_pre.get("list_name"),
-                    unit=cur_slot_pre.get("unit"),
-                    troops=int(cur_slot_pre.get("troops") or 0),
-                    active=False,
-                    efficiency_ratio=None,
-                    reason="moved_or_duplicate_on_other_village",
-                ))
+            if has_live_slots and cur_slot_pre and cur_slot_pre.get("list_name"):
+                if delete_ineligible:
+                    actions.append(TieredSlotAction(
+                        action="delete",
+                        village_id=vid,
+                        x=x,
+                        y=y,
+                        from_list=cur_slot_pre.get("list_name"),
+                        to_list=cur_slot_pre.get("list_name"),
+                        unit=cur_slot_pre.get("unit"),
+                        troops=int(cur_slot_pre.get("troops") or 0),
+                        active=False,
+                        efficiency_ratio=None,
+                        reason="moved_or_duplicate_on_other_village",
+                    ))
+                elif cur_slot_pre.get("active"):
+                    actions.append(TieredSlotAction(
+                        action="deactivate",
+                        village_id=vid,
+                        x=x,
+                        y=y,
+                        from_list=cur_slot_pre.get("list_name"),
+                        to_list=cur_slot_pre.get("list_name"),
+                        unit=cur_slot_pre.get("unit"),
+                        troops=int(cur_slot_pre.get("troops") or 0),
+                        active=False,
+                        efficiency_ratio=None,
+                        reason="moved_or_duplicate_on_other_village",
+                    ))
             continue
         if (x, y) in excl:
             continue
@@ -153,11 +169,11 @@ def build_tiered_sync_plan(
             cur_unit = cur_slot.get("unit") if cur_slot else target.get("assigned_unit")
             cur_troops = int(cur_slot.get("troops") or 0) if cur_slot else int(target.get("assigned_troops") or 0)
 
-        # 0. Excluded alliance/player -> deactivate if active in managed list, never add
+        # 0. Excluded alliance/player -> delete (or deactivate) if in managed list, never add
         if vid in excl_vids:
-            if cur_list and cur_active:
+            if cur_list and (delete_ineligible or cur_active):
                 actions.append(TieredSlotAction(
-                    action="deactivate",
+                    action="delete" if delete_ineligible else "deactivate",
                     village_id=vid,
                     x=x,
                     y=y,
@@ -171,8 +187,24 @@ def build_tiered_sync_plan(
                 ))
             continue
 
-        # 1. Failed scout / red or yellow sword -> auto-dead-failed (active=False)
+        # 1. Failed scout / red or yellow sword / zero-haul locked -> delete from managed lists (history kept in SQLite)
         if state == STATE_SCOUT_FAILED_INACTIVE:
+            if delete_ineligible:
+                if cur_list:
+                    actions.append(TieredSlotAction(
+                        action="delete",
+                        village_id=vid,
+                        x=x,
+                        y=y,
+                        from_list=cur_list,
+                        to_list=cur_list,
+                        unit=cur_unit,
+                        troops=cur_troops,
+                        active=False,
+                        efficiency_ratio=None,
+                        reason=str(target.get("fail_reason") or "scout_failed_inactive"),
+                    ))
+                continue
             needed_lists.add(failed_list_name)
             if cur_list == failed_list_name and not cur_active:
                 act = "noop"
@@ -197,8 +229,24 @@ def build_tiered_sync_plan(
             ))
             continue
 
-        # 2. Unprofitable -> deactivate & move to failed_list_name (active=False)
+        # 2. Unprofitable -> delete from managed lists (history kept in SQLite)
         if vid in unprofitable_set or state == STATE_PAUSED_UNPROFITABLE:
+            if delete_ineligible:
+                if cur_list:
+                    actions.append(TieredSlotAction(
+                        action="delete",
+                        village_id=vid,
+                        x=x,
+                        y=y,
+                        from_list=cur_list,
+                        to_list=cur_list,
+                        unit=cur_unit,
+                        troops=cur_troops,
+                        active=False,
+                        efficiency_ratio=None,
+                        reason="unprofitable_below_crop_upkeep",
+                    ))
+                continue
             needed_lists.add(failed_list_name)
             if cur_list == failed_list_name and not cur_active:
                 act = "noop"
@@ -336,6 +384,8 @@ def apply_surplus_activation(
     current_active: dict[int, bool],
     waiting_list_names: set[str] | frozenset[str],
     excluded_village_ids: set[int] | None = None,
+    waiting_list_name: str | None = None,
+    existing_list_names: set[str] | list[str] | None = None,
 ) -> tuple[TieredSyncPlan, list[tuple[int, str, bool, str]]]:
     """Default-inactive under-surplus rule (「先加但預設停用」).
 
@@ -381,6 +431,9 @@ def apply_surplus_activation(
         else:
             decisions[i] = False
     actions = list(plan.actions)
+    lists_to_create = list(plan.lists_to_create)
+    existing_set = {str(n) for n in (existing_list_names or ())}
+    need_waiting_create = False
     log: list[tuple[int, str, bool, str]] = []
     for i, want in decisions.items():
         act = actions[i]
@@ -389,6 +442,23 @@ def apply_surplus_activation(
         if want:
             log.append((vid, act.to_list, True, "surplus_ok"))
             continue
+        if waiting_list_name:
+            # Route under-surplus targets into the dedicated waiting/standby list so active
+            # efficiency-tier and probe lists stay 100% active (zero inactive clutter).
+            cur_list = act.from_list
+            if cur_list == waiting_list_name:
+                if is_active_now:
+                    actions[i] = replace(act, action="deactivate", to_list=waiting_list_name, active=False, reason="under_surplus_waiting")
+                else:
+                    actions[i] = replace(act, action="noop", to_list=waiting_list_name, active=False, reason="under_surplus_waiting")
+            elif cur_list:
+                actions[i] = replace(act, action="move", from_list=cur_list, to_list=waiting_list_name, active=False, reason=act.reason + "|under_surplus_waiting")
+                need_waiting_create = True
+            else:
+                actions[i] = replace(act, action="add", to_list=waiting_list_name, active=False, reason=act.reason + "|under_surplus_waiting")
+                need_waiting_create = True
+            log.append((vid, waiting_list_name, False, "under_surplus_waiting"))
+            continue
         if act.action in ("add", "move"):
             actions[i] = replace(act, active=False, reason=act.reason + "|under_surplus_inactive")
         elif is_active_now:
@@ -396,4 +466,6 @@ def apply_surplus_activation(
         else:
             actions[i] = replace(act, action="noop", active=False, reason="under_surplus_inactive")
         log.append((vid, act.to_list, False, "under_surplus_inactive"))
-    return replace(plan, actions=actions), log
+    if need_waiting_create and waiting_list_name and waiting_list_name not in existing_set and waiting_list_name not in lists_to_create:
+        lists_to_create = sorted(set(lists_to_create) | {waiting_list_name})
+    return replace(plan, lists_to_create=lists_to_create, actions=actions), log

@@ -676,6 +676,194 @@ def _update_slot_troops_ui(
         _dismiss_open_dialogs(page)
 
 
+def _delete_slot_from_managed_list_ui(
+    page,
+    list_id: int,
+    slot_id: Any,
+    list_name: str,
+    *,
+    list_prefix: str = "auto-dead",
+) -> bool:
+    """Delete a single target row from a bot-managed auto-dead-* farm list via UI context menu.
+
+    Hard safety invariant: refuses any non-managed list (never deletes manual or oasis rows).
+    """
+    if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
+        return False
+    from travian.modules.farm_list import _dismiss_context_menu, _ensure_farm_list_expanded
+    from travian.modules.manual_farm_optimizer import _dom_click, _scroll_slot_into_dom
+
+    _dismiss_open_dialogs(page)
+    _dismiss_context_menu(page)
+    if not _ensure_farm_list_expanded(page, int(list_id)):
+        return False
+    row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
+    if row.count() == 0:
+        _scroll_slot_into_dom(page, int(list_id), slot_id)
+    if row.count() == 0:
+        return False
+
+    del_sel = ".contextMenuWrapper button.entry.delete, .contextMenuWrapper button.entry.remove"
+    del_btn = None
+    for attempt in range(3):
+        if attempt:
+            _dismiss_context_menu(page)
+            page.wait_for_timeout(250)
+            if row.count() == 0:
+                _scroll_slot_into_dom(page, int(list_id), slot_id)
+            if row.count() == 0:
+                return True  # already gone
+        menu = row.first.locator("td.openContextMenu a")
+        if menu.count() == 0:
+            return False
+        try:
+            menu.first.scroll_into_view_if_needed(timeout=2_000)
+        except Exception:
+            pass
+        try:
+            if attempt == 0:
+                menu.first.click(timeout=5_000, force=True)
+            elif not _dom_click(menu.first):
+                continue
+        except Exception:
+            if not _dom_click(menu.first):
+                continue
+        for _ in range(8):
+            page.wait_for_timeout(200)
+            cand = page.locator(del_sel)
+            if cand.count() > 0:
+                del_btn = cand
+                break
+            # Text fallback for localized delete entry inside contextMenuWrapper
+            entries = page.locator(".contextMenuWrapper button.entry")
+            for idx in range(min(entries.count(), 8)):
+                txt = (entries.nth(idx).inner_text() or "").strip().lower()
+                if any(tok in txt for tok in ("delete", "remove", "刪除", "移除")):
+                    del_btn = entries.nth(idx)
+                    break
+            if del_btn is not None:
+                break
+        if del_btn is not None:
+            break
+    if del_btn is None:
+        _dismiss_context_menu(page)
+        return False
+
+    try:
+        del_btn.first.click(timeout=5_000, force=True)
+    except Exception:
+        if not _dom_click(del_btn.first):
+            _dismiss_context_menu(page)
+            return False
+
+    # Handle optional confirmation dialog if Travian prompts before removing the slot
+    page.wait_for_timeout(300)
+    confirm_sel = (
+        ".dialogWrapper button.green, .dialogV2 button.green, .dialog button.green, "
+        "[role=dialog] button.green, .dialogWrapper button.ok, .dialogV2 button.ok, "
+        ".dialogWrapper button[type='submit'], .dialogV2 button[type='submit']"
+    )
+    confirm = page.locator(confirm_sel)
+    if confirm.count() > 0:
+        try:
+            confirm.first.click(timeout=3_000, force=True)
+        except Exception:
+            _dom_click(confirm.first)
+
+    # Verify slot row disappears from DOM
+    for _ in range(20):
+        if page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])').count() == 0:
+            _dismiss_open_dialogs(page)
+            return True
+        page.wait_for_timeout(200)
+    _dismiss_open_dialogs(page)
+    return page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])').count() == 0
+
+
+def cleanup_managed_inactive_clutter(
+    page,
+    slots: list[dict],
+    farm_lists: list[dict],
+    *,
+    waiting_list_name: str = "auto-dead-waiting",
+    list_prefix: str = "auto-dead",
+    max_deletes: int = 250,
+    max_seconds: float = 180.0,
+) -> dict[str, Any]:
+    """Delete inactive clutter rows from active auto-dead-* lists and legacy failed/pending lists.
+
+    Also deletes rows from auto-dead-waiting whose coordinates are already active in another list.
+    Hard safety invariant: NEVER deletes from non-auto-dead-* lists (manual or oasis).
+    """
+    summary: dict[str, Any] = {"deleted": 0, "by_list": {}, "errors": []}
+    if page is None:
+        return summary
+    from travian.modules.farm_list import open_farm_lists
+
+    name_by_lid = {
+        int(fl["id"]): str(fl.get("name") or "").strip()
+        for fl in (farm_lists or [])
+        if fl.get("id") is not None
+    }
+    waiting_low = str(waiting_list_name or "auto-dead-waiting").strip().lower()
+    active_coords_anywhere: set[tuple[int, int]] = set()
+    for sl in slots or []:
+        if sl.get("active") and sl.get("x") is not None and sl.get("y") is not None:
+            active_coords_anywhere.add((int(sl["x"]), int(sl["y"])))
+
+    candidates: list[tuple[int, str, Any, int, int]] = []
+    for sl in slots or []:
+        lid = sl.get("list_id")
+        sid = sl.get("slot_id")
+        if lid is None or sid is None:
+            continue
+        lname = str(sl.get("list_name") or name_by_lid.get(int(lid), "")).strip()
+        if not is_managed_dead_farm_list(lname, prefix=list_prefix):
+            continue
+        if sl.get("active"):
+            continue
+        x = int(sl["x"]) if sl.get("x") is not None else 0
+        y = int(sl["y"]) if sl.get("y") is not None else 0
+        if lname.lower() == waiting_low:
+            # Keep waiting rows UNLESS that coordinate is already active in another list
+            if (x, y) not in active_coords_anywhere:
+                continue
+        candidates.append((int(lid), lname, sid, x, y))
+
+    if not candidates:
+        return summary
+
+    # Group by list_id so each list is expanded once
+    candidates.sort(key=lambda item: (item[0], str(item[2])))
+    open_farm_lists(page, fresh=True)
+    started = time.monotonic()
+    consec_fail = 0
+    for lid, lname, sid, x, y in candidates:
+        if summary["deleted"] >= max_deletes:
+            break
+        if max_seconds > 0 and (time.monotonic() - started) >= max_seconds:
+            break
+        if consec_fail >= 8:
+            summary["errors"].append("cleanup:circuit_breaker_tripped")
+            break
+        try:
+            ok = _delete_slot_from_managed_list_ui(page, lid, sid, lname, list_prefix=list_prefix)
+            if not ok:
+                open_farm_lists(page, fresh=True)
+                ok = _delete_slot_from_managed_list_ui(page, lid, sid, lname, list_prefix=list_prefix)
+            if ok:
+                consec_fail = 0
+                summary["deleted"] += 1
+                summary["by_list"][lname] = summary["by_list"].get(lname, 0) + 1
+            else:
+                consec_fail += 1
+                summary["errors"].append(f"cleanup:{lname}:{x}|{y}:delete_failed")
+        except Exception as exc:
+            consec_fail += 1
+            summary["errors"].append(f"cleanup:{lname}:{x}|{y}:{exc}")
+    return summary
+
+
 def apply_tiered_sync_plan(
     page,
     village_id: int,
@@ -689,6 +877,7 @@ def apply_tiered_sync_plan(
     list_prefix: str = "auto-dead",
     store: DeadFarmStore | None = None,
     server: str | None = None,
+    max_seconds: float = 180.0,
 ) -> dict[str, Any]:
     """Apply a TieredSyncPlan to bot-managed auto-dead-* farm lists in-game.
 
@@ -703,6 +892,7 @@ def apply_tiered_sync_plan(
         "created_lists": [],
         "added": 0,
         "deactivated": 0,
+        "deleted": 0,
         "skipped_non_managed": 0,
         "skipped_dedupe": 0,
         "errors": [],
@@ -781,8 +971,11 @@ def apply_tiered_sync_plan(
 
     # 2. Apply slot actions (strictly capped and strictly guarded)
     applied = 0
+    started_at = time.monotonic()
     for act in sync_plan.actions:
         if applied >= max_actions:
+            break
+        if max_seconds > 0 and (time.monotonic() - started_at) >= max_seconds:
             break
         if act.action == "noop":
             continue
@@ -823,6 +1016,27 @@ def apply_tiered_sync_plan(
                     summary["errors"].append(f"add:{act.to_list}:{act.x}|{act.y}:ui_returned_false")
             except Exception as exc:
                 summary["errors"].append(f"add:{act.to_list}:{act.x}|{act.y}:{exc}")
+        elif act.action == "delete":
+            lid = list_id_by_name.get(act.to_list)
+            sid = slot_id_by_key.get((act.to_list, act.x, act.y))
+            if lid is None or sid is None:
+                continue
+            try:
+                ok = _delete_slot_from_managed_list_ui(page, lid, sid, act.to_list, list_prefix=list_prefix)
+                if not ok:
+                    open_farm_lists(page, fresh=True)
+                    ok = _delete_slot_from_managed_list_ui(page, lid, sid, act.to_list, list_prefix=list_prefix)
+                if ok:
+                    summary["deleted"] = int(summary.get("deleted", 0)) + 1
+                    applied += 1
+                    if store is not None and server and act.reason != "moved_or_duplicate_on_other_village":
+                        store.update_target(server, act.village_id, farm_list_name=None, slot_active=0)
+                else:
+                    # Fallback: ensure row is at least deactivated if delete failed
+                    deactivate_slot(page, lid, sid)
+                    summary["errors"].append(f"delete:{act.to_list}:{act.x}|{act.y}:failed")
+            except Exception as exc:
+                summary["errors"].append(f"delete:{act.to_list}:{act.x}|{act.y}:{exc}")
         elif act.action == "deactivate":
             lid = list_id_by_name.get(act.to_list)
             sid = slot_id_by_key.get((act.to_list, act.x, act.y))
@@ -847,11 +1061,17 @@ def apply_tiered_sync_plan(
             if to_lid is None:
                 continue
             try:
-                if act.from_list:
+                if act.from_list and act.from_list != act.to_list:
                     from_lid = list_id_by_name.get(act.from_list)
                     from_sid = slot_id_by_key.get((act.from_list, act.x, act.y))
                     if from_lid is not None and from_sid is not None:
-                        deactivate_slot(page, from_lid, from_sid)
+                        del_ok = _delete_slot_from_managed_list_ui(
+                            page, from_lid, from_sid, act.from_list, list_prefix=list_prefix
+                        )
+                        if del_ok:
+                            summary["deleted"] = int(summary.get("deleted", 0)) + 1
+                        else:
+                            deactivate_slot(page, from_lid, from_sid)
                 existing_to_sid = slot_id_by_key.get((act.to_list, act.x, act.y))
                 if existing_to_sid is not None:
                     # Target already sits in to_list: update troops & active state in-place instead of duplicate add
@@ -2354,6 +2574,7 @@ def run_dead_farm_cycle(
             deactivate_coords=deact_here,
             trust_live_slots=(live_slots_by_village is not None),
             excluded_village_ids=excluded_vids,
+            delete_ineligible=True,
         )
 
     # 3c. 「先加但預設停用」: qualified probe/tier rows that do not fit the village surplus (home troops
@@ -2422,8 +2643,10 @@ def run_dead_farm_cycle(
                 sync_plans[_vid],
                 budget=_budget,
                 current_active=_cur_active,
-                waiting_list_names={pending_list_name, failed_list_name},
+                waiting_list_names={pending_list_name, failed_list_name, "auto-dead-pending", "auto-dead-failed"},
                 excluded_village_ids=excluded_vids,
+                waiting_list_name=pending_list_name,
+                existing_list_names=lists_by_vid.get(int(_vid), set()),
             )
             sync_plans[_vid] = _new_plan
             _inactive = [t for t, _l, a, _r in _log if not a]
@@ -2466,7 +2689,7 @@ def run_dead_farm_cycle(
         from travian.modules.dead_farm_sync import TieredSyncPlan as _TieredSyncPlan
 
         for vid, splan in sync_plans.items():
-            deact_actions = [a for a in splan.actions if a.action == "deactivate"]
+            deact_actions = [a for a in splan.actions if a.action in ("deactivate", "delete")]
             if not deact_actions:
                 continue
             dres = apply_tiered_sync_plan(
@@ -2477,14 +2700,14 @@ def run_dead_farm_cycle(
                 slots=live_slots,
                 global_existing_coords=all_existing_coords,
                 dry_run=effective_dry_run,
-                max_actions=40,
+                max_actions=80,
                 store=db,
                 server=server,
             )
             ui_sync_results[vid] = dres
 
         for vid, splan in sync_plans.items():
-            rest_actions = [a for a in splan.actions if a.action != "deactivate"]
+            rest_actions = [a for a in splan.actions if a.action not in ("deactivate", "delete")]
             if player_locked_coords:
                 from travian.modules.dead_farm_player_pause import filter_locked_sync_actions
 
@@ -2517,6 +2740,7 @@ def run_dead_farm_cycle(
                 prev["created_lists"] = list(prev.get("created_lists") or []) + list(rres.get("created_lists") or [])
                 prev["added"] = int(prev.get("added", 0)) + int(rres.get("added", 0))
                 prev["deactivated"] = int(prev.get("deactivated", 0)) + int(rres.get("deactivated", 0))
+                prev["deleted"] = int(prev.get("deleted", 0)) + int(rres.get("deleted", 0))
                 prev["updated"] = int(prev.get("updated", 0)) + int(rres.get("updated", 0))
                 prev["errors"] = list(prev.get("errors") or []) + list(rres.get("errors") or [])
             else:
@@ -2564,6 +2788,37 @@ def run_dead_farm_cycle(
                     for fl in after_lists
                     if fl.get("id") is not None and fl.get("village_id") is not None
                 }
+            # Clean up any leftover inactive clutter in active auto-dead-* lists & legacy failed/pending lists
+            try:
+                clutter_res = cleanup_managed_inactive_clutter(
+                    page,
+                    after.get("slots") or [],
+                    after_lists,
+                    waiting_list_name=pending_list_name,
+                    max_deletes=250,
+                    max_seconds=180.0,
+                )
+                if clutter_res.get("deleted") or clutter_res.get("errors"):
+                    print(
+                        f"dead_farm: clutter_cleanup deleted={clutter_res.get('deleted', 0)} "
+                        f"by_list={clutter_res.get('by_list', {})} errors={len(clutter_res.get('errors', []))}",
+                        flush=True,
+                    )
+                    after = load_live_dead_farm_context(page, config, db, server)
+                    after_lists = after.get("farm_lists") or []
+                    after_names = {
+                        int(fl["id"]): str(fl.get("name") or "").strip()
+                        for fl in after_lists
+                        if fl.get("id") is not None
+                    }
+                    after_vids = {
+                        int(fl["id"]): int(fl["village_id"])
+                        for fl in after_lists
+                        if fl.get("id") is not None and fl.get("village_id") is not None
+                    }
+            except Exception as _cexc:
+                print(f"dead_farm: clutter_cleanup skipped {type(_cexc).__name__}: {_cexc}", flush=True)
+
             # Sword-locked targets: switch off every active managed probe/tier row on ANY village
             # (a target can sit on its old village after a rebalance), so no village keeps raiding it.
             persisted_locked_ids = {

@@ -542,10 +542,14 @@ def dead_farm_surplus_budget(
         return out
     active_oasis = [r for r in oasis_rows if r.get("active")]
     if not active_oasis:
-        for r in oasis_rows:
-            for u, c in (r.get("troops") or {}).items():
-                if int(c or 0) > 0:
-                    out[str(u)] = 0
+        # Only reserve troops when the farm plan is actively recovering/reopening closed
+        # oasis rows (open_pending > 0). Intentionally parked/idle 0-active oasis lists
+        # (e.g., v=11607 oasis 0/14 with open_pending=0) must NOT block non-oasis sends.
+        if int(open_pending or 0) > 0:
+            for r in oasis_rows:
+                for u, c in (r.get("troops") or {}).items():
+                    if int(c or 0) > 0:
+                        out[str(u)] = 0
         return out
     active_dem = clear_demand(
         tribe, active_oasis, [], None,
@@ -554,8 +558,9 @@ def dead_farm_surplus_budget(
     burst = active_dem.get("burst") or {}
     all_steady: dict[str, int] = {}
     if total_owned:
+        steady_rows = oasis_rows if int(open_pending or 0) > 0 else active_oasis
         all_steady = clear_demand(
-            tribe, oasis_rows, [], None,
+            tribe, steady_rows, [], None,
             world_speed=world_speed, artifact=artifact, ts_level=ts_level,
         ).get("steady") or {}
     for unit in set(out) | set(burst) | set(all_steady):

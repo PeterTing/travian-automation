@@ -71,8 +71,15 @@ def _extract_last_raid_haul(slot: dict[str, Any]) -> int | None:
     if slot.get("last_raid_haul") is not None:
         return int(slot["last_raid_haul"])
     rf = slot.get("raid_fields") or {}
-    if rf.get("raidedResources") is not None and isinstance(rf["raidedResources"], (int, float)):
-        return int(rf["raidedResources"])
+    rr = rf.get("raidedResources")
+    if rr is None and isinstance(slot.get("lastRaid"), dict):
+        rr = (slot.get("lastRaid") or {}).get("raidedResources")
+    if isinstance(rr, (int, float)):
+        return int(rr)
+    if isinstance(rr, dict):
+        vals = [rr.get(k) for k in ("wood", "clay", "iron", "crop") if rr.get(k) is not None]
+        if vals:
+            return sum(int(v or 0) for v in vals)
     return None
 
 
@@ -116,6 +123,18 @@ def _single_raiding_unit(troops: dict[str, Any]) -> tuple[str | None, int, bool]
         if k in _RAID_UNIT_KEYS:
             return k, v, False
     return None, sum(pos.values()), False
+
+
+def _raiding_units_map(troops: dict[str, Any]) -> tuple[dict[str, int], bool, bool]:
+    """Return (raiding_units_map, is_settler_only, has_special_units)."""
+    pos = {str(k): int(v) for k, v in (troops or {}).items() if int(v or 0) > 0}
+    if not pos:
+        return {}, False, False
+    if set(pos.keys()) == {"t10"}:
+        return {}, True, True
+    if any(k not in _RAID_UNIT_KEYS for k in pos):
+        return {}, False, True
+    return pos, False, False
 
 
 def _consecutive_zero_raids(
@@ -164,6 +183,8 @@ class ManualSlotAction:
     to_troops: int
     reason: str
     detail: str = ""
+    from_troops_map: dict[str, int] | None = None
+    to_troops_map: dict[str, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -401,12 +422,14 @@ def build_manual_optimization_plan(
                 deactivated_keys.add((lid, sid))
                 continue
 
-            # 4. Zero-haul / cranny lockout
+            # 4. Zero-haul / cranny lockout (freshness-guarded: never disable if latest raid looted > 0)
             last_haul = _extract_last_raid_haul(sl)
             m = metrics_map.get(tvid) if tvid > 0 else None
             consec_zero = _consecutive_zero_raids(store, server, tvid, limit=max(zero_haul_consecutive, 5))
+            latest_history_is_zero = (consec_zero >= 1) if (store is not None and m is not None and m.raid_count > 0) else True
             if (
                 last_haul == 0
+                and latest_history_is_zero
                 and (
                     (m is not None and m.raid_count >= zero_haul_min_raids and m.avg_haul <= zero_haul_max_avg)
                     or consec_zero >= zero_haul_consecutive
@@ -463,111 +486,227 @@ def build_manual_optimization_plan(
             ))
             dedupe_losers.add((lid, sid))
 
-    # 6. Dynamic troop downsizing & gentle upsizing on surviving green-sword single-unit rows
+    # 6. Dynamic troop downsizing & gentle upsizing on surviving green-sword rows (single-unit AND multi-unit)
     for xy, entries in surviving_by_coord.items():
         for fl, sl in entries:
             lid = int(fl["id"])
             sid = sl["slot_id"]
             if (lid, sid) in deactivated_keys or (lid, sid) in dedupe_losers:
                 continue
-            unit, cur_troops, is_settler = _single_raiding_unit(sl.get("troops") or {})
-            if is_settler or not unit or cur_troops <= 0:
+            units_map, is_settler, has_special = _raiding_units_map(sl.get("troops") or {})
+            if is_settler or has_special or not units_map:
                 continue
             icon = _slot_icon_code(sl)
             if icon != "1":
-                continue  # only resize proven green-sword rows
+                continue
 
             svid = int(fl.get("village_id") or 0)
             tribe = int(tribes.get(svid) or 0)
-            stats = get_unit_stats(tribe, unit) if tribe else None
-            carry = int((stats or {}).get("carry") or 0)
-            if carry <= 0:
+            if not tribe:
                 continue
 
             last_haul = _extract_last_raid_haul(sl)
             if last_haul is None:
                 continue
             booty_max = _extract_last_raid_booty_max(sl)
-            cur_cap = cur_troops * carry
-            last_cap = booty_max if booty_max > 0 else cur_cap
-            last_fill = float(last_haul) / float(max(1, last_cap))
 
             snap = snaps.get(xy) or {}
             tgt = targets.get(xy) or {}
             tvid = int(sl.get("target_id") or snap.get("village_id") or tgt.get("village_id") or 0)
             m = metrics_map.get(tvid) if tvid > 0 else None
 
-            # Passive-defense zero-loss floor n_min
             wall_lv = int(tgt.get("wall_level") or 0)
             res_lv = int(tgt.get("residence_level") or 0)
             pal_lv = int(tgt.get("palace_level") or 0)
             cc_lv = int(tgt.get("command_center_level") or 0)
-            n_min = 1
-            if max(wall_lv, res_lv, pal_lv, cc_lv) > 0:
-                sol = solve_min_zero_loss_troops(
-                    attacker_tribe=tribe,
-                    unit=unit,
-                    defender_tribe=int(tgt.get("tribe_id") or snap.get("tribe_id") or 1),
-                    wall_level=wall_lv,
-                    residence_level=max(res_lv, pal_lv, cc_lv),
-                    attacker_pop=float(vpops.get(svid) or 500.0),
-                    defender_pop=float(tgt.get("population") or snap.get("population") or 50.0),
-                )
-                if sol is not None:
-                    n_min = max(1, int(sol.n_min))
 
-            want: int | None = None
-            reason = ""
-            detail = ""
+            if len(units_map) == 1:
+                unit, cur_troops = next(iter(units_map.items()))
+                stats = get_unit_stats(tribe, unit)
+                carry = int((stats or {}).get("carry") or 0)
+                if carry <= 0:
+                    continue
+                cur_cap = cur_troops * carry
+                last_cap = booty_max if booty_max > 0 else cur_cap
+                last_fill = float(last_haul) / float(max(1, last_cap))
 
-            if m is not None and m.raid_count >= 2:
-                ref_haul = max(float(m.steady_haul if m.steady_haul is not None else m.avg_haul), float(last_haul))
-                avg_fill = float(m.avg_haul) / float(max(1, cur_cap))
-                if avg_fill < downsize_avg_fill and last_fill < downsize_last_fill and cur_troops > n_min:
-                    cand = max(n_min, int(math.ceil(ref_haul / carry * 1.15)))
-                    saved = cur_troops - cand
-                    if saved >= 1 and (saved >= 2 or (saved / float(cur_troops)) >= 0.20):
-                        want = cand
-                        reason = "downsize_low_fill"
-                        detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f} ref={ref_haul:.0f} n_min={n_min}"
-                elif avg_fill >= upsize_avg_fill and last_fill >= upsize_last_fill:
-                    cand = min(cur_troops + max_upsize_step, max(cur_troops + 1, int(math.ceil(cur_troops * 1.30))))
-                    if cand > cur_troops:
-                        want = cand
-                        reason = "upsize_full"
-                        detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f}"
+                n_min = 1
+                if max(wall_lv, res_lv, pal_lv, cc_lv) > 0:
+                    sol = solve_min_zero_loss_troops(
+                        attacker_tribe=tribe,
+                        unit=unit,
+                        defender_tribe=int(tgt.get("tribe_id") or snap.get("tribe_id") or 1),
+                        wall_level=wall_lv,
+                        residence_level=max(res_lv, pal_lv, cc_lv),
+                        attacker_pop=float(vpops.get(svid) or 500.0),
+                        defender_pop=float(tgt.get("population") or snap.get("population") or 50.0),
+                    )
+                    if sol is not None:
+                        n_min = max(1, int(sol.n_min))
+
+                want: int | None = None
+                reason = ""
+                detail = ""
+
+                if m is not None and m.raid_count >= 2:
+                    ref_haul = max(float(m.steady_haul if m.steady_haul is not None else m.avg_haul), float(last_haul))
+                    avg_fill = float(m.avg_haul) / float(max(1, cur_cap))
+                    if avg_fill < downsize_avg_fill and last_fill < downsize_last_fill and cur_troops > n_min:
+                        cand = max(n_min, int(math.ceil(ref_haul / carry * 1.15)))
+                        saved = cur_troops - cand
+                        if saved >= 1 and (saved >= 2 or (saved / float(cur_troops)) >= 0.20):
+                            want = cand
+                            reason = "downsize_low_fill"
+                            detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f} ref={ref_haul:.0f} n_min={n_min}"
+                    elif avg_fill >= upsize_avg_fill and last_fill >= upsize_last_fill:
+                        cand = min(cur_troops + max_upsize_step, max(cur_troops + 1, int(math.ceil(cur_troops * 1.30))))
+                        if cand > cur_troops:
+                            want = cand
+                            reason = "upsize_full"
+                            detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f}"
+                else:
+                    if last_fill < downsize_avg_fill and cur_troops > n_min:
+                        cand = max(n_min, int(math.ceil(max(1.0, float(last_haul)) / carry * 1.25)))
+                        saved = cur_troops - cand
+                        if saved >= 1 and (saved >= 2 or (saved / float(cur_troops)) >= 0.20):
+                            want = cand
+                            reason = "downsize_low_fill_single"
+                            detail = f"last={last_haul}/{last_cap}({last_fill:.2f}) n_min={n_min}"
+                    elif last_fill >= 0.95:
+                        cand = min(cur_troops + 2, max(cur_troops + 1, int(math.ceil(cur_troops * 1.25))))
+                        if cand > cur_troops:
+                            want = cand
+                            reason = "upsize_full_single"
+                            detail = f"last={last_haul}/{last_cap}({last_fill:.2f})"
+
+                if want is not None and want != cur_troops:
+                    actions.append(ManualSlotAction(
+                        action="update_troops",
+                        list_id=lid,
+                        list_name=str(fl.get("name") or "").strip(),
+                        village_id=svid,
+                        slot_id=sid,
+                        x=xy[0],
+                        y=xy[1],
+                        unit=unit,
+                        from_troops=cur_troops,
+                        to_troops=want,
+                        reason=reason,
+                        detail=detail,
+                        from_troops_map={unit: cur_troops},
+                        to_troops_map={unit: want},
+                    ))
             else:
-                # Single-sample fallback (Cycle 1 before multi-raid history accumulates)
-                if last_fill < downsize_avg_fill and cur_troops > n_min:
-                    # Use 1.25x safety margin on single sample; if last_haul==0 keep at least max(n_min, 1)
-                    cand = max(n_min, int(math.ceil(max(1.0, float(last_haul)) / carry * 1.25)))
-                    saved = cur_troops - cand
-                    if saved >= 1 and (saved >= 2 or (saved / float(cur_troops)) >= 0.20):
-                        want = cand
-                        reason = "downsize_low_fill_single"
-                        detail = f"last={last_haul}/{last_cap}({last_fill:.2f}) n_min={n_min}"
-                elif last_fill >= 0.95:
-                    cand = min(cur_troops + 2, max(cur_troops + 1, int(math.ceil(cur_troops * 1.25))))
-                    if cand > cur_troops:
-                        want = cand
-                        reason = "upsize_full_single"
-                        detail = f"last={last_haul}/{last_cap}({last_fill:.2f})"
+                unit_carries: dict[str, int] = {}
+                for u in units_map:
+                    st = get_unit_stats(tribe, u)
+                    c = int((st or {}).get("carry") or 0)
+                    if c <= 0:
+                        unit_carries = {}
+                        break
+                    unit_carries[u] = c
+                if not unit_carries:
+                    continue
+                cur_total = sum(units_map.values())
+                cur_cap = sum(cnt * unit_carries[u] for u, cnt in units_map.items())
+                last_cap = booty_max if booty_max > 0 else cur_cap
+                last_fill = float(last_haul) / float(max(1, last_cap))
 
-            if want is not None and want != cur_troops:
-                actions.append(ManualSlotAction(
-                    action="update_troops",
-                    list_id=lid,
-                    list_name=str(fl.get("name") or "").strip(),
-                    village_id=svid,
-                    slot_id=sid,
-                    x=xy[0],
-                    y=xy[1],
-                    unit=unit,
-                    from_troops=cur_troops,
-                    to_troops=want,
-                    reason=reason,
-                    detail=detail,
-                ))
+                n_min_total = len(units_map)
+                if max(wall_lv, res_lv, pal_lv, cc_lv) > 0:
+                    min_sols = []
+                    for u in units_map:
+                        sol = solve_min_zero_loss_troops(
+                            attacker_tribe=tribe,
+                            unit=u,
+                            defender_tribe=int(tgt.get("tribe_id") or snap.get("tribe_id") or 1),
+                            wall_level=wall_lv,
+                            residence_level=max(res_lv, pal_lv, cc_lv),
+                            attacker_pop=float(vpops.get(svid) or 500.0),
+                            defender_pop=float(tgt.get("population") or snap.get("population") or 50.0),
+                        )
+                        if sol is not None:
+                            min_sols.append(int(sol.n_min))
+                    if min_sols:
+                        n_min_total = max(len(units_map), min(min_sols))
+
+                want_map: dict[str, int] | None = None
+                reason = ""
+                detail = ""
+                if m is not None and m.raid_count >= 2:
+                    ref_haul = max(float(m.steady_haul if m.steady_haul is not None else m.avg_haul), float(last_haul))
+                    avg_fill = float(m.avg_haul) / float(max(1, cur_cap))
+                    if avg_fill < downsize_avg_fill and last_fill < downsize_last_fill and cur_total > n_min_total:
+                        scale = max(0.0, (ref_haul * 1.15) / float(max(1, cur_cap)))
+                        cand_map = {u: max(1, min(cnt, int(math.ceil(cnt * scale)))) for u, cnt in units_map.items()}
+                        while sum(cand_map.values()) < n_min_total:
+                            bumpable = [u for u in sorted(cand_map) if cand_map[u] < units_map[u]]
+                            if not bumpable:
+                                break
+                            cand_map[bumpable[0]] += 1
+                        saved = cur_total - sum(cand_map.values())
+                        if saved >= 1 and (saved >= 2 or (saved / float(cur_total)) >= 0.20):
+                            want_map = cand_map
+                            reason = "downsize_low_fill_multi"
+                            detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f} ref={ref_haul:.0f} {units_map}->{cand_map}"
+                    elif avg_fill >= upsize_avg_fill and last_fill >= upsize_last_fill:
+                        cand_map = dict(units_map)
+                        added = 0
+                        for u in sorted(units_map):
+                            if added >= max_upsize_step:
+                                break
+                            bump = max(1, int(math.ceil(units_map[u] * 0.25)))
+                            bump = min(bump, max_upsize_step - added)
+                            cand_map[u] += bump
+                            added += bump
+                        if added > 0:
+                            want_map = cand_map
+                            reason = "upsize_full_multi"
+                            detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f} {units_map}->{cand_map}"
+                else:
+                    if last_fill < downsize_avg_fill and cur_total > n_min_total:
+                        scale = max(0.0, (max(1.0, float(last_haul)) * 1.25) / float(max(1, cur_cap)))
+                        cand_map = {u: max(1, min(cnt, int(math.ceil(cnt * scale)))) for u, cnt in units_map.items()}
+                        while sum(cand_map.values()) < n_min_total:
+                            bumpable = [u for u in sorted(cand_map) if cand_map[u] < units_map[u]]
+                            if not bumpable:
+                                break
+                            cand_map[bumpable[0]] += 1
+                        saved = cur_total - sum(cand_map.values())
+                        if saved >= 1 and (saved >= 2 or (saved / float(cur_total)) >= 0.20):
+                            want_map = cand_map
+                            reason = "downsize_low_fill_multi_single"
+                            detail = f"last={last_haul}/{last_cap}({last_fill:.2f}) {units_map}->{cand_map}"
+                    elif last_fill >= 0.95:
+                        cand_map = dict(units_map)
+                        added = 0
+                        for u in sorted(units_map):
+                            if added >= 2:
+                                break
+                            cand_map[u] += 1
+                            added += 1
+                        if added > 0:
+                            want_map = cand_map
+                            reason = "upsize_full_multi_single"
+                            detail = f"last={last_haul}/{last_cap}({last_fill:.2f}) {units_map}->{cand_map}"
+
+                if want_map is not None and want_map != units_map:
+                    actions.append(ManualSlotAction(
+                        action="update_troops",
+                        list_id=lid,
+                        list_name=str(fl.get("name") or "").strip(),
+                        village_id=svid,
+                        slot_id=sid,
+                        x=xy[0],
+                        y=xy[1],
+                        unit=",".join(sorted(want_map.keys())),
+                        from_troops=cur_total,
+                        to_troops=sum(want_map.values()),
+                        reason=reason,
+                        detail=detail,
+                        from_troops_map=dict(units_map),
+                        to_troops_map=dict(want_map),
+                    ))
 
     # Order actions: deactivations first (ASI/sword/dup/zero-haul), then largest troop savings first
     def _act_priority(a: ManualSlotAction) -> tuple[int, int, int, str]:
@@ -639,13 +778,13 @@ def _dom_click(locator) -> bool:
 
 
 def _edit_manual_slot_troops_ui(
-
     page,
     list_id: int,
     slot_id: Any,
     *,
     unit: str,
     troops: int,
+    troops_map: dict[str, int] | None = None,
     diag_log: list[str] | None = None,
 ) -> tuple[bool, str]:
     """In-place edit of a manual farm-list slot's troop count (never deletes the slot).
@@ -726,16 +865,22 @@ def _edit_manual_slot_troops_ui(
         return inp.closest('.dialogWrapper, .dialogV2, .dialog, [role=dialog]');
     }"""
     try:
+        target_map = (
+            {str(k): max(1, int(v)) for k, v in troops_map.items() if int(v or 0) > 0}
+            if troops_map
+            else {str(unit): max(1, int(troops))}
+        )
+        probe_unit = next(iter(sorted(target_map.keys())))
         dlg_handle = None
         for _ in range(16):
-            dlg_handle = page.evaluate_handle(find_dialog_js, str(unit)).as_element()
+            dlg_handle = page.evaluate_handle(find_dialog_js, probe_unit).as_element()
             if dlg_handle is not None:
                 break
             page.wait_for_timeout(250)
         if dlg_handle is None:
             if diag_log is not None and len(diag_log) < 3:
                 try:
-                    diag_log.append("no_dialog_with_unit_input:" + str(unit) + " dialogs=" + str(page.evaluate(
+                    diag_log.append("no_dialog_with_unit_input:" + str(probe_unit) + " dialogs=" + str(page.evaluate(
                         """() => [...document.querySelectorAll('.dialogWrapper, .dialogV2, .dialog')].map(d => d.querySelectorAll('input').length)"""
                     )))
                 except Exception:
@@ -744,13 +889,16 @@ def _edit_manual_slot_troops_ui(
             return False, "no_dialog_with_unit_input"
 
         set_res = dlg_handle.evaluate(
-            """(dlg, args) => {
-                const [unit, troops] = args;
+            """(dlg, targetMap) => {
                 const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
                 const units = [...dlg.querySelectorAll('input.unitAmount')];
-                if (!units.some((i) => i.name === unit)) return 'unit_input_missing';
+                for (const u of Object.keys(targetMap)) {
+                    if (!units.some((i) => i.name === u)) return 'unit_input_missing:' + u;
+                }
                 for (const inp of units) {
-                    const want = inp.name === unit ? String(Math.max(1, troops)) : '0';
+                    const want = Object.prototype.hasOwnProperty.call(targetMap, inp.name)
+                        ? String(Math.max(1, targetMap[inp.name]))
+                        : '0';
                     setter.call(inp, want);
                     inp.dispatchEvent(new Event('input', {bubbles: true}));
                     inp.dispatchEvent(new Event('change', {bubbles: true}));
@@ -759,12 +907,12 @@ def _edit_manual_slot_troops_ui(
                 for (const inp of units) got[inp.name] = inp.value;
                 return got;
             }""",
-            [str(unit), int(troops)],
+            target_map,
         )
         if isinstance(set_res, str):
             _dismiss_open_dialogs(page)
             return False, set_res
-        if not isinstance(set_res, dict) or str(set_res.get(str(unit))) != str(max(1, int(troops))):
+        if not isinstance(set_res, dict) or any(str(set_res.get(u)) != str(cnt) for u, cnt in target_map.items()):
             _dismiss_open_dialogs(page)
             return False, f"value_not_set:{set_res}"
         page.wait_for_timeout(200)
@@ -789,6 +937,7 @@ def apply_manual_optimization_plan(
     dry_run: bool = True,
     max_actions: int = 150,
     managed_prefix: str = "auto-dead",
+    max_seconds: float = 120.0,
 ) -> dict[str, Any]:
     """Apply ManualOptimizationPlan in-game with strict oasis/auto-dead exclusion."""
     summary: dict[str, Any] = {
@@ -825,8 +974,11 @@ def apply_manual_optimization_plan(
     open_farm_lists(page, fresh=True)
     applied = 0
     consec_edit_fail = 0
+    started_at = time.monotonic()
     for act in plan.actions:
         if applied >= max_actions:
+            break
+        if max_seconds > 0 and (time.monotonic() - started_at) >= max_seconds:
             break
         if farm_lists is not None and int(act.list_id) not in allowed_lids:
             continue
@@ -854,6 +1006,7 @@ def apply_manual_optimization_plan(
                     act.slot_id,
                     unit=str(act.unit),
                     troops=int(act.to_troops),
+                    troops_map=act.to_troops_map,
                     diag_log=summary["diag"],
                 )
                 if not ok and fail_why in ("not_expanded", "row_missing"):
@@ -864,6 +1017,7 @@ def apply_manual_optimization_plan(
                         act.slot_id,
                         unit=str(act.unit),
                         troops=int(act.to_troops),
+                        troops_map=act.to_troops_map,
                         diag_log=summary["diag"],
                     )
                 if ok:

@@ -466,9 +466,9 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         }
 
     sendable = sendable_rows()
-    due_batches = schedule_sends(sendable, state, clock(), blocked=lane.blocked())
+    raw_due = schedule_sends(sendable, state, clock(), blocked=lane.blocked())
     due_batches = prioritize_send_batches(
-        due_batches,
+        raw_due,
         lists,
         rows_by_list,
         state,
@@ -477,6 +477,19 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         backoff=lane.backoff,
         row_retry=lane.row_retry,
     )
+    # Track non-oasis rows intentionally held back for oasis protection (deferred by
+    # guarded/due oasis or filtered out by oasis surplus reserve) so they don't spam
+    # repetitive 11-minute overdue Telegram alerts.
+    kept_keys = {row_key(sl) for b in due_batches for sl in b["slots"]}
+    surplus_held_keys: set[str] = set()
+    for b in raw_due:
+        b_lid = str(b["list_id"])
+        b_fl = lists.get(b_lid) or {"id": b_lid}
+        if _list_kind_for_priority(b_fl, rows_by_list.get(b_lid, [])) != "oasis":
+            for sl in b["slots"]:
+                k = row_key(sl)
+                if k not in kept_keys:
+                    surplus_held_keys.add(k)
     surplus_home: dict[int, dict] = {}
     surplus_tribe: dict[int, int | None] = {}
     patrol_villages = ((auto.get("patrol") or {}).get("villages") or {})
@@ -526,6 +539,11 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                 open_pending=v_pending,
             )
             if len(fit) < len(rows):
+                fit_keys = {row_key(sl) for sl in fit}
+                for sl in rows:
+                    k = row_key(sl)
+                    if k not in fit_keys:
+                        surplus_held_keys.add(k)
                 print(
                     f"send {name} surplus village={svid} rows={len(fit)}/{len(rows)} home={surplus_home[svid]}",
                     flush=True,
@@ -622,7 +640,10 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         # A row someone just switched back on carries an old clock; that is not a late row.
         if key in blocked or key not in lane.active_last_round:
             continue
-        farm_list = lists.get(str(slot.get("list_id"))) or {}
+        lid = str(slot.get("list_id"))
+        farm_list = lists.get(lid) or {}
+        if key in surplus_held_keys and _list_kind_for_priority(farm_list, rows_by_list.get(lid, [])) != "oasis":
+            continue
         alerts.every("overdue", key, f"{farm._describe(farm_list, slot)}：{int(age // 60)} 分 {int(age % 60)} 秒未發")
     lane.active_last_round = active_now
     save_send_state(state, notes, stamped, refused_saved)
