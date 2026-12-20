@@ -414,6 +414,11 @@ def parse_scout_report_html(html: str, *, report_id: str | None = None, map_radi
     )
 
 
+# Hours a dispatched scout is assumed still outstanding (long round trips on this map).
+SCOUT_INFLIGHT_HOURS = 30.0
+SCOUT_LEGACY_GRACE_SECONDS = 10 * 60.0
+
+
 def plan_next_scouts(
     store: DeadFarmStore,
     server: str,
@@ -447,6 +452,21 @@ def plan_next_scouts(
             store.update_target(server, vid, state=STATE_SCOUT_DEF_QUEUED, updated_at=ts)
             actions.append(ScoutAction(village_id=vid, x=x, y=y, mode=SCOUT_MODE_DEFENSE))
         elif state == STATE_SCOUT_RES_QUEUED:
+            # A resource scout already on its way (or waiting for its report) must not be sent
+            # again: next_scout_after holds the in-flight deadline set when it was dispatched.
+            pending_until = target.get("next_scout_after")
+            if (
+                pending_until is None
+                and target.get("last_scout_at") is not None
+                and ts - float(target["last_scout_at"]) > SCOUT_LEGACY_GRACE_SECONDS
+            ):
+                # Queued in an earlier cycle before in-flight tracking existed: the resource
+                # scout went out right after the defense report, so it is still outstanding.
+                # A defense report ingested in this same cycle is fresh and gets its first
+                # resource scout now.
+                pending_until = float(target["last_scout_at"]) + SCOUT_INFLIGHT_HOURS * 3600.0
+            if pending_until is not None and ts < float(pending_until):
+                continue
             actions.append(ScoutAction(village_id=vid, x=x, y=y, mode=SCOUT_MODE_RESOURCES))
         elif state == STATE_SCOUT_FAILED_INACTIVE:
             next_after = target.get("next_scout_after")
@@ -578,6 +598,14 @@ def apply_scout_report(
         next_mode = SCOUT_MODE_RESOURCES
 
     updates["state"] = new_state
+    if (
+        not has_resource_intel
+        and new_state == STATE_SCOUT_RES_QUEUED
+        and prev_state == STATE_SCOUT_RES_QUEUED
+        and target.get("next_scout_after") is not None
+    ):
+        # A defense-only report while the resource scout is still out must not clear its deadline.
+        updates["next_scout_after"] = target.get("next_scout_after")
     store.update_target(server, village_id, **updates)
 
     return ScoutTransition(

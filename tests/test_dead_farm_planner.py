@@ -152,7 +152,7 @@ class TestDeadFarmPlanner(unittest.TestCase):
         self.assertEqual(p08.scout_village_name, "12")
         self.assertEqual([o.target_village_id for o in p08.probe_allocations], [1001])
         self.assertEqual([o.target_village_id for o in p08.tiered_allocations], [1002])
-        self.assertEqual(p08.tiered_allocations[0].haul_source, "raid_history_24h")
+        self.assertEqual(p08.tiered_allocations[0].haul_source, "raid_history_steady")
         self.assertIn(1003, p08.unprofitable_village_ids)
 
     def test_multi_village_infantry_and_cavalry_allocation_exhausts_surplus(self):

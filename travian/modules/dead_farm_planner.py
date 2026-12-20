@@ -185,6 +185,15 @@ def estimate_raw_haul(
     otherwise uses a conservative fraction of Stage-2 scouted resources.
     """
     if raid_metrics is not None and raid_metrics.raid_count >= min_history_raids:
+        # Steady state = median of the raids AFTER the first one. The first raid drains the
+        # stockpile accumulated while the village was idle and must not inflate later waves.
+        steady = getattr(raid_metrics, "steady_haul", None)
+        if steady is None and raid_metrics.raid_count >= 2 and raid_metrics.last_raid_haul is not None:
+            steady = float(raid_metrics.last_raid_haul)
+        if steady is not None:
+            if float(steady) > 0.0:
+                return float(steady), "raid_history_steady"
+            return 0.0, "raid_history_zero"
         if raid_metrics.avg_haul > 0.0:
             return float(raid_metrics.avg_haul), "raid_history_24h"
         return 0.0, "raid_history_zero"

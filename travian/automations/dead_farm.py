@@ -1405,6 +1405,19 @@ def run_dead_farm_cycle(
                 "sent": False,
                 "error": str(exc),
             })
+        # Mark a dispatched scout as outstanding so later cycles do not send it again
+        # before its report arrives (duplicate scouting). Deadline: one round-trip window.
+        last = scout_dispatches[-1] if scout_dispatches else {}
+        if last.get("sent") and not effective_dry_run:
+            from travian.modules.dead_farm_scout import SCOUT_INFLIGHT_HOURS
+            try:
+                db.update_target(
+                    server,
+                    int(act.village_id),
+                    next_scout_after=float(ts) + SCOUT_INFLIGHT_HOURS * 3600.0,
+                )
+            except Exception as exc:
+                print(f"dead_farm: failed marking scout in-flight vid={act.village_id}: {exc}", flush=True)
 
     # 2c. Ingest raid reports for active auto-dead-probe / tiered targets into raid_history
     all_targets = db.list_targets(server)

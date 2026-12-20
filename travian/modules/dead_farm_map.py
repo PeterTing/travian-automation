@@ -103,6 +103,9 @@ class RaidMetrics:
     last_raid_capacity: int | None
     last_raid_fill_ratio: float | None
     last_raid_sword: str | None
+    # Median haul of the raids after the first recorded one (the initial stockpile sweep).
+    # None when fewer than 2 raids are in the window.
+    steady_haul: float | None = None
 
 
 def normalize_server(server_url: str) -> str:
@@ -1283,10 +1286,17 @@ class DeadFarmStore:
         if latest is not None and int(latest["carry_capacity"]) > 0:
             last_fill = min(1.0, int(latest["haul_total"]) / int(latest["carry_capacity"]))
 
+        steady_haul = None
+        if raid_count >= 2:
+            later = sorted(int(r["haul_total"]) for r in window_rows[1:])
+            mid = len(later) // 2
+            steady_haul = float(later[mid]) if len(later) % 2 else (later[mid - 1] + later[mid]) / 2.0
+
         return RaidMetrics(
             village_id=village_id,
             window_hours=float(window_hours),
             raid_count=raid_count,
+            steady_haul=(round(steady_haul, 2) if steady_haul is not None else None),
             total_haul=total_haul,
             avg_haul=round(avg_haul, 2),
             avg_fill_ratio=(round(avg_fill, 4) if avg_fill is not None else None),
