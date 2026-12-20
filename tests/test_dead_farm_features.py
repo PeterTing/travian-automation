@@ -331,5 +331,56 @@ class TestUnderSurplusDeadFarmAddition(unittest.TestCase):
         self.assertEqual(summary["deactivated"], 1)
 
 
+
+    def test_high_wall_exceeding_probe_cap_is_rejected_and_tiered_uses_100_cap(self):
+        from travian.modules.dead_farm_planner import (
+            RaidMetrics,
+            VillageSupply,
+            plan_per_village_dead_farms,
+        )
+
+        v10 = VillageSupply(
+            village_id=16572, name="10-Roman-3C", x=90, y=100, tribe=1,
+            available_troops={"t5": 500}, population=800,
+        )
+        # Wall=20 target like (76|112) needing >50 troops for zero losses -> must NOT enter probe (>50)
+        t_wall20 = {
+            "village_id": 11827, "x": 76, "y": 112, "village_name": "O",
+            "player_id": 10, "player_name": "p10", "alliance_id": None, "alliance_name": "",
+            "population": 300, "state": "scouted_ready", "wall_level": 20, "residence_level": 0,
+            "palace_level": 0, "command_center_level": 0, "has_defenders": 0,
+            "resources_json": '{"wood": 15214, "clay": 50740, "iron": 30125, "crop": 75406, "total": 171485}',
+        }
+        # Tiered target with 3 raids and 6000 avg haul -> allowed up to max_wave_troops=100 (e.g. 60 t5)
+        t_tiered = {
+            "village_id": 10615, "x": 108, "y": 90, "village_name": "07/1307",
+            "player_id": 11, "player_name": "p11", "alliance_id": None, "alliance_name": "",
+            "population": 100, "state": "scouted_ready", "wall_level": 0, "residence_level": 0,
+            "palace_level": 0, "command_center_level": 0, "has_defenders": 0,
+            "resources_json": '{"wood": 50000, "clay": 50000, "iron": 50000, "crop": 50000, "total": 200000}',
+        }
+        metrics = {
+            10615: RaidMetrics(village_id=10615, window_hours=24.0, raid_count=3, total_haul=18000, avg_haul=6000.0, avg_fill_ratio=0.9, any_red_or_yellow=False, last_raid_at=1000.0, last_raid_haul=6000, last_raid_capacity=6000, last_raid_fill_ratio=1.0, last_raid_sword='green'),
+        }
+        plans = plan_per_village_dead_farms(
+            [t_wall20, t_tiered],
+            [v10],
+            raid_villages="10-Roman-3C",
+            raid_metrics_by_vid=metrics,
+            probe_min_raids=3,
+            max_probe_wave_troops=50,
+            max_wave_troops=100,
+        )
+        p10 = plans[16572]
+        # Wall=20 target must NOT be in probe_allocations; it is rejected as unprofitable (exceeds cap)
+        self.assertNotIn(11827, {o.target_village_id for o in p10.probe_allocations})
+        self.assertIn(11827, p10.unprofitable_village_ids)
+        # Tiered target gets wave_troops <= 100 (and can exceed 50 because tiered cap is 100)
+        tiered_opts = [o for o in p10.tiered_allocations if o.target_village_id == 10615]
+        self.assertEqual(len(tiered_opts), 1)
+        self.assertGreater(tiered_opts[0].wave_troops, 50)
+        self.assertLessEqual(tiered_opts[0].wave_troops, 100)
+
+
 if __name__ == "__main__":
     unittest.main()

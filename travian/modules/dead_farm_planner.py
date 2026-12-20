@@ -320,8 +320,10 @@ def evaluate_village_unit_option(
     if needed_for_haul > unit_floor:
         candidates.append(needed_for_haul)
     if max_wave_troops is not None:
-        cap = max(unit_floor, int(max_wave_troops))
-        candidates = [min(c, cap) for c in candidates if unit_floor <= cap]
+        cap = int(max_wave_troops)
+        if cap < unit_floor:
+            return None
+        candidates = [min(c, cap) for c in candidates]
 
     best_opt: DeadFarmOption | None = None
     for n in dict.fromkeys(candidates):
@@ -716,9 +718,47 @@ def plan_per_village_dead_farms(
     plans: dict[int, PerVillagePlan] = {}
     for raider in enabled_raiders:
         v_targets = targets_by_raider[raider.village_id]
-        sub_plan = plan_dead_farm_allocations(
-            v_targets,
+        tiered_targets = []
+        probe_targets = []
+        for t in v_targets:
+            m = metrics_map.get(int(t["village_id"]))
+            if m is not None and m.raid_count >= min_raids:
+                tiered_targets.append(t)
+            else:
+                probe_targets.append(t)
+
+        # Tiered targets get first claim on surplus with max_wave_troops (default 100)
+        tiered_plan = plan_dead_farm_allocations(
+            tiered_targets,
             [raider],
+            raid_metrics_by_vid=metrics_map,
+            min_efficiency_ratio=min_efficiency_ratio,
+            world_speed=world_speed,
+            troop_speed_multiplier=troop_speed_multiplier,
+            wave_interval_minutes=wave_interval_minutes,
+            max_expected_loss=max_expected_loss,
+            map_radius=map_radius,
+            min_history_raids=min_raids,
+            scout_capture_ratio=scout_capture_ratio,
+            max_wave_troops=max_wave_troops,
+            excluded_alliances=excluded_alliances,
+            excluded_players=excluded_players,
+        )
+        rem_after_tiered = dict(tiered_plan.remaining_surplus.get(raider.village_id, {}))
+        raider_for_probe = VillageSupply(
+            village_id=raider.village_id,
+            name=raider.name,
+            x=raider.x,
+            y=raider.y,
+            tribe=raider.tribe,
+            available_troops=rem_after_tiered,
+            tournament_square=raider.tournament_square,
+            smithy_levels=raider.smithy_levels,
+            population=raider.population,
+        )
+        probe_plan = plan_dead_farm_allocations(
+            probe_targets,
+            [raider_for_probe],
             raid_metrics_by_vid=metrics_map,
             min_efficiency_ratio=min_efficiency_ratio,
             world_speed=world_speed,
@@ -733,26 +773,17 @@ def plan_per_village_dead_farms(
             excluded_players=excluded_players,
         )
 
-        probe_allocs: list[DeadFarmOption] = []
-        tiered_allocs: list[DeadFarmOption] = []
-        for opt in sub_plan.allocations:
-            m = metrics_map.get(opt.target_village_id)
-            if m is None or m.raid_count < min_raids:
-                probe_allocs.append(opt)
-            else:
-                tiered_allocs.append(opt)
-
         sv = scout_by_raider.get(raider.village_id)
         plans[raider.village_id] = PerVillagePlan(
             source_village_id=raider.village_id,
             source_village_name=raider.name,
             scout_village_id=sv.village_id if sv else None,
             scout_village_name=sv.name if sv else None,
-            probe_allocations=probe_allocs,
-            tiered_allocations=tiered_allocs,
-            unprofitable_village_ids=list(sub_plan.unprofitable_village_ids),
-            skipped_no_troops_ids=list(sub_plan.skipped_no_troops_ids),
-            remaining_surplus=dict(sub_plan.remaining_surplus.get(raider.village_id, {})),
+            probe_allocations=list(probe_plan.allocations),
+            tiered_allocations=list(tiered_plan.allocations),
+            unprofitable_village_ids=list(tiered_plan.unprofitable_village_ids) + list(probe_plan.unprofitable_village_ids),
+            skipped_no_troops_ids=list(tiered_plan.skipped_no_troops_ids) + list(probe_plan.skipped_no_troops_ids),
+            remaining_surplus=dict(probe_plan.remaining_surplus.get(raider.village_id, {})),
         )
 
     return plans

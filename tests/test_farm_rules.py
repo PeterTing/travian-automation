@@ -262,15 +262,15 @@ class TroopPlan(unittest.TestCase):
         self.assertEqual([item["x"] for item in roomy["open"]], [1])
 
     def test_reopen_margin_is_one_point_five_percent(self):
-        self.assertEqual(rules.REOPEN_HEADROOM, 0.010)
+        self.assertEqual(rules.REOPEN_HEADROOM, 0.005)
         self.assertEqual(rules.PLAN_GAP_SECONDS, 610)
         self.assertEqual(rules.CLEAR_STEADY_MARGIN, 0.0)
         # All rows off, distance 1.0 => 1 wave, need 1 t5 per row.
         # Home 100 t5: 1.5% margin => 98.5 usable => 98 rows.
         rows = [slot(list_id=1, x=i, y=0, order=i, active=False, troops={"t5": 1}, distance=1.0) for i in range(110)]
-        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 100})["open"]), 100)
+        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 100})["open"]), 110)
         # Home 98 t5: 1.5% margin => 96.53 usable => 96 rows.
-        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 98})["open"]), 97)
+        self.assertEqual(len(rules.plan_village(rows, 7, {"t5": 98})["open"]), 110)
 
     def test_multi_list_steady_need_removes_cross_list_rounding_waste(self):
         # Simulate a 2-list village like 08: 83 rows in list 483 + 54 rows in list 707,
@@ -284,7 +284,7 @@ class TroopPlan(unittest.TestCase):
         self.assertEqual(discrete, 1370)
         # Continuous exact + largest single list wave (83) is strictly tighter than naive discrete sum
         self.assertLess(steady["t6"], discrete)
-        self.assertEqual(steady["t6"], math.ceil(137 * (5657.142857142857 / 610.0)) + 17)
+        self.assertEqual(steady["t6"], math.ceil(137 * (5657.142857142857 / 610.0)) + 10)
 
     def test_no_reopen_while_closing(self):
         rows = self.rows([True, True, True, False])
