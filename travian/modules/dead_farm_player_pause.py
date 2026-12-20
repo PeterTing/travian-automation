@@ -197,6 +197,62 @@ def load_owner_index(store, server: str) -> OwnerIndex:
     return idx
 
 
+
+def _undersized_wave(slot: dict[str, Any], source_tribe: int | None, target_tribe: int | None) -> bool:
+    """True when the slot's wave is below the zero-loss floor against base village defence.
+
+    A red/yellow sword from such a wave (e.g. 1 t1 against base defence 10) means our wave was
+    too small, not that the target has defenders, so it must not lock the whole player.
+    """
+    troops = slot.get("troops") or slot.get("troop") or {}
+    if not isinstance(troops, dict) or not source_tribe:
+        return False
+    units = {str(u): int(c or 0) for u, c in troops.items() if int(c or 0) > 0 and str(u) != "t10"}
+    if not units:
+        return False
+    try:
+        from travian.modules.dead_farm_combat import min_troops_for_unit, solve_min_zero_loss_troops
+    except Exception:
+        return False
+    floors = []
+    for u in units:
+        floor = max(1, int(min_troops_for_unit(int(source_tribe), u) or 1))
+        try:
+            sol = solve_min_zero_loss_troops(
+                attacker_tribe=int(source_tribe),
+                unit=u,
+                defender_tribe=int(target_tribe or 1),
+            )
+        except Exception:
+            sol = None
+        if sol is not None:
+            floor = max(floor, int(sol.n_min))
+        floors.append(floor)
+    if not floors:
+        return False
+    return sum(units.values()) < min(floors)
+
+
+def _tribe_by_village(store, server: str) -> dict[int, int]:
+    out: dict[int, int] = {}
+    try:
+        with store._connect() as conn:
+            dates = [r[0] for r in conn.execute(
+                "SELECT DISTINCT snapshot_date FROM village_snapshots WHERE server = ? ORDER BY snapshot_date",
+                (server,),
+            )]
+            if dates:
+                for r in conn.execute(
+                    "SELECT village_id, tribe_id FROM village_snapshots WHERE server = ? AND snapshot_date = ?",
+                    (server, dates[-1]),
+                ):
+                    out[int(r[0])] = int(r[1] or 0)
+            for r in conn.execute("SELECT village_id, tribe_id FROM dead_farm_targets WHERE server = ?", (server,)):
+                out.setdefault(int(r[0]), int(r[1] or 0))
+    except Exception:
+        pass
+    return out
+
 def collect_troop_triggers(
     store,
     server: str,
@@ -242,21 +298,43 @@ def collect_troop_triggers(
         if sl.get("list_id") is not None:
             rows_by_lid.setdefault(int(sl["list_id"]), []).append(sl)
     name_by_lid: dict[int, dict] = {int(fl["id"]): fl for fl in (farm_lists or []) if fl.get("id") is not None}
+    tribes = _tribe_by_village(store, server)
+    undersized_vids: set[int] = set()
+    adequate_vids: set[int] = set()
     for lid, fl in name_by_lid.items():
         lslots = rows_by_lid.get(lid, [])
         if is_oasis_farm_list(fl, lslots):
             continue
+        src_vid = fl.get("village_id")
         for sl in lslots:
             if sl.get("x") is None or sl.get("y") is None:
                 continue
             if _slot_colour(sl) not in {"red", "yellow"}:
                 continue
+            skip_live = False
+            o_chk = owners.owner_for(sl.get("x"), sl.get("y"), sl.get("target_id"))
+            if o_chk:
+                src_tribe = tribes.get(int(src_vid)) if src_vid is not None else None
+                if src_tribe is None and sl.get("village_id") is not None:
+                    src_tribe = tribes.get(int(sl["village_id"]))
+                tgt_tribe = tribes.get(int(o_chk["village_id"]))
+                if _undersized_wave(sl, src_tribe, tgt_tribe):
+                    undersized_vids.add(int(o_chk["village_id"]))
+                    skip_live = True
+                else:
+                    adequate_vids.add(int(o_chk["village_id"]))
             o = owners.owner_for(sl.get("x"), sl.get("y"), sl.get("target_id"))
-            if not o:
+            if not o or skip_live:
                 continue
             at = _as_ts(sl.get("raid_at"))
             raw.append((int(o["village_id"]), "sword_loss", at, f"live:{sl.get('slot_id')}:{sl.get('raid_at') or ''}"))
 
+    undersized_only = undersized_vids - adequate_vids
+    if undersized_only:
+        raw = [
+            item for item in raw
+            if not (item[1] == "sword_loss" and int(item[0]) in undersized_only)
+        ]
     events: dict[str, dict[str, Any]] = {}
     for vid, reason, at, evid in raw:
         o = owners.by_vid.get(int(vid))

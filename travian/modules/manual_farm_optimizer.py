@@ -23,6 +23,7 @@ from typing import Any
 
 from travian.modules.dead_farm_combat import (
     get_unit_stats,
+    min_troops_for_unit,
     solve_min_zero_loss_troops,
 )
 from travian.modules.dead_farm_map import DeadFarmStore, RaidMetrics
@@ -532,25 +533,29 @@ def build_manual_optimization_plan(
                 last_cap = booty_max if booty_max > 0 else cur_cap
                 last_fill = float(last_haul) / float(max(1, last_cap))
 
-                n_min = 1
-                if max(wall_lv, res_lv, pal_lv, cc_lv) > 0:
-                    sol = solve_min_zero_loss_troops(
-                        attacker_tribe=tribe,
-                        unit=unit,
-                        defender_tribe=int(tgt.get("tribe_id") or snap.get("tribe_id") or 1),
-                        wall_level=wall_lv,
-                        residence_level=max(res_lv, pal_lv, cc_lv),
-                        attacker_pop=float(vpops.get(svid) or 500.0),
-                        defender_pop=float(tgt.get("population") or snap.get("population") or 50.0),
-                    )
-                    if sol is not None:
-                        n_min = max(1, int(sol.n_min))
+                # Always solve, even with wall/residence 0: every village has base defence (10),
+                # so low-attack units such as t1 need n_min >= 2. Unscouted manual targets have no
+                # defence record and default to 0, which previously left n_min = 1 (t1=1 wiped).
+                n_min = _zero_loss_floor(
+                    attacker_tribe=tribe,
+                    unit=unit,
+                    defender_tribe=int(tgt.get("tribe_id") or snap.get("tribe_id") or 1),
+                    wall_level=wall_lv,
+                    residence_level=max(res_lv, pal_lv, cc_lv),
+                    attacker_pop=float(vpops.get(svid) or 500.0),
+                    defender_pop=float(tgt.get("population") or snap.get("population") or 50.0),
+                )
 
                 want: int | None = None
                 reason = ""
                 detail = ""
 
-                if m is not None and m.raid_count >= 2:
+                if cur_troops < n_min:
+                    # Row already below the zero-loss floor (e.g. t1=1): restore it before anything else.
+                    want = n_min
+                    reason = "restore_below_n_min"
+                    detail = f"cur={cur_troops} n_min={n_min}"
+                elif m is not None and m.raid_count >= 2:
                     ref_haul = max(float(m.steady_haul if m.steady_haul is not None else m.avg_haul), float(last_haul))
                     avg_fill = float(m.avg_haul) / float(max(1, cur_cap))
                     if avg_fill < downsize_avg_fill and last_fill < downsize_last_fill and cur_troops > n_min:
@@ -614,28 +619,33 @@ def build_manual_optimization_plan(
                 last_cap = booty_max if booty_max > 0 else cur_cap
                 last_fill = float(last_haul) / float(max(1, last_cap))
 
-                n_min_total = len(units_map)
-                if max(wall_lv, res_lv, pal_lv, cc_lv) > 0:
-                    min_sols = []
-                    for u in units_map:
-                        sol = solve_min_zero_loss_troops(
-                            attacker_tribe=tribe,
-                            unit=u,
-                            defender_tribe=int(tgt.get("tribe_id") or snap.get("tribe_id") or 1),
-                            wall_level=wall_lv,
-                            residence_level=max(res_lv, pal_lv, cc_lv),
-                            attacker_pop=float(vpops.get(svid) or 500.0),
-                            defender_pop=float(tgt.get("population") or snap.get("population") or 50.0),
-                        )
-                        if sol is not None:
-                            min_sols.append(int(sol.n_min))
-                    if min_sols:
-                        n_min_total = max(len(units_map), min(min_sols))
+                # Same base-defence floor as single-unit rows: the wave is safe once its total
+                # reaches the smallest single-unit zero-loss count (never below one per unit).
+                min_sols = [
+                    _zero_loss_floor(
+                        attacker_tribe=tribe,
+                        unit=u,
+                        defender_tribe=int(tgt.get("tribe_id") or snap.get("tribe_id") or 1),
+                        wall_level=wall_lv,
+                        residence_level=max(res_lv, pal_lv, cc_lv),
+                        attacker_pop=float(vpops.get(svid) or 500.0),
+                        defender_pop=float(tgt.get("population") or snap.get("population") or 50.0),
+                    )
+                    for u in units_map
+                ]
+                n_min_total = max(len(units_map), min(min_sols)) if min_sols else len(units_map)
 
                 want_map: dict[str, int] | None = None
                 reason = ""
                 detail = ""
-                if m is not None and m.raid_count >= 2:
+                if cur_total < n_min_total:
+                    cand_map = dict(units_map)
+                    while sum(cand_map.values()) < n_min_total:
+                        cand_map[sorted(cand_map)[0]] += 1
+                    want_map = cand_map
+                    reason = "restore_below_n_min"
+                    detail = f"cur={units_map} n_min={n_min_total}"
+                elif m is not None and m.raid_count >= 2:
                     ref_haul = max(float(m.steady_haul if m.steady_haul is not None else m.avg_haul), float(last_haul))
                     avg_fill = float(m.avg_haul) / float(max(1, cur_cap))
                     if avg_fill < downsize_avg_fill and last_fill < downsize_last_fill and cur_total > n_min_total:
@@ -727,6 +737,32 @@ def build_manual_optimization_plan(
 
 
 
+
+def _zero_loss_floor(
+    *,
+    attacker_tribe: int,
+    unit: str,
+    defender_tribe: int,
+    wall_level: int,
+    residence_level: int,
+    attacker_pop: float,
+    defender_pop: float,
+) -> int:
+    """Minimum zero-loss wave for one unit, including the base village defence when wall = 0."""
+    floor = max(1, int(min_troops_for_unit(attacker_tribe, unit) or 1))
+    sol = solve_min_zero_loss_troops(
+        attacker_tribe=attacker_tribe,
+        unit=unit,
+        defender_tribe=defender_tribe,
+        wall_level=wall_level,
+        residence_level=residence_level,
+        attacker_pop=attacker_pop,
+        defender_pop=defender_pop,
+    )
+    if sol is None:
+        return floor
+    return max(floor, int(sol.n_min))
+
 def _scroll_slot_into_dom(page, list_id: int, slot_id: Any, max_steps: int = 40) -> bool:
     """Long farm lists only draw rows scrolled into view; scroll until the slot row exists.
 
@@ -779,6 +815,51 @@ def _dom_click(locator) -> bool:
         return False
 
 
+
+def _slot_menu_dom_click(page, slot_id: Any) -> bool:
+    """Open a slot's context menu by re-finding the row in the live DOM.
+
+    Virtualized farm lists re-render rows while Playwright resolves a locator, so a
+    locator captured earlier can be detached (evaluate throws -> menu_click:dom_failed).
+    Looking the row up by data-slot-id at click time avoids the stale element.
+    """
+    try:
+        return bool(page.evaluate(
+            """(slotId) => {
+                const inp = document.querySelector('tr.slot input[data-slot-id="' + slotId + '"]');
+                const row = inp ? inp.closest('tr.slot') : null;
+                if (!row) return false;
+                const a = row.querySelector('td.openContextMenu a') || row.querySelector('td.openContextMenu');
+                if (!a) return false;
+                a.scrollIntoView({block: 'center'});
+                for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+                    const Ev = type.startsWith('pointer') && window.PointerEvent ? PointerEvent : MouseEvent;
+                    a.dispatchEvent(new Ev(type, {bubbles: true, cancelable: true, view: window}));
+                }
+                return true;
+            }""",
+            str(slot_id),
+        ))
+    except Exception:
+        return False
+
+
+def _edit_entry_dom_click(page) -> bool:
+    """Click the visible context-menu Edit entry from the live DOM (stale-locator safe)."""
+    try:
+        return bool(page.evaluate(
+            """() => {
+                const btns = [...document.querySelectorAll('.contextMenuWrapper button.entry.edit')]
+                    .filter((b) => b.offsetParent !== null || b.getClientRects().length);
+                const b = btns[btns.length - 1];
+                if (!b) return false;
+                b.click();
+                return true;
+            }"""
+        ))
+    except Exception:
+        return False
+
 def _edit_manual_slot_troops_ui(
     page,
     list_id: int,
@@ -829,15 +910,28 @@ def _edit_manual_slot_troops_ui(
             menu.first.scroll_into_view_if_needed(timeout=2_000)
         except Exception:
             pass
-        try:
-            if attempt == 0:
+        clicked = False
+        if attempt == 0:
+            try:
                 menu.first.click(timeout=5_000, force=True)
-            elif not _dom_click(menu.first):
+                clicked = True
+            except Exception as exc:
+                last_fail = f"menu_click:{type(exc).__name__}"
+        if not clicked:
+            # Re-locate the row by slot id: dismiss leftovers, centre it, then click fresh DOM.
+            _dismiss_open_dialogs(page)
+            _dismiss_context_menu(page)
+            if row.count() == 0:
+                _scroll_slot_into_dom(page, int(list_id), slot_id)
+            try:
+                row.first.evaluate("el => el.scrollIntoView({block: 'center'})")
+            except Exception:
+                pass
+            clicked = _slot_menu_dom_click(page, slot_id)
+            if not clicked and menu.count() > 0:
+                clicked = _dom_click(menu.first)
+            if not clicked:
                 last_fail = "menu_click:dom_failed"
-                continue
-        except Exception as exc:
-            last_fail = f"menu_click:{type(exc).__name__}"
-            if not _dom_click(menu.first):
                 continue
         for _ in range(8):
             page.wait_for_timeout(250)
@@ -854,7 +948,7 @@ def _edit_manual_slot_troops_ui(
     try:
         edit_btn.first.click(timeout=5_000, force=True)
     except Exception as exc:
-        if not _dom_click(edit_btn.first):
+        if not _edit_entry_dom_click(page) and not _dom_click(edit_btn.first):
             _dismiss_context_menu(page)
             return False, f"edit_click:{type(exc).__name__}"
 
