@@ -37,6 +37,7 @@ name = "dead_farm"
 
 # Light probe wave for auto-dead-probe targets not yet proven by a green raid with loot.
 PROBE_UNPROVEN_MAX_TROOPS = 10
+PROBE_UNPROVEN_SMALL_TROOPS = 5
 # Consecutive green raids with haul 0 (carry > 0) before a probe target is parked as zero_haul_cranny.
 ZERO_HAUL_LOCK_RAIDS = 2
 DEFAULT_DB_PATH = Path("data/dead_farms.sqlite3")
@@ -2101,46 +2102,88 @@ def run_dead_farm_cycle(
     except Exception as _exc:
         print(f"dead_farm: surplus rebalance skipped {type(_exc).__name__}: {_exc}", flush=True)
 
-    # 3b3. Unproven probe rows raid with a small probe wave. Probe sizing used the scouted
-    # resource estimate (up to the 50-troop probe cap), so unproven targets were hit with 30-50
-    # troops (carry 1,800-5,000) and lost them when defended (live -20|97: 50 Clubswingers, 49 lost).
-    # Until a green raid with loot proves the target empty, keep probe waves at a light probe size.
+    # 3b3. Wave sizing follows Peter's rule: troops are driven by BOTH the passive-defence
+    # minimum (n_min from wall + residence/palace/command centre, for zero losses) AND the
+    # lootable resources.
+    #  - Unproven auto-dead-probe targets: raw scouted resources may sit in a cranny (live
+    #    Jeanette -24|69: 9,200 scouted, 0/3000 hauled), so never size up to the 50-troop probe
+    #    cap from them. Send a small zero-loss probe: max(n_min, 5), never above
+    #    max(n_min, 10), until a green raid with loot proves the target.
+    #  - Proven targets: size from the actual steady haul, max(n_min, ceil(actual_haul / carry)),
+    #    so a small-haul target with low wall/residence keeps a small wave.
     try:
+        import math as _pc_math
         from dataclasses import replace as _pc_replace
+        from travian.modules.dead_farm_combat import get_unit_stats as _pc_stats
 
         confirmed_green = {
             vid for vid, item in (raid_summary or {}).items() if item.get("confirmed_green_haul")
         }
+        tribe_by_vid = {int(v.village_id): v.tribe for v in villages_list}
+
+        def _floor(opt) -> int:
+            return max(1, int(opt.n_min or 1))
+
+        def _resize(opt, n):
+            waves = max(1, int(opt.waves_in_flight or 1))
+            return _pc_replace(opt, wave_troops=int(n), committed_troops=int(n) * waves)
+
+        def _unproven_size(opt) -> int:
+            floor = _floor(opt)
+            want = max(floor, PROBE_UNPROVEN_SMALL_TROOPS)
+            limit = max(floor, PROBE_UNPROVEN_MAX_TROOPS)
+            cur = int(opt.wave_troops or 0)
+            return max(floor, min(cur, want, limit)) if cur > 0 else want
+
+        def _proven_size(opt):
+            src = str(opt.haul_source or "")
+            if not src.startswith("raid_history"):
+                return None
+            stats = _pc_stats(tribe_by_vid.get(int(opt.source_village_id)), str(opt.unit)) or {}
+            carry = int(stats.get("carry") or 0)
+            if carry <= 0 or float(opt.expected_haul or 0) <= 0:
+                return None
+            floor = _floor(opt)
+            want = max(floor, int(_pc_math.ceil(float(opt.expected_haul) / carry)))
+            cur = int(opt.wave_troops or 0)
+            return want if cur > want else None
+
         capped_notes = []
         for _vid, _vp in list(per_village_plans.items()):
             new_probes = []
             for opt in _vp.probe_allocations:
                 tvid = int(opt.target_village_id)
-                if tvid not in confirmed_green and int(opt.wave_troops or 0) > PROBE_UNPROVEN_MAX_TROOPS:
-                    capped_notes.append(f"{opt.target_x}|{opt.target_y}:{opt.wave_troops}->{PROBE_UNPROVEN_MAX_TROOPS}")
-                    waves = max(1, int(opt.waves_in_flight or 1))
-                    opt = _pc_replace(
-                        opt,
-                        wave_troops=PROBE_UNPROVEN_MAX_TROOPS,
-                        committed_troops=PROBE_UNPROVEN_MAX_TROOPS * waves,
-                    )
+                if tvid not in confirmed_green:
+                    n = _unproven_size(opt)
+                    if n != int(opt.wave_troops or 0):
+                        capped_notes.append(f"{opt.target_x}|{opt.target_y}:{opt.wave_troops}->{n}")
+                        opt = _resize(opt, n)
+                else:
+                    n = _proven_size(opt)
+                    if n is not None:
+                        capped_notes.append(f"{opt.target_x}|{opt.target_y}:{opt.wave_troops}->{n}")
+                        opt = _resize(opt, n)
                 new_probes.append(opt)
-            per_village_plans[_vid] = _pc_replace(_vp, probe_allocations=new_probes)
+            new_tiered = []
+            for opt in _vp.tiered_allocations:
+                n = _proven_size(opt)
+                if n is not None:
+                    capped_notes.append(f"{opt.target_x}|{opt.target_y}:{opt.wave_troops}->{n}")
+                    opt = _resize(opt, n)
+                new_tiered.append(opt)
+            per_village_plans[_vid] = _pc_replace(_vp, probe_allocations=new_probes, tiered_allocations=new_tiered)
         for _vid, _fts in list(fast_track_by_raider.items()):
-            fast_track_by_raider[_vid] = [
-                _pc_replace(
-                    o,
-                    wave_troops=PROBE_UNPROVEN_MAX_TROOPS,
-                    committed_troops=PROBE_UNPROVEN_MAX_TROOPS * max(1, int(o.waves_in_flight or 1)),
-                )
-                if int(o.target_village_id) not in confirmed_green and int(o.wave_troops or 0) > PROBE_UNPROVEN_MAX_TROOPS
-                else o
-                for o in _fts
-            ]
+            new_fts = []
+            for o in _fts:
+                if int(o.target_village_id) not in confirmed_green:
+                    n = _unproven_size(o)
+                    o = _resize(o, n) if n != int(o.wave_troops or 0) else o
+                new_fts.append(o)
+            fast_track_by_raider[_vid] = new_fts
         if capped_notes:
-            print("dead_farm: unproven probe cap " + " ".join(capped_notes[:40]), flush=True)
+            print("dead_farm: wave sizing " + " ".join(capped_notes[:40]), flush=True)
     except Exception as _exc:
-        print(f"dead_farm: unproven probe cap skipped {type(_exc).__name__}: {_exc}", flush=True)
+        print(f"dead_farm: wave sizing skipped {type(_exc).__name__}: {_exc}", flush=True)
 
     # Compute single canonical owner village per target coord across all bot-managed lists
     # so moved targets and any pre-existing cross-village duplicates are cleanly deactivated
