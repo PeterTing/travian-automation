@@ -2436,6 +2436,28 @@ def run_dead_farm_cycle(
     except Exception as _exc:
         print(f"dead_farm: surplus activation skipped {type(_exc).__name__}: {_exc}", flush=True)
 
+    # 3d. Player-wide troop lockout: any target that showed troops (scout defenders / scout wiped
+    # out / red or yellow sword) locks ALL villages of its owner. Record incidents before the UI
+    # sync so locked players' villages are never re-added or re-enabled in this cycle.
+    player_locked_coords: set[tuple[int, int]] = set()
+    try:
+        from travian.modules.dead_farm_player_pause import (
+            collect_troop_triggers,
+            load_owner_index,
+            locked_player_coords,
+            record_trigger_incidents,
+        )
+
+        _pp_owners = load_owner_index(db, server)
+        _pp_events = collect_troop_triggers(
+            db, server, _pp_owners, farm_lists=live_farm_lists, slots=live_slots
+        )
+        record_trigger_incidents(db, server, _pp_events, own_player_ids=own_player_ids, now=ts)
+        player_locked_coords = locked_player_coords(db, server, _pp_owners)
+    except Exception as _pp_exc:
+        print(f"dead_farm: player_pause pre-sync skipped {type(_pp_exc).__name__}: {_pp_exc}", flush=True)
+
+    player_pause_blocked_sync: list[str] = []
     # 4. Apply tiered sync plans to bot-managed auto-dead-* lists (never touches non-auto-dead-* lists).
     # Pass 4a: execute all deactivate actions across all villages FIRST so moved/duplicate rows
     # are deactivated on the old village before being added on the new village.
@@ -2463,6 +2485,21 @@ def run_dead_farm_cycle(
 
         for vid, splan in sync_plans.items():
             rest_actions = [a for a in splan.actions if a.action != "deactivate"]
+            if player_locked_coords:
+                _kept_actions = []
+                for _a in rest_actions:
+                    if (
+                        (int(_a.x), int(_a.y)) in player_locked_coords
+                        and _a.action in ("add", "move")
+                    ) or (
+                        (int(_a.x), int(_a.y)) in player_locked_coords
+                        and _a.action == "update_troops"
+                        and bool(_a.active)
+                    ):
+                        player_pause_blocked_sync.append(f"{_a.action}:{_a.to_list}:{_a.x}|{_a.y}")
+                        continue
+                    _kept_actions.append(_a)
+                rest_actions = _kept_actions
             if not splan.lists_to_create and not any(a.action != "noop" for a in rest_actions):
                 continue
             rres = apply_tiered_sync_plan(
@@ -2745,6 +2782,52 @@ def run_dead_farm_cycle(
     except Exception as _mexc:
         print(f"dead_farm: manual_opt phase error {type(_mexc).__name__}: {_mexc}", flush=True)
 
+    # 4c. Player-wide troop pause: switch off every active row of every village owned by a
+    # troop-locked player across all non-oasis lists (auto-dead-* and manual), and send one
+    # Telegram alert per incident.
+    player_pause_summary: dict[str, Any] = {"skipped": True}
+    try:
+        from travian.modules.dead_farm_player_pause import run_player_troop_pause
+
+        def _pp_reload_live():
+            _lv = load_live_dead_farm_context(page, config, db, server)
+            return _lv.get("farm_lists") or [], _lv.get("slots") or []
+
+        _pp_lists = (after.get("farm_lists") if "after" in locals() and isinstance(after, dict) else None) or live_farm_lists
+        _pp_slots = (after.get("slots") if "after" in locals() and isinstance(after, dict) else None) or live_slots
+        player_pause_summary = run_player_troop_pause(
+            page,
+            db,
+            server,
+            farm_lists=_pp_lists,
+            slots=_pp_slots,
+            own_player_ids=own_player_ids,
+            dry_run=effective_dry_run or page is None,
+            now=ts,
+            reload_live=_pp_reload_live if page is not None else None,
+        )
+        player_pause_summary["blocked_sync"] = list(player_pause_blocked_sync)
+        print(
+            f"dead_farm: player_pause triggers={player_pause_summary.get('triggers', 0)} "
+            f"new_incidents={player_pause_summary.get('new_incidents', 0)} "
+            f"locked_players={player_pause_summary.get('locked_players', 0)} "
+            f"active_rows_found={player_pause_summary.get('active_rows_found', 0)} "
+            f"paused={player_pause_summary.get('paused', 0)} "
+            f"alerts_sent={player_pause_summary.get('alerts_sent', 0)} "
+            f"alert_errors={player_pause_summary.get('alert_errors', 0)} "
+            f"blocked_sync={len(player_pause_blocked_sync)} "
+            f"errors={len(player_pause_summary.get('errors') or [])}",
+            flush=True,
+        )
+        if player_pause_summary.get("paused_rows"):
+            print("dead_farm: player_pause paused " + " ".join(player_pause_summary["paused_rows"][:40]), flush=True)
+        if player_pause_blocked_sync:
+            print("dead_farm: player_pause blocked_sync " + " ".join(player_pause_blocked_sync[:20]), flush=True)
+        if player_pause_summary.get("errors"):
+            print(f"dead_farm: player_pause errors {player_pause_summary['errors'][:6]}", flush=True)
+    except Exception as _pp_exc:
+        print(f"dead_farm: player_pause phase error {type(_pp_exc).__name__}: {_pp_exc}", flush=True)
+
     catapult_dispatches: list[dict[str, Any]] = []
     try:
         cata_enabled = bool(get_param(config, "dead_farm.catapult_enabled"))
@@ -2900,4 +2983,5 @@ def run_dead_farm_cycle(
         "ui_sync_results": ui_sync_results,
         "catapult_dispatches": catapult_dispatches,
         "manual_opt_summary": manual_opt_summary,
+        "player_pause_summary": player_pause_summary,
     }
