@@ -1283,6 +1283,30 @@ def _managed_list_rank(lname: str, pending_list_name: str, failed_list_name: str
     return 3
 
 
+def _prefer_live_managed_slot(
+    prev_slot: dict[str, Any] | None,
+    cand_slot: dict[str, Any],
+    pending_list_name: str,
+    failed_list_name: str,
+) -> dict[str, Any]:
+    """Pick which live managed copy of one target represents it.
+
+    An active copy always beats an inactive one (an inactive copy in auto-dead-probe/failed
+    must not hide the active auto-dead-1-10 row); ties go to the higher managed-list rank.
+    """
+    if prev_slot is None:
+        return cand_slot
+    prev_key = (
+        1 if prev_slot.get('active') else 0,
+        _managed_list_rank(str(prev_slot.get('list_name') or ''), pending_list_name, failed_list_name),
+    )
+    cand_key = (
+        1 if cand_slot.get('active') else 0,
+        _managed_list_rank(str(cand_slot.get('list_name') or ''), pending_list_name, failed_list_name),
+    )
+    return cand_slot if cand_key >= prev_key else prev_slot
+
+
 def _sync_live_slot_state(db, server, tvid, lname, active, pending_list_name, failed_list_name) -> None:
     key = (str(server), int(tvid))
     score = (1 if active else 0, _managed_list_rank(lname, pending_list_name, failed_list_name))
@@ -1998,20 +2022,9 @@ def run_dead_farm_cycle(
                     "troops": sl_troops,
                 }
                 _vmap = live_slots_by_village.setdefault(int(svid), {})
-                _prev_slot = _vmap.get(tvid)
-                if _prev_slot is None:
-                    _vmap[tvid] = _cand_slot
-                else:
-                    _prev_key = (
-                        1 if _prev_slot.get("active") else 0,
-                        _managed_list_rank(str(_prev_slot.get("list_name") or ""), pending_list_name, failed_list_name),
-                    )
-                    _cand_key = (
-                        1 if _cand_slot.get("active") else 0,
-                        _managed_list_rank(lname, pending_list_name, failed_list_name),
-                    )
-                    if _cand_key >= _prev_key:
-                        _vmap[tvid] = _cand_slot
+                _vmap[tvid] = _prefer_live_managed_slot(
+                    _vmap.get(tvid), _cand_slot, pending_list_name, failed_list_name
+                )
 
     effective_slots_by_village = (
         existing_slots_by_village if existing_slots_by_village is not None else live_slots_by_village
