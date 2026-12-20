@@ -542,6 +542,11 @@ def clear_wave(
     for key, value in units.items():
         after[key] = after.get(key, 0) - value
     checked = [key for key in units]
+    # The slowest-cavalry escort is a single troop that oasis rows use only in small numbers and
+    # that returns with every raid; reserving a whole burst of it kept planned 08 reopens blocked
+    # (live: demand_reserve left t6 ~29-47 < need 61 while the clearing unit t4 had ~130-220 home).
+    # Its burst reserve is checked against the village total (home + waves on the road) instead.
+    burst_checked = [key for key in checked if key == unit]
     reserve = 0
     if demand:
         # One burst (the next send of every open row). Older callers without burst fall back to window.
@@ -552,11 +557,20 @@ def clear_wave(
             base = int(burst.get(key, 0)) + int(pending.get(key, 0)) + int((row_troops or {}).get(key, 0) or 0)
             needs[key] = math.ceil(base * CLEAR_DEMAND_BUFFER)
         reserve = needs.get(unit, 0)
-        short = [key for key in checked if after.get(key, 0) < needs[key]]
+        short = [key for key in burst_checked if after.get(key, 0) < needs[key]]
         if short:
             key = short[0]
             return {"skip": "demand_reserve", "unit": key, "left": after.get(key, 0), "need": needs[key], "reserve": needs[key]}
         total = demand.get("total")
+        for key in checked:
+            if key == unit or key not in needs:
+                continue
+            if total:
+                have = int(total.get(key, 0)) - int((demand.get("clearing_out") or {}).get(key, 0)) - units.get(key, 0)
+            else:
+                have = after.get(key, 0)
+            if have < needs[key]:
+                return {"skip": "demand_reserve", "unit": key, "left": have, "need": needs[key], "reserve": needs[key]}
         if total:
             steady = demand.get("steady") or {}
             out = demand.get("clearing_out") or {}

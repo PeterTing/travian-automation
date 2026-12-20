@@ -945,6 +945,101 @@ class DeadFarmStore:
             ).fetchall()
         return {int(r["village_id"]): dict(r) for r in rows}
 
+    def own_alliance(
+        self,
+        server: str,
+        *,
+        own_village_ids: Iterable[int] = (),
+        own_player_ids: Iterable[int] = (),
+    ) -> dict:
+        """Resolve our own player ids and alliance (id + tag) from the latest map.sql snapshot.
+
+        Uses our own village ids (game state / bot config) and, as a fallback, our own player ids,
+        so the answer follows alliance changes on every new daily snapshot.
+        Returns {"player_ids": set[int], "alliance_ids": set[int], "alliance_names": set[str]}.
+        """
+        out = {"player_ids": set(), "alliance_ids": set(), "alliance_names": set()}
+        vids = sorted({int(v) for v in own_village_ids if v is not None})
+        pids = sorted({int(v) for v in own_player_ids if v is not None})
+        dates = self.snapshot_dates(server)
+        if not dates or (not vids and not pids):
+            out["player_ids"] |= set(pids)
+            return out
+        latest = dates[-1]
+        rows = []
+        with self._connect() as conn:
+            if vids:
+                ph = ",".join("?" for _ in vids)
+                rows += conn.execute(
+                    f"SELECT player_id, alliance_id, alliance_name FROM village_snapshots "
+                    f"WHERE server = ? AND snapshot_date = ? AND village_id IN ({ph})",
+                    [server, latest, *vids],
+                ).fetchall()
+            found_pids = {int(r["player_id"]) for r in rows if r["player_id"] is not None} | set(pids)
+            if found_pids:
+                ph = ",".join("?" for _ in found_pids)
+                rows += conn.execute(
+                    f"SELECT player_id, alliance_id, alliance_name FROM village_snapshots "
+                    f"WHERE server = ? AND snapshot_date = ? AND player_id IN ({ph})",
+                    [server, latest, *sorted(found_pids)],
+                ).fetchall()
+        out["player_ids"] |= found_pids
+        for r in rows:
+            if r["alliance_id"] is not None and int(r["alliance_id"]) > 0:
+                out["alliance_ids"].add(int(r["alliance_id"]))
+            if r["alliance_name"] and str(r["alliance_name"]).strip():
+                out["alliance_names"].add(str(r["alliance_name"]).strip())
+        return out
+
+    def refresh_target_owners_from_latest(self, server: str) -> int:
+        """Copy current owner/alliance from the latest map snapshot into every dead_farm_targets row.
+
+        Existing rows keep the owner/alliance seen when they were discovered (rediscovery skips
+        coordinates already present), so a target whose owner later joined our alliance would
+        otherwise keep a stale alliance and slip past the own-alliance exclusion.
+        """
+        dates = self.snapshot_dates(server)
+        if not dates:
+            return 0
+        latest = dates[-1]
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE dead_farm_targets
+                SET player_id = COALESCE((SELECT v.player_id FROM village_snapshots v
+                        WHERE v.server = dead_farm_targets.server AND v.snapshot_date = ?
+                          AND v.village_id = dead_farm_targets.village_id), player_id),
+                    player_name = COALESCE((SELECT v.player_name FROM village_snapshots v
+                        WHERE v.server = dead_farm_targets.server AND v.snapshot_date = ?
+                          AND v.village_id = dead_farm_targets.village_id), player_name),
+                    alliance_id = (SELECT v.alliance_id FROM village_snapshots v
+                        WHERE v.server = dead_farm_targets.server AND v.snapshot_date = ?
+                          AND v.village_id = dead_farm_targets.village_id),
+                    alliance_name = (SELECT v.alliance_name FROM village_snapshots v
+                        WHERE v.server = dead_farm_targets.server AND v.snapshot_date = ?
+                          AND v.village_id = dead_farm_targets.village_id)
+                WHERE server = ? AND EXISTS (SELECT 1 FROM village_snapshots v
+                        WHERE v.server = dead_farm_targets.server AND v.snapshot_date = ?
+                          AND v.village_id = dead_farm_targets.village_id)
+                """,
+                (latest, latest, latest, latest, server, latest),
+            )
+            return int(cur.rowcount or 0)
+
+    def latest_village_owners_by_coord(self, server: str) -> dict[tuple[int, int], dict]:
+        """(x, y) -> owner/alliance row from the latest map snapshot."""
+        dates = self.snapshot_dates(server)
+        if not dates:
+            return {}
+        latest = dates[-1]
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT village_id, x, y, player_id, player_name, alliance_id, alliance_name "
+                "FROM village_snapshots WHERE server = ? AND snapshot_date = ?",
+                (server, latest),
+            ).fetchall()
+        return {(int(r["x"]), int(r["y"])): dict(r) for r in rows}
+
     def is_scout_report_processed(self, server: str, report_id: str) -> bool:
         """Return True if this scout report_id has already been ingested."""
         rid = str(report_id or "").strip()

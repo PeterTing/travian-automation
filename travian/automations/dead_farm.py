@@ -1275,6 +1275,37 @@ def run_dead_farm_cycle(
         live_farm_lists = live.get("farm_lists")
         live_slots = live.get("slots")
 
+    # 0a. Own alliance can never be raided/scouted ("自己盟不能搶").
+    # Resolve our player + alliance from the latest map.sql snapshot using our own villages,
+    # refresh owner/alliance of every stored target (owners may have joined our alliance later),
+    # and add our alliance id/tag + own player ids to the exclusion lists used by discovery,
+    # scouting, planning, the 1h fast-track and the live UI sync (which deactivates excluded slots).
+    own_alliance_info: dict[str, Any] = {"player_ids": set(), "alliance_ids": set(), "alliance_names": set()}
+    try:
+        db.refresh_target_owners_from_latest(server)
+        own_alliance_info = db.own_alliance(
+            server,
+            own_village_ids=set(own_village_ids) | {v.village_id for v in villages_list},
+            own_player_ids=own_player_ids,
+        )
+    except Exception as exc:
+        print(f"dead_farm: own-alliance lookup failed: {type(exc).__name__}", flush=True)
+    own_player_ids |= {int(x) for x in own_alliance_info.get("player_ids") or set()}
+    own_alliance_ids = {int(x) for x in own_alliance_info.get("alliance_ids") or set()}
+    own_alliance_names = {str(x) for x in own_alliance_info.get("alliance_names") or set()}
+    excl_alliances = list(dict.fromkeys(
+        list(excl_alliances)
+        + sorted(str(a) for a in own_alliance_ids)
+        + sorted(own_alliance_names)
+    ))
+    excl_players = list(dict.fromkeys(list(excl_players) + sorted(str(p) for p in own_player_ids)))
+    if own_alliance_ids or own_alliance_names:
+        print(
+            f"dead_farm: own alliance excluded aid={sorted(own_alliance_ids)} "
+            f"tag={sorted(own_alliance_names)} own_players={sorted(own_player_ids)}",
+            flush=True,
+        )
+
     # 0. Ingest any newly arrived scout reports (idempotent by report_id)
     ingested_reports: list[dict[str, Any]] = []
     if page is not None:
@@ -1297,6 +1328,8 @@ def run_dead_farm_cycle(
             max_population=max_pop,
             excluded_alliance_names=excl_alliances,
             excluded_player_names=excl_players,
+            excluded_alliance_ids=own_alliance_ids,
+            own_player_ids=own_player_ids,
             map_radius=map_radius,
         )
         for cand in cands:
