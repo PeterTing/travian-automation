@@ -507,6 +507,52 @@ def clear_demand(
     return {"steady": steady, "window": window, "burst": burst}
 
 
+def dead_farm_surplus_budget(
+    home: dict,
+    oasis_rows: list,
+    *,
+    tribe=None,
+    total_owned: dict | None = None,
+) -> dict[str, int]:
+    """Single source of truth for per-village, per-unit troop surplus available to dead farms.
+
+    Every village/unit reserves full oasis capacity first (across all configured oasis rows,
+    active or temporarily closed), and only the remaining surplus is available to dead-farm
+    planning and sending:
+    - If oasis_rows is non-empty and NO oasis row is currently active (recovering after a
+      shortage), every unit used by oasis_rows has 0 dead-farm surplus.
+    - Otherwise, caps each unit by BOTH:
+        1. home[u] - ceil(active_oasis_burst[u] * CLEAR_DEMAND_BUFFER)
+        2. total_owned[u] - ceil(all_oasis_steady[u] * CLEAR_DEMAND_BUFFER)  (when total_owned is given)
+    """
+    if not home:
+        return {}
+    out = {str(u): max(0, int(c or 0)) for u, c in home.items()}
+    if not oasis_rows:
+        return out
+    active_oasis = [r for r in oasis_rows if r.get("active")]
+    if not active_oasis:
+        for r in oasis_rows:
+            for u, c in (r.get("troops") or {}).items():
+                if int(c or 0) > 0:
+                    out[str(u)] = 0
+        return out
+    active_dem = clear_demand(tribe, active_oasis, [], None)
+    burst = active_dem.get("burst") or {}
+    all_steady: dict[str, int] = {}
+    if total_owned:
+        all_steady = clear_demand(tribe, oasis_rows, [], None).get("steady") or {}
+    for unit in set(out) | set(burst) | set(all_steady):
+        home_reserve = math.ceil(int(burst.get(unit, 0) or 0) * CLEAR_DEMAND_BUFFER)
+        avail = max(0, int(home.get(unit, 0) or 0) - home_reserve)
+        if total_owned and int(all_steady.get(unit, 0) or 0) > 0:
+            steady_reserve = math.ceil(int(all_steady.get(unit, 0) or 0) * CLEAR_DEMAND_BUFFER)
+            total_avail = max(0, int(total_owned.get(unit, 0) or 0) - steady_reserve)
+            avail = min(avail, total_avail)
+        out[str(unit)] = avail
+    return out
+
+
 def clear_wave(
     tribe,
     row_troops: dict,

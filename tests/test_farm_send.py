@@ -662,16 +662,16 @@ class TestAutoDeadSurplusOnOasisVillage(unittest.TestCase):
         rows = [{"slot_id": 1, "troops": {"t1": 24}}]
         self.assertEqual(surplus_rows_for_auto_dead(rows, {"t1": 116, "t6": 1070}, oasis, tribe=2), [])
 
-    def test_single_list_oasis_reserves_steady_demand_so_probe_cannot_starve_it(self):
+    def test_unified_budget_reserves_full_oasis_steady_demand_from_total_owned(self):
         from travian.modules.farm_send import surplus_rows_for_auto_dead
-        # 11-Teuton-2C brick-iron active (1 list, 25 rows, distance=15 -> steady t1 ~ 500+)
+        # 11-Teuton-2C brick-iron active (25 rows, distance=15 -> steady t1 ~ 450+)
         oasis = [{"list_id": 1931, "slot_id": i, "active": True, "x": 70 + i, "y": 50,
                   "troops": {"t1": 1}, "distance": 15.0} for i in range(25)]
         rows = [{"slot_id": 1, "troops": {"t1": 25}}]
-        # 150 t1 at home is below steady demand -> auto-dead-probe must NOT send t1
-        self.assertEqual(surplus_rows_for_auto_dead(rows, {"t1": 150}, oasis, tribe=2), [])
-        # Huge surplus (1000 t1 at home) -> probe fits safely above steady reserve
-        fit = surplus_rows_for_auto_dead(rows, {"t1": 1000}, oasis, tribe=2)
+        # Even with 150 t1 at home, total_owned=500 is below steady*1.10 -> blocked
+        self.assertEqual(surplus_rows_for_auto_dead(rows, {"t1": 150}, oasis, tribe=2, total_owned={"t1": 500}), [])
+        # With total_owned=2000 and home=1000 -> probe fits safely above both burst and steady reserves
+        fit = surplus_rows_for_auto_dead(rows, {"t1": 1000}, oasis, tribe=2, total_owned={"t1": 2000})
         self.assertEqual([r["slot_id"] for r in fit], [1])
 
     def test_prioritize_marks_surplus_village_even_when_all_oasis_rows_closed(self):

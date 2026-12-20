@@ -358,49 +358,12 @@ def oasis_surplus_budget(
     oasis_rows: list,
     *,
     tribe=None,
+    total_owned: dict | None = None,
 ) -> dict[str, int]:
-    """Per-unit troop surplus on an oasis village available for auto-dead-* sends.
+    """Unified per-village, per-unit dead-farm surplus budget (delegates to farm_rules)."""
+    from travian.modules.farm_rules import dead_farm_surplus_budget
 
-    - If the village has oasis rows and NONE are currently active (e.g. closed by plan
-      after a troop shortage and waiting to reopen), every unit used by those oasis rows
-      has 0 surplus so auto-dead-* never steals returning troops before oases recover.
-    - For multi-list oasis villages, reserves the staggered oasis burst (* CLEAR_DEMAND_BUFFER).
-    - For single-list oasis villages (e.g. 11-Teuton-2C brick-iron), reserves at least
-      max(burst, steady, wave_sum) * CLEAR_DEMAND_BUFFER so long-trip dead-farm waves
-      cannot drain the steady-state oasis troop pool.
-    """
-    from travian.modules.farm_rules import CLEAR_DEMAND_BUFFER, clear_demand
-    import math
-
-    if not home:
-        return {}
-    out = {str(u): max(0, int(c or 0)) for u, c in home.items()}
-    if not oasis_rows:
-        return out
-    active_oasis = [r for r in oasis_rows if r.get("active")]
-    if not active_oasis:
-        for r in oasis_rows:
-            for u, c in (r.get("troops") or {}).items():
-                if int(c or 0) > 0:
-                    out[str(u)] = 0
-        return out
-    demand = clear_demand(tribe, active_oasis, [], None)
-    burst = demand.get("burst") or {}
-    steady = demand.get("steady") or {}
-    list_ids = {r.get("list_id") for r in active_oasis}
-    single_list = len(list_ids) == 1
-    wave_sum: dict[str, int] = {}
-    for r in active_oasis:
-        for u, c in (r.get("troops") or {}).items():
-            if int(c or 0) > 0:
-                wave_sum[str(u)] = wave_sum.get(str(u), 0) + int(c or 0)
-    for unit in set(out) | set(burst) | set(wave_sum):
-        need = int(burst.get(unit, 0) or 0)
-        if single_list:
-            need = max(need, int(steady.get(unit, 0) or 0), int(wave_sum.get(unit, 0) or 0))
-        reserve = math.ceil(need * CLEAR_DEMAND_BUFFER)
-        out[str(unit)] = max(0, int(home.get(unit, 0) or 0) - reserve)
-    return out
+    return dead_farm_surplus_budget(home, oasis_rows, tribe=tribe, total_owned=total_owned)
 
 
 def surplus_rows_for_auto_dead(
@@ -409,15 +372,12 @@ def surplus_rows_for_auto_dead(
     oasis_rows: list,
     *,
     tribe=None,
+    total_owned: dict | None = None,
 ) -> list:
-    """Rows of an auto-dead-* batch on an oasis village that fit the surplus.
-
-    Rows are taken smallest first while the remaining surplus covers them, so probe /
-    tiered raids still go out without taking troops the oasis batches need.
-    """
+    """Rows of an auto-dead-* batch on an oasis village that fit the unified surplus budget."""
     if not home:
         return []
-    left = oasis_surplus_budget(home, oasis_rows, tribe=tribe)
+    left = oasis_surplus_budget(home, oasis_rows, tribe=tribe, total_owned=total_owned)
     chosen = []
     ordered = sorted(rows, key=lambda r: sum(int(v or 0) for v in (r.get("troops") or {}).values()))
     for slot in ordered:
@@ -509,7 +469,8 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                 and _list_kind_for_priority(fl, rows_by_list.get(lid, [])) == "oasis"
                 for slot in rows_by_list.get(lid, [])
             ]
-            fit = surplus_rows_for_auto_dead(rows, surplus_home[svid], oasis_rows)
+            v_total = (state.get("plan_total") or {}).get(str(svid))
+            fit = surplus_rows_for_auto_dead(rows, surplus_home[svid], oasis_rows, total_owned=v_total)
             if len(fit) < len(rows):
                 print(
                     f"send {name} surplus village={svid} rows={len(fit)}/{len(rows)} home={surplus_home[svid]}",

@@ -559,14 +559,21 @@ def apply_scout_report(
             fail_reason=fail_reason,
         )
 
+    cur_list_name = str(target.get("farm_list_name") or "").strip()
+    already_placed = bool(cur_list_name) and cur_list_name.lower() not in {
+        pending_list_name.lower(),
+        failed_list_name.lower(),
+    }
+    preserved_list = cur_list_name if already_placed else pending_list_name
+    preserved_active = int(target.get("slot_active") or 0) if already_placed else 0
     updates: dict = {
         "has_defenders": 0,
         "defender_summary_json": "{}",
         "last_scout_at": ts,
         "next_scout_after": None,
         "fail_reason": None,
-        "slot_active": 0,
-        "farm_list_name": pending_list_name,
+        "slot_active": preserved_active,
+        "farm_list_name": preserved_list,
         "updated_at": ts,
     }
     if report.wall_level is not None:
@@ -620,8 +627,8 @@ def apply_scout_report(
         previous_state=prev_state,
         new_state=new_state,
         next_scout_mode=next_mode,
-        farm_list_name=pending_list_name,
-        slot_active=False,
+        farm_list_name=preserved_list,
+        slot_active=bool(preserved_active),
         fail_reason=None,
     )
 

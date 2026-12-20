@@ -1411,7 +1411,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             remember_villages(patrol_state, learned["player"])
         tribe = learned.get("tribe") if learned.get("tribe") in UNITS else tribe_of(village_key)
         home = _home_troops(page) if learned.get("player") else {}
-        state["planned_at"][village_key] = now
+        if not startup:
+            state["planned_at"][village_key] = now
         if not home or tribe is None:
             open_farm_lists(page, fresh=True)
             alerts.every("plan_unread", village_key, f"{village_name(village_key)}：讀不到在家兵力或種族")
@@ -1444,7 +1445,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             alerts.every("plan_unread", village_key, f"{village_name(village_key)}：有列讀不到兵數或距離，暫不規劃")
             return None
         state.setdefault("plan_total", {})[village_key] = dict(plan.get("total") or {})
-        state.setdefault("open_pending", {})[village_key] = len(plan.get("open") or [])
+        if not startup:
+            state.setdefault("open_pending", {})[village_key] = len(plan.get("open") or [])
         if plan.get("close"):
             # Troops were short: no reopening for 20 minutes.
             state.setdefault("reopen_after", {})[village_key] = max(

@@ -1788,7 +1788,9 @@ def run_dead_farm_cycle(
                         if not _row.get("distance") and _row.get("x") is not None:
                             _row["distance"] = _rb_dist(_v.x, _v.y, int(_row["x"]), int(_row["y"]), map_radius=map_radius)
                         _orows.append(_row)
-                _rb_budgets[int(_vid)] = _rb_surplus(_home, _orows, tribe=_v.tribe)
+                _plan_totals = ((config.get("automations") or {}).get("farm_list") or {}).get("rules", {}).get("plan_total") or {}
+                _tot = _plan_totals.get(str(int(_vid))) or getattr(_v, "roster_troops", None) or None
+                _rb_budgets[int(_vid)] = _rb_surplus(_home, _orows, tribe=_v.tribe, total_owned=_tot)
             _rb_active: dict[int, dict[int, bool]] = {}
             for _vid, _slots in (effective_slots_by_village or {}).items():
                 for _tvid, _meta in (_slots or {}).items():
@@ -1928,7 +1930,9 @@ def run_dead_farm_cycle(
             _home = {str(u): int(c or 0) for u, c in (_v.available_troops or {}).items()}
             if not _home:
                 continue
-            _budget = _oasis_surplus_budget(_home, _oasis_rows, tribe=_v.tribe)
+            _plan_totals2 = ((config.get("automations") or {}).get("farm_list") or {}).get("rules", {}).get("plan_total") or {}
+            _tot2 = _plan_totals2.get(str(int(_vid))) or getattr(_v, "roster_troops", None) or None
+            _budget = _oasis_surplus_budget(_home, _oasis_rows, tribe=_v.tribe, total_owned=_tot2)
             _cur_active: dict[int, bool] = {}
             for _tvid, _meta in ((effective_slots_by_village or {}).get(int(_vid), {}) or {}).items():
                 _ln = str(_meta.get("list_name") or "").lower()

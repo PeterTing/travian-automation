@@ -107,6 +107,16 @@ class NoDuplicateResourceScoutTests(unittest.TestCase):
         self.assertEqual(tr.new_state, "scouted_ready")
         self.assertEqual(plan_next_scouts(self.store, self.server, now=1300.0), [])
 
+    def test_apply_scout_report_preserves_active_probe_slot_metadata(self):
+        self._queue_resources()
+        self.store.update_target(self.server, 101, state="scouted_ready", farm_list_name="auto-dead-probe", slot_active=1)
+        tr = apply_scout_report(self.store, self.server, 101, parse_scout_report_html(RESOURCE_CLEAN_HTML), now=1200.0)
+        self.assertEqual(tr.farm_list_name, "auto-dead-probe")
+        self.assertTrue(tr.slot_active)
+        row = self.store.get_target(self.server, 101)
+        self.assertEqual(row["farm_list_name"], "auto-dead-probe")
+        self.assertEqual(row["slot_active"], 1)
+
     def test_scout_def_queued_retries_when_never_sent_or_expired_and_excludes_asi(self):
         # First call transitions candidate -> scout_def_queued without setting next_scout_after
         first = plan_next_scouts(self.store, self.server, now=1001.0)
