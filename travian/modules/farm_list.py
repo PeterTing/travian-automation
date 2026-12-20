@@ -1371,6 +1371,28 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         # Oasis rows the game refused for lack of troops: plan again now, not at the next 20-minute plan.
         marks_now = state.get("refused_rows") or {}
         village_lists = {str(slot["list_id"]) for slot in rows}
+        # A refusal whose rows all went out again afterwards was a passing shortage (troops still on
+        # their way home, staggered batches): it must not close oasis rows from the tail later.
+        sends = state.get("row_sends") or {}
+
+        def _last_send(slot) -> float:
+            key = row_key(slot)
+            stamps = sends.get(key) or []
+            last = float(stamps[-1]) if stamps else 0.0
+            return max(last, float((state.get("row_sent") or {}).get(key) or 0))
+
+        recovered = []
+        for lid in sorted(village_lists):
+            mark = marks_now.get(f"list:{lid}")
+            if not isinstance(mark, dict) or not mark.get("at"):
+                continue
+            open_here = [slot for slot in rows if str(slot["list_id"]) == lid and slot.get("active")]
+            if open_here and all(_last_send(slot) > float(mark["at"]) for slot in open_here):
+                recovered.append(lid)
+        if recovered:
+            for lid in recovered:
+                marks_now.pop(f"list:{lid}", None)
+            print(f"farm refusal recovered village={village_key} lists={','.join(recovered)}", flush=True)
         list_marks = [marks_now[f"list:{lid}"] for lid in sorted(village_lists) if f"list:{lid}" in marks_now]
         refused_here = any(row_key(slot) in marks_now for slot in rows) or bool(list_marks)
         since_plan = now - float(state["planned_at"].get(village_key) or 0)

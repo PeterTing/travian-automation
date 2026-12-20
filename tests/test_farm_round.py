@@ -336,6 +336,21 @@ class RefusedOasisRows(RoundCase):
         self.run_round(state={"planned_at": {"500": NOW - 60}, "refused_rows": marks})
         self.assertEqual(self.calls["close"], [self.slots[4]["slot_id"]])
 
+    def test_refusal_whose_rows_were_all_sent_afterwards_closes_nothing(self):
+        # Partial refusal at NOW-20, but every open row of the list was sent again later: passing shortage.
+        marks = {"list:2": {"at": NOW - 20, "need": {"t4": 4}, "rows": 4, "partial": True}}
+        sends = {rules.row_key(slot): [NOW - 600, NOW - 5] for slot in self.slots}
+        self.run_round(state={"planned_at": {"500": NOW - 60}, "refused_rows": marks, "row_sends": sends})
+        self.assertEqual(self.calls["close"], [])
+        self.assertNotIn("list:2", self.saved_state.get("refused_rows") or {})
+
+    def test_refusal_with_rows_still_unsent_since_then_still_closes(self):
+        marks = {"list:2": {"at": NOW - 20, "need": {"t4": 4}, "rows": 4, "partial": True}}
+        sends = {rules.row_key(slot): [NOW - 5] for slot in self.slots}
+        sends[rules.row_key(self.slots[1])] = [NOW - 600]
+        self.run_round(state={"planned_at": {"500": NOW - 60}, "refused_rows": marks, "row_sends": sends})
+        self.assertEqual(self.calls["close"], [self.slots[4]["slot_id"]])
+
     def test_without_refusals_the_plan_waits_its_20_minutes(self):
         state = {"planned_at": {"500": NOW - 60}}
         self.run_round(state=state)

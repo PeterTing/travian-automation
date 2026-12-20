@@ -1679,6 +1679,38 @@ def run_dead_farm_cycle(
                 max_actions=40,
             )
 
+    # The sync above ran on the snapshot taken before the UI changes, so re-read the managed
+    # lists afterwards and write the final in-game list/active state back to SQLite.
+    if page is not None and not effective_dry_run and ui_sync_results:
+        try:
+            after = load_live_dead_farm_context(page, config, db, server)
+            after_lists = after.get("farm_lists") or []
+            after_names = {
+                int(fl["id"]): str(fl.get("name") or "").strip()
+                for fl in after_lists
+                if fl.get("id") is not None
+            }
+            after_vids = {
+                int(fl["id"]): int(fl["village_id"])
+                for fl in after_lists
+                if fl.get("id") is not None and fl.get("village_id") is not None
+            }
+            _LIVE_SYNC_SEEN.clear()
+            for sl in after.get("slots") or []:
+                if sl.get("x") is None or sl.get("y") is None or sl.get("list_id") is None:
+                    continue
+                lid = int(sl["list_id"])
+                lname = str(sl.get("list_name") or after_names.get(lid, "")).strip()
+                if not is_managed_dead_farm_list(lname):
+                    continue
+                svid = sl.get("village_id") if sl.get("village_id") is not None else after_vids.get(lid)
+                tvid = _vid_by_xy.get((int(sl["x"]), int(sl["y"])))
+                if svid is None or tvid is None:
+                    continue
+                _sync_live_slot_state(db, server, tvid, lname, bool(sl.get("active")), pending_list_name, failed_list_name)
+        except Exception as exc:
+            print(f"dead_farm: post-sync live reread failed: {type(exc).__name__}", flush=True)
+
     scouts_sent = sum(1 for s in scout_dispatches if s.get("sent"))
     ui_added = sum(int(v.get("added", 0)) for v in ui_sync_results.values())
     ui_created = sum(len(v.get("created_lists", [])) for v in ui_sync_results.values())
