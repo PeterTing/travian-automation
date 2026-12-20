@@ -1232,6 +1232,64 @@ def _sync_live_slot_state(db, server, tvid, lname, active, pending_list_name, fa
     db.update_target(server, tvid, farm_list_name=lname, slot_active=1 if active else 0)
 
 
+def _dedupe_active_managed_slots(
+    page,
+    slots: list[dict],
+    farm_lists: list[dict],
+    *,
+    canonical_owner: dict[tuple[int, int], int],
+    pending_list_name: str,
+    failed_list_name: str,
+) -> list[tuple[int, str, int, int]]:
+    """Deactivate duplicate ACTIVE bot-managed auto-dead-* rows for the same coordinate.
+
+    Uses a fresh post-sync read, so duplicates created by this cycle's own promotions/moves
+    (probe -> tier on the same village, or a row moved to another village) are visible. The
+    per-village self-heal inside apply_tiered_sync_plan only sees the pre-sync snapshot, and the
+    planner keeps one slot per target, so such duplicates were otherwise left active.
+    Keeps the canonical owner village when known, then the higher list rank (tier > probe).
+    Returns the deactivated (village_id, list_name, x, y).
+    """
+    from travian.modules.farm_list import deactivate_slot
+
+    names = {int(fl["id"]): str(fl.get("name") or "").strip() for fl in farm_lists if fl.get("id") is not None}
+    vids = {
+        int(fl["id"]): int(fl["village_id"])
+        for fl in farm_lists
+        if fl.get("id") is not None and fl.get("village_id") is not None
+    }
+    waiting = {pending_list_name.lower(), failed_list_name.lower()}
+    by_xy: dict[tuple[int, int], list[tuple[tuple[int, int], int, str, int, Any]]] = {}
+    for sl in slots or []:
+        if sl.get("x") is None or sl.get("y") is None or sl.get("list_id") is None or not sl.get("active"):
+            continue
+        lid = int(sl["list_id"])
+        lname = str(sl.get("list_name") or names.get(lid, "")).strip()
+        if not is_managed_dead_farm_list(lname) or lname.lower() in waiting:
+            continue
+        sid = sl.get("slot_id")
+        svid = sl.get("village_id") if sl.get("village_id") is not None else vids.get(lid)
+        if sid is None or svid is None:
+            continue
+        xy = (int(sl["x"]), int(sl["y"]))
+        owner = canonical_owner.get(xy)
+        rank = _managed_list_rank(lname, pending_list_name, failed_list_name)
+        key = (1 if owner is not None and int(owner) == int(svid) else 0, rank)
+        by_xy.setdefault(xy, []).append((key, int(svid), lname, lid, sid))
+    done: list[tuple[int, str, int, int]] = []
+    for (x, y), entries in by_xy.items():
+        if len(entries) <= 1:
+            continue
+        entries.sort(key=lambda e: e[0], reverse=True)
+        for _key, svid, lname, lid, sid in entries[1:]:
+            try:
+                if deactivate_slot(page, lid, sid):
+                    done.append((svid, lname, x, y))
+            except Exception as exc:
+                print(f"dead_farm: post-sync dedupe failed {lname} {x}|{y}: {type(exc).__name__}", flush=True)
+    return done
+
+
 def run_dead_farm_cycle(
     page,
     config: dict,
@@ -2118,6 +2176,32 @@ def run_dead_farm_cycle(
                 for fl in after_lists
                 if fl.get("id") is not None and fl.get("village_id") is not None
             }
+            deduped = _dedupe_active_managed_slots(
+                page,
+                after.get("slots") or [],
+                after_lists,
+                canonical_owner=canonical_owner,
+                pending_list_name=pending_list_name,
+                failed_list_name=failed_list_name,
+            )
+            if deduped:
+                print(
+                    "dead_farm: post-sync dedupe deactivated "
+                    + " ".join(f"{ln}:{x}|{y}@{vid}" for vid, ln, x, y in deduped),
+                    flush=True,
+                )
+                after = load_live_dead_farm_context(page, config, db, server)
+                after_lists = after.get("farm_lists") or []
+                after_names = {
+                    int(fl["id"]): str(fl.get("name") or "").strip()
+                    for fl in after_lists
+                    if fl.get("id") is not None
+                }
+                after_vids = {
+                    int(fl["id"]): int(fl["village_id"])
+                    for fl in after_lists
+                    if fl.get("id") is not None and fl.get("village_id") is not None
+                }
             _LIVE_SYNC_SEEN.clear()
             for sl in after.get("slots") or []:
                 if sl.get("x") is None or sl.get("y") is None or sl.get("list_id") is None:
