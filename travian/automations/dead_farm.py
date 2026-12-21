@@ -296,6 +296,22 @@ def fetch_and_ingest_scout_reports(
         try:
             _goto(page, page_url)
             page.wait_for_timeout(700)
+            if page_num == 1 and hasattr(page, "locator"):
+                # If a partial iconFilter is active on /report/scouting (0 < active < total),
+                # some scouting report types are hidden. Clear filters via ?opt=AA== so
+                # scout ingestion can never go blind from an in-game filter toggle.
+                try:
+                    _ftot = int(page.locator("button.iconFilter").count())
+                    _fact = int(page.locator("button.iconFilter.iconFilterActive").count())
+                    if _ftot > 0 and 0 < _fact < _ftot:
+                        print(
+                            f"dead_farm: clearing partial /report/scouting filter ({_fact}/{_ftot} active)",
+                            flush=True,
+                        )
+                        _goto(page, f"{scouting_url}?opt=AA==")
+                        page.wait_for_timeout(700)
+                except Exception:
+                    pass
             page_rows = page.evaluate(
                 """() => {
                     const out = [];
@@ -2904,6 +2920,17 @@ def run_dead_farm_cycle(
         confirmed_green = {
             vid for vid, item in (raid_summary or {}).items() if item.get("confirmed_green_haul")
         }
+        lootable_by_tvid: dict[int, int] = {}
+        for _t in all_targets:
+            _rj = _t.get("resources_json")
+            if not _rj:
+                continue
+            try:
+                _rd = json.loads(str(_rj))
+                if isinstance(_rd, dict) and _rd.get("lootable") is not None:
+                    lootable_by_tvid[int(_t["village_id"])] = max(0, int(_rd["lootable"]))
+            except Exception:
+                pass
         tribe_by_vid = {int(v.village_id): v.tribe for v in villages_list}
 
         def _floor(opt) -> int:
@@ -2915,6 +2942,17 @@ def run_dead_farm_cycle(
 
         def _unproven_size(opt) -> int:
             floor = _floor(opt)
+            tvid = int(opt.target_village_id)
+            lootable = lootable_by_tvid.get(tvid)
+            if lootable is not None and lootable > 0:
+                stats = _pc_stats(tribe_by_vid.get(int(opt.source_village_id)), str(opt.unit)) or {}
+                carry = int(stats.get("carry") or 0)
+                if carry > 0:
+                    # Confirmed post-cranny lootable resources: size from 50% of lootable
+                    # (capped at min(max_probe_wave, 25) to guard against competing raiders).
+                    cap = max(floor, min(int(max_probe_wave), 25))
+                    want = max(floor, min(cap, int(_pc_math.ceil((lootable * 0.5) / carry))))
+                    return want
             want = max(floor, PROBE_UNPROVEN_SMALL_TROOPS)
             limit = max(floor, PROBE_UNPROVEN_MAX_TROOPS)
             cur = int(opt.wave_troops or 0)
@@ -3350,8 +3388,10 @@ def run_dead_farm_cycle(
             )
             ui_sync_results[vid] = dres
 
+        _action_prio = {"add": 0, "move": 1, "update_troops": 2, "noop": 9}
         for vid, splan in sync_plans.items():
             rest_actions = [a for a in splan.actions if a.action not in ("deactivate", "delete")]
+            rest_actions.sort(key=lambda a: (_action_prio.get(str(a.action), 5), int(a.village_id)))
             if player_locked_coords:
                 from travian.modules.dead_farm_player_pause import filter_locked_sync_actions
 
@@ -3565,9 +3605,41 @@ def run_dead_farm_cycle(
             from travian.modules.farm_send import _list_kind_for_priority as _cata_list_kind
 
             if page is not None and not effective_dry_run:
-                cata_reports = fetch_and_ingest_catapult_reports(page, db, server, now=ts)
+                cata_reports = fetch_and_ingest_catapult_reports(
+                    page, db, server, own_player_ids=own_player_ids, now=ts
+                )
                 if cata_reports:
-                    print(f"dead_farm: catapult reports ingested={len(cata_reports)}", flush=True)
+                    print(
+                        f"dead_farm: catapult reports ingested={len(cata_reports)} "
+                        f"lockouts={sum(1 for r in cata_reports if r.get('troop_lockout'))}",
+                        flush=True,
+                    )
+                    if any(r.get("troop_lockout") for r in cata_reports):
+                        try:
+                            from travian.modules.dead_farm_player_pause import run_player_troop_pause as _cata_pp
+
+                            def _cata_pp_reload():
+                                _lv = load_live_dead_farm_context(page, config, db, server)
+                                return _lv.get("farm_lists") or [], _lv.get("slots") or []
+
+                            _cpp_res = _cata_pp(
+                                page,
+                                db,
+                                server,
+                                farm_lists=live_farm_lists,
+                                slots=live_slots,
+                                own_player_ids=own_player_ids,
+                                dry_run=False,
+                                now=ts,
+                                reload_live=_cata_pp_reload,
+                            )
+                            print(
+                                f"dead_farm: catapult player_pause paused={_cpp_res.get('paused', 0)} "
+                                f"alerts_sent={_cpp_res.get('alerts_sent', 0)}",
+                                flush=True,
+                            )
+                        except Exception as _cppe:
+                            print(f"dead_farm: catapult player_pause error {type(_cppe).__name__}: {_cppe}", flush=True)
             db.expire_past_eta_catapult_missions(server, now=ts)
             cata_dry_run = bool(effective_dry_run or get_param(config, "dead_farm.catapult_dry_run"))
             cata_cooldown = float(get_param(config, "dead_farm.catapult_cooldown_hours"))
@@ -3626,8 +3698,9 @@ def run_dead_farm_cycle(
                 else:
                     cata_village_supplies.append(_v)
 
+            _cata_targets = db.list_targets(server)
             cata_plans = plan_catapult_demolitions(
-                db.list_targets(server),
+                _cata_targets,
                 cata_village_supplies,
                 busy_target_ids=busy_cata,
                 own_player_ids=own_player_ids,
@@ -3639,6 +3712,34 @@ def run_dead_farm_cycle(
                 max_per_cycle=cata_max_cycle,
                 map_radius=map_radius,
             )
+            if not cata_plans:
+                from travian.modules.dead_farm_catapult import (
+                    ELIGIBLE_CATAPULT_STATES as _CATA_STATES,
+                    is_alliance_catapult_allowed as _cata_allow_fn,
+                    select_target_building as _cata_sel_bldg,
+                )
+                from travian.modules.dead_farm_map import toroidal_distance as _cata_tdist
+                _elig_v = [v for v in cata_village_supplies if int((v.available_troops or {}).get("t8", 0) or 0) >= 4]
+                _sk = {"busy": 0, "alliance": 0, "dist": 0, "eligible": 0}
+                for _ct in _cata_targets:
+                    if _ct.get("has_defenders") != 0 or str(_ct.get("state") or "") not in _CATA_STATES or str(_ct.get("fail_reason") or "").strip():
+                        continue
+                    if _cata_sel_bldg(_ct) is None:
+                        continue
+                    if int(_ct["village_id"]) in busy_cata:
+                        _sk["busy"] += 1
+                    elif not _cata_allow_fn(_ct, alliance_policies=alliance_policies, excluded_alliances=cata_excl, allowed_alliances=cata_allow, own_player_ids=own_player_ids):
+                        _sk["alliance"] += 1
+                    elif not _elig_v or min(_cata_tdist(v.x, v.y, int(_ct["x"]), int(_ct["y"]), map_radius=map_radius) for v in _elig_v) > float(cata_max_dist):
+                        _sk["dist"] += 1
+                    else:
+                        _sk["eligible"] += 1
+                print(
+                    f"dead_farm: catapult no_dispatch t8_villages={len(_elig_v)} "
+                    f"busy={_sk['busy']} alliance_blocked={_sk['alliance']} "
+                    f"beyond_max_dist={_sk['dist']} remaining_eligible={_sk['eligible']}",
+                    flush=True,
+                )
             for cplan in cata_plans:
                 cres = send_catapult_attack(
                     page,

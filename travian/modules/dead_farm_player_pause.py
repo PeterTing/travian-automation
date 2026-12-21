@@ -57,6 +57,9 @@ REASON_LABELS = {
     "scout_defenders": "偵查發現防兵",
     "scout_losses": "偵查發現防兵（偵察兵全滅）",
     "sword_loss": "紅黃劍或掉兵",
+    "catapult_defenders": "投石車攻擊發現防兵",
+    "catapult_yellow_sword": "投石車攻擊黃劍掉兵",
+    "catapult_red_sword": "投石車攻擊紅劍全滅",
 }
 
 

@@ -192,6 +192,26 @@ def estimate_raw_haul(
             steady = float(raid_metrics.last_raid_haul)
         if steady is not None:
             if float(steady) > 0.0:
+                # When recent green raids consistently return >=95% full, steady_haul is
+                # right-censored by current carry capacity. Gently upsize (+35%, bounded by
+                # max_wave_troops & eff_floor) so full rows grow instead of locking at current size.
+                recent_streak = int(getattr(raid_metrics, "recent_full_streak", 0) or 0)
+                recent_avg_fill = getattr(raid_metrics, "recent_avg_fill_ratio", None)
+                last_fill = getattr(raid_metrics, "last_raid_fill_ratio", None)
+                is_full_capped = (
+                    not bool(getattr(raid_metrics, "any_red_or_yellow", False))
+                    and (
+                        recent_streak >= 2
+                        or (
+                            last_fill is not None
+                            and float(last_fill) >= 0.95
+                            and recent_avg_fill is not None
+                            and float(recent_avg_fill) >= 0.95
+                        )
+                    )
+                )
+                if is_full_capped:
+                    return round(float(steady) * 1.35, 2), "raid_history_full_upsize"
                 return float(steady), "raid_history_steady"
             return 0.0, "raid_history_zero"
         if raid_metrics.avg_haul > 0.0:
@@ -203,10 +223,13 @@ def estimate_raw_haul(
         try:
             rdata = json.loads(str(target["resources_json"]))
             if isinstance(rdata, dict):
-                scouted = float(
-                    rdata.get("total")
-                    or sum(float(rdata.get(k) or 0.0) for k in ("wood", "clay", "iron", "crop"))
-                )
+                if rdata.get("lootable") is not None:
+                    scouted = max(0.0, float(rdata.get("lootable") or 0.0))
+                else:
+                    scouted = float(
+                        rdata.get("total")
+                        or sum(float(rdata.get(k) or 0.0) for k in ("wood", "clay", "iron", "crop"))
+                    )
         except Exception:
             scouted = 0.0
     scout_est = scouted * max(0.05, min(1.0, float(scout_capture_ratio))) if scouted > 0.0 else 0.0
@@ -1065,7 +1088,11 @@ def rebalance_surplus_blocked_allocations(
                 counts[str(u)] = max(counts.get(str(u), 0), int(c or 0))
         return {u for u, c in counts.items() if c > 0 and is_raiding_unit(v.tribe, u)}
 
+    holder_map = {int(k): int(v) for k, v in (holders or {}).items()}
     # Source village keeps rows that fit its surplus: active rows first, then smallest.
+    # If another enabled raider ALREADY holds an active slot for this target, defer to the
+    # active holder (treated as blocked on src) so brief surplus spikes on src never yank
+    # active rows back and cause delete/re-add churn.
     blocked: list[tuple[int, DeadFarmOption, str]] = []
     for vid in plans:
         rows = [(o, "probe") for o in probes[vid]] + [(o, "tier") for o in tiered[vid]]
@@ -1077,17 +1104,27 @@ def rebalance_surplus_blocked_allocations(
         ))
         budget = left.get(int(vid))
         for opt, stage in rows:
+            tvid = int(opt.target_village_id)
+            holder = holder_map.get(tvid)
+            if (
+                holder is not None
+                and holder != int(vid)
+                and holder in plans
+                and current_active.get(holder, {}).get(tvid)
+                and not act.get(tvid)
+            ):
+                blocked.append((int(vid), opt, stage))
+                continue
             unit = str(opt.unit)
             need = max(1, int(opt.wave_troops or 0))
             if budget is not None and budget.get(unit, 0) >= need:
                 budget[unit] -= need
                 continue
-            if act.get(int(opt.target_village_id)):
+            if act.get(tvid):
                 continue
             blocked.append((int(vid), opt, stage))
 
     moves: list[tuple[int, int, int, str, int]] = []
-    holder_map = {int(k): int(v) for k, v in (holders or {}).items()}
 
     def _place(opt_target: int, src_vid: int, dest_vid: int, stage_name: str, alt: DeadFarmOption) -> None:
         if stage_name == "probe":

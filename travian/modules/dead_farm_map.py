@@ -106,6 +106,9 @@ class RaidMetrics:
     # Median haul of the raids after the first recorded one (the initial stockpile sweep).
     # None when fewer than 2 raids are in the window.
     steady_haul: float | None = None
+    # Recent (last up to 5 raids) average fill ratio and trailing consecutive >=95%-full green raids.
+    recent_avg_fill_ratio: float | None = None
+    recent_full_streak: int = 0
 
 
 def normalize_server(server_url: str) -> str:
@@ -1365,11 +1368,28 @@ class DeadFarmStore:
             mid = len(later) // 2
             steady_haul = float(later[mid]) if len(later) % 2 else (later[mid - 1] + later[mid]) / 2.0
 
+        recent_fills = [
+            min(1.0, int(r["haul_total"]) / int(r["carry_capacity"]))
+            for r in window_rows[-5:]
+            if int(r["carry_capacity"]) > 0
+        ]
+        recent_avg_fill = (sum(recent_fills) / len(recent_fills)) if recent_fills else None
+        recent_full_streak = 0
+        for r in reversed(window_rows[-5:]):
+            cap = int(r["carry_capacity"])
+            sw = str(r["sword_color"]).lower()
+            if sw == "green" and cap > 0 and (int(r["haul_total"]) / cap) >= 0.95:
+                recent_full_streak += 1
+            else:
+                break
+
         return RaidMetrics(
             village_id=village_id,
             window_hours=float(window_hours),
             raid_count=raid_count,
             steady_haul=(round(steady_haul, 2) if steady_haul is not None else None),
+            recent_avg_fill_ratio=(round(recent_avg_fill, 4) if recent_avg_fill is not None else None),
+            recent_full_streak=recent_full_streak,
             total_haul=total_haul,
             avg_haul=round(avg_haul, 2),
             avg_fill_ratio=(round(avg_fill, 4) if avg_fill is not None else None),
@@ -1480,6 +1500,35 @@ class DeadFarmStore:
                 ).fetchall()
         return [dict(r) for r in rows]
 
+    def list_catapult_missions_needing_reports(
+        self,
+        server: str,
+        *,
+        now: float | None = None,
+        lookahead_seconds: float = 300.0,
+        max_age_hours: float = 72.0,
+        limit: int = 50,
+    ) -> list[dict]:
+        """Return in-flight (near/past ETA) and awaiting_rescout (report_id IS NULL) missions."""
+        ts = time.time() if now is None else float(now)
+        eta_cutoff = ts + max(0.0, float(lookahead_seconds))
+        age_cutoff = ts - max(0.0, float(max_age_hours)) * 3600.0
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM catapult_missions
+                WHERE server = ?
+                  AND (
+                      (status = 'in_flight' AND (eta_at IS NULL OR eta_at <= ?))
+                      OR (status = 'awaiting_rescout' AND (report_id IS NULL OR report_id = '') AND sent_at >= ?)
+                  )
+                ORDER BY COALESCE(eta_at, sent_at) ASC
+                LIMIT ?
+                """,
+                (server, eta_cutoff, age_cutoff, int(limit)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def complete_catapult_mission(
         self,
         server: str,
@@ -1500,7 +1549,7 @@ class DeadFarmStore:
                     SET status = ?, result_level = COALESCE(?, result_level),
                         report_id = COALESCE(?, report_id), updated_at = ?
                     WHERE server = ? AND target_village_id = ? AND building_type = ?
-                      AND status = 'in_flight'
+                      AND status IN ('in_flight', 'awaiting_rescout')
                     """,
                     (status, result_level, report_id, ts, server, int(target_village_id), str(building_type)),
                 )
@@ -1511,7 +1560,7 @@ class DeadFarmStore:
                     SET status = ?, result_level = COALESCE(?, result_level),
                         report_id = COALESCE(?, report_id), updated_at = ?
                     WHERE server = ? AND target_village_id = ?
-                      AND status = 'in_flight'
+                      AND status IN ('in_flight', 'awaiting_rescout')
                     """,
                     (status, result_level, report_id, ts, server, int(target_village_id)),
                 )

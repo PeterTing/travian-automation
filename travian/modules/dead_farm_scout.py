@@ -71,6 +71,8 @@ class ParsedScoutReport:
     crop: int | None = None
     total_resources: int | None = None
     cranny_level: int | None = None
+    cranny_capacity: int | None = None
+    lootable_resources: int | None = None
     target_x: int | None = None
     target_y: int | None = None
     target_field_id: int | None = None
@@ -150,9 +152,11 @@ class _ScoutReportHTMLParser(HTMLParser):
         role = attr_map.get("role", "")
         combined = f"{el_id} {cls} {role}".lower()
 
-        if self.section is not None:
-            self.section_depth += 1
-        elif tag in {"table", "div"}:
+        _void_tags = {
+            "area", "base", "br", "col", "embed", "hr", "img",
+            "input", "link", "meta", "param", "source", "track", "wbr",
+        }
+        if tag in {"table", "div"} and ("attacker" in combined or "defender" in combined):
             if "attacker" in combined:
                 self.section = "attacker"
                 self.section_depth = 1
@@ -161,6 +165,8 @@ class _ScoutReportHTMLParser(HTMLParser):
                 self.section = "defender"
                 self.section_depth = 1
                 self.last_role = "defender"
+        elif self.section is not None and tag not in _void_tags:
+            self.section_depth += 1
 
         if tag == "tbody" and "units" in cls.lower():
             self.in_units_tbody = True
@@ -202,20 +208,25 @@ class _ScoutReportHTMLParser(HTMLParser):
             self._capture_res_key = res_attr
             self._res_buf = []
         elif tag == "i":
-            for token, key in (
-                ("lumber", "wood"),
-                ("wood", "wood"),
-                ("clay", "clay"),
-                ("iron", "iron"),
-                ("crop", "crop"),
-                ("r1", "wood"),
-                ("r2", "clay"),
-                ("r3", "iron"),
-                ("r4", "crop"),
-            ):
-                if token in cls_tokens:
-                    self._pending_res_key = key
-                    break
+            if "type23" in cls_tokens:
+                self._pending_res_key = "cranny_capacity"
+            elif "carry" in cls_tokens:
+                self._pending_res_key = "lootable_resources"
+            else:
+                for token, key in (
+                    ("lumber", "wood"),
+                    ("wood", "wood"),
+                    ("clay", "clay"),
+                    ("iron", "iron"),
+                    ("crop", "crop"),
+                    ("r1", "wood"),
+                    ("r2", "clay"),
+                    ("r3", "iron"),
+                    ("r4", "crop"),
+                ):
+                    if token in cls_tokens:
+                        self._pending_res_key = key
+                        break
         elif tag == "span" and "value" in cls_tokens and self._pending_res_key is not None:
             self._capture_res_key = self._pending_res_key
             self._pending_res_key = None
@@ -385,6 +396,14 @@ def parse_scout_report_html(html: str, *, report_id: str | None = None, map_radi
     crop = parser.resources.get("crop")
     res_vals = [v for v in (wood, clay, iron, crop) if v is not None]
     total_resources = sum(res_vals) if res_vals else None
+    cranny_capacity = parser.resources.get("cranny_capacity")
+    lootable_resources = parser.resources.get("lootable_resources")
+    if lootable_resources is None and cranny_capacity is not None and total_resources is not None:
+        lootable_resources = sum(
+            max(0, int(v) - int(cranny_capacity))
+            for v in (wood, clay, iron, crop)
+            if v is not None
+        )
 
     has_defense_info = (
         no_defense_explicit
@@ -441,6 +460,8 @@ def parse_scout_report_html(html: str, *, report_id: str | None = None, map_radi
         crop=crop,
         total_resources=total_resources,
         cranny_level=cranny_level,
+        cranny_capacity=cranny_capacity,
+        lootable_resources=lootable_resources,
         target_x=target_x,
         target_y=target_y,
         target_field_id=target_field_id,
@@ -637,22 +658,32 @@ def apply_scout_report(
         updates["command_center_level"] = report.command_center_level
 
     if report.total_resources is not None:
-        updates["resources_json"] = json.dumps(
-            {
-                "wood": report.wood or 0,
-                "clay": report.clay or 0,
-                "iron": report.iron or 0,
-                "crop": report.crop or 0,
-                "total": report.total_resources,
-            },
-            sort_keys=True,
-        )
+        res_payload: dict[str, int] = {
+            "wood": report.wood or 0,
+            "clay": report.clay or 0,
+            "iron": report.iron or 0,
+            "crop": report.crop or 0,
+            "total": report.total_resources,
+        }
+        if report.cranny_capacity is not None:
+            res_payload["cranny"] = int(report.cranny_capacity)
+        if report.lootable_resources is not None:
+            res_payload["lootable"] = int(report.lootable_resources)
+        updates["resources_json"] = json.dumps(res_payload, sort_keys=True)
 
     has_resource_intel = (
         report.scout_type in {SCOUT_MODE_RESOURCES, "both"}
         and report.total_resources is not None
     )
-    if has_resource_intel:
+    if has_resource_intel and report.lootable_resources is not None and int(report.lootable_resources) <= 0:
+        cooldown_until = ts + max(1.0, float(rescout_cooldown_hours)) * 3600.0
+        new_state = STATE_SCOUT_FAILED_INACTIVE
+        next_mode = None
+        updates["fail_reason"] = f"zero_haul_cranny:{cooldown_until:.0f}"
+        updates["next_scout_after"] = cooldown_until
+        updates["farm_list_name"] = failed_list_name
+        updates["slot_active"] = 0
+    elif has_resource_intel:
         new_state = STATE_SCOUTED_READY
         next_mode = None
     elif prev_state in {STATE_SCOUTED_READY, STATE_ACTIVE} and target.get("resources_json"):

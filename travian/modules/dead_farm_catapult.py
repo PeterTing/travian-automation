@@ -65,28 +65,34 @@ ELIGIBLE_CATAPULT_STATES: frozenset[str] = frozenset({
 # Prefer non-oasis-clearing units for catapult escort first; t4 last (often oasis-shared)
 _ESCORT_PREFERENCE: tuple[str, ...] = ("t2", "t5", "t6", "t1", "t3", "t4")
 
-# Post-attack catapult damage/destruction report regexes (ZH + EN)
+# Post-attack catapult damage/destruction report regexes (mixed Trad/Simp ZH + EN)
+# Handles live T4.6 text like "行宮等级 1被摧毁", "行宮等級 1 被摧毀", "行宮從等級 2 降到等級 1", etc.
+_BLDG_RE: dict[str, str] = {
+    "residence": r"(?:行[宮宫]|Residence)",
+    "palace": r"(?:皇[宮宫]|Palace)",
+    "command_center": r"(?:指[揮挥]中心|Command\s*Center)",
+}
 _CATA_DESTROYED_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
-    "residence": (
-        re.compile(r"(?:行宮|行宫|Residence)[^。\n]{0,30}(?:已被摧毀|已被摧毁|已經被摧毀|destroyed|completely destroyed)", re.IGNORECASE),
-    ),
-    "palace": (
-        re.compile(r"(?:皇宮|皇宫|Palace)[^。\n]{0,30}(?:已被摧毀|已被摧毁|已經被摧毀|destroyed|completely destroyed)", re.IGNORECASE),
-    ),
-    "command_center": (
-        re.compile(r"(?:指揮中心|指挥中心|Command Center)[^。\n]{0,30}(?:已被摧毀|已被摧毁|已經被摧毀|destroyed|completely destroyed)", re.IGNORECASE),
-    ),
+    btype: (
+        re.compile(
+            rf"{bre}[^。\n]{{0,30}}(?:(?:已(?:經|经)?)?(?:被)?(?:完全)?(?:摧[毀毁]|破[壞坏]|拆[除毀毁])|(?:was\s+)?(?:completely\s+)?destroyed)",
+            re.IGNORECASE,
+        ),
+    )
+    for btype, bre in _BLDG_RE.items()
 }
 _CATA_DAMAGED_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
-    "residence": (
-        re.compile(r"(?:行宮|行宫|Residence)[^0-9\n]{0,30}(?:從|从|from)\s*(?:等級|等级|level|lv\.?)?\s*(\d+)\s*(?:降到|降至|降為|降为|to)\s*(?:等級|等级|level|lv\.?)?\s*(\d+)", re.IGNORECASE),
-    ),
-    "palace": (
-        re.compile(r"(?:皇宮|皇宫|Palace)[^0-9\n]{0,30}(?:從|从|from)\s*(?:等級|等级|level|lv\.?)?\s*(\d+)\s*(?:降到|降至|降為|降为|to)\s*(?:等級|等级|level|lv\.?)?\s*(\d+)", re.IGNORECASE),
-    ),
-    "command_center": (
-        re.compile(r"(?:指揮中心|指挥中心|Command Center)[^0-9\n]{0,30}(?:從|从|from)\s*(?:等級|等级|level|lv\.?)?\s*(\d+)\s*(?:降到|降至|降為|降为|to)\s*(?:等級|等级|level|lv\.?)?\s*(\d+)", re.IGNORECASE),
-    ),
+    btype: (
+        re.compile(
+            rf"{bre}[^0-9\n]{{0,30}}(?:[從从]|from)\s*(?:[等][級级]|level|lv\.?)?\s*(\d+)\s*[級级]?\s*(?:降[到至為为]|[損损][毀毁][到至]|to)\s*(?:[等][級级]|level|lv\.?)?\s*(\d+)",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            rf"{bre}\s*(?:[等][級级]|level|lv\.?)?\s*(\d+)\s*[級级]?\s*(?:降[到至為为]|->|→|to)\s*(?:[等][級级]|level|lv\.?)?\s*(\d+)",
+            re.IGNORECASE,
+        ),
+    )
+    for btype, bre in _BLDG_RE.items()
 }
 
 
@@ -755,87 +761,261 @@ def apply_catapult_report(
     return updated
 
 
+@dataclass(frozen=True)
+class CatapultBattleReport:
+    outcomes: list[CatapultReportOutcome]
+    attacker_troops: dict[str, int]
+    attacker_losses: dict[str, int]
+    attacker_sent_total: int
+    attacker_lost_total: int
+    has_catapults: bool
+    has_defenders: bool
+    defenders: dict[str, int]
+    defender_unknown: bool
+    sword_color: str  # "green" | "yellow" | "red"
+
+
+def parse_catapult_battle_report_html(html: str) -> CatapultBattleReport:
+    """Parse building outcomes plus attacker/defender troop tables from a catapult battle report."""
+    from travian.modules.dead_farm_scout import _ScoutReportHTMLParser, _extract_troop_row_numbers
+
+    clean = re.sub(r"<script[^>]*>.*?<\/script>", " ", html or "", flags=re.S | re.I)
+    outcomes = parse_catapult_report_html(clean)
+    parser = _ScoutReportHTMLParser()
+    parser.feed(clean)
+    atk_troops, atk_losses, _ = _extract_troop_row_numbers(parser.attacker_rows)
+    def_troops, _, def_unknown = _extract_troop_row_numbers(parser.defender_rows)
+
+    attacker_troops = {f"t{i}": c for i, c in enumerate(atk_troops, start=1) if c > 0}
+    attacker_losses = {f"t{i}": c for i, c in enumerate(atk_losses, start=1) if c > 0}
+    defenders = {f"t{i}": c for i, c in enumerate(def_troops, start=1) if c > 0}
+    atk_sent = sum(atk_troops)
+    atk_lost = sum(atk_losses)
+    if atk_sent > 0 and atk_lost >= atk_sent:
+        sword = "red"
+    elif atk_lost > 0:
+        sword = "yellow"
+    else:
+        sword = "green"
+    return CatapultBattleReport(
+        outcomes=outcomes,
+        attacker_troops=attacker_troops,
+        attacker_losses=attacker_losses,
+        attacker_sent_total=atk_sent,
+        attacker_lost_total=atk_lost,
+        has_catapults=attacker_troops.get("t8", 0) > 0,
+        has_defenders=bool(defenders),
+        defenders=defenders,
+        defender_unknown=def_unknown,
+        sword_color=sword,
+    )
+
+
+def apply_catapult_battle_report(
+    store: DeadFarmStore,
+    server: str,
+    target_village_id: int,
+    battle: CatapultBattleReport,
+    *,
+    report_id: str | None = None,
+    own_player_ids: set[int] | None = None,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Apply catapult building outcomes AND trigger player-wide lockout on defenders or attacker losses."""
+    import json as _json
+    from travian.modules.dead_farm_player_pause import (
+        load_owner_index,
+        record_trigger_incidents,
+    )
+    from travian.modules.dead_farm_scout import STATE_SCOUT_FAILED_INACTIVE
+
+    ts = time.time() if now is None else float(now)
+    updated = apply_catapult_report(
+        store, server, target_village_id, battle.outcomes, report_id=report_id, now=ts
+    )
+
+    troop_lockout = False
+    lockout_reason: str | None = None
+    if battle.has_defenders or battle.defender_unknown or battle.attacker_lost_total > 0:
+        troop_lockout = True
+        if battle.has_defenders:
+            lockout_reason = "catapult_defenders"
+        elif battle.sword_color == "red":
+            lockout_reason = "catapult_red_sword"
+        else:
+            lockout_reason = "catapult_yellow_sword"
+
+        store.update_target(
+            server,
+            target_village_id,
+            has_defenders=1,
+            defender_summary_json=_json.dumps(battle.defenders, sort_keys=True),
+            state=STATE_SCOUT_FAILED_INACTIVE,
+            slot_active=0,
+            fail_reason=lockout_reason,
+            updated_at=ts,
+        )
+        if not updated:
+            store.complete_catapult_mission(
+                server,
+                target_village_id=target_village_id,
+                status="failed_defenders",
+                report_id=report_id,
+                now=ts,
+            )
+
+        owners = load_owner_index(store, server)
+        tgt = store.get_target(server, target_village_id)
+        tx = int(tgt["x"]) if tgt and tgt.get("x") is not None else None
+        ty = int(tgt["y"]) if tgt and tgt.get("y") is not None else None
+        owner = owners.owner_for(tx, ty, target_village_id)
+        pid = int((owner or {}).get("player_id") or (tgt or {}).get("player_id") or 0)
+        pname = str((owner or {}).get("player_name") or (tgt or {}).get("player_name") or "")
+        if pid > 0 and tx is not None and ty is not None:
+            record_trigger_incidents(
+                store,
+                server,
+                [{
+                    "player_id": pid,
+                    "player_name": pname,
+                    "village_id": int(target_village_id),
+                    "x": tx,
+                    "y": ty,
+                    "reason": lockout_reason,
+                    "incident_key": f"catapult:{report_id or int(ts)}:{int(target_village_id)}",
+                    "evidence_at": ts,
+                }],
+                own_player_ids=own_player_ids,
+                now=ts,
+            )
+
+    return {
+        "updated": updated,
+        "troop_lockout": troop_lockout,
+        "lockout_reason": lockout_reason,
+        "sword_color": battle.sword_color,
+        "defenders": battle.defenders,
+        "attacker_lost_total": battle.attacker_lost_total,
+    }
+
+
+def _resolve_report_url(server: str, href: str) -> str:
+    h = str(href or "").strip()
+    base = server.rstrip("/")
+    if h.startswith("http://") or h.startswith("https://"):
+        return h
+    if h.startswith("?"):
+        return f"{base}/report{h}"
+    if h.startswith("/"):
+        return f"{base}{h}"
+    return f"{base}/{h}"
+
+
 def fetch_and_ingest_catapult_reports(
     page,
     store: DeadFarmStore,
     server: str,
     *,
+    own_player_ids: set[int] | None = None,
     now: float | None = None,
-    limit: int = 10,
+    limit: int = 5,
 ) -> list[dict[str, Any]]:
-    """Inspect recent offensive battle reports for in-flight catapult missions and update building levels."""
+    """Inspect target-village report overviews for landed/awaiting catapult missions.
+
+    Queries /report/overview?villageId=<target_village_id> directly for each pending
+    mission so global /report/offensive filters and raid-report flooding never hide
+    catapult reports.
+    """
     if page is None:
         return []
     ts = time.time() if now is None else float(now)
-    in_flight = store.list_catapult_missions(server, status="in_flight", limit=50)
-    if not in_flight:
+    missions = store.list_catapult_missions_needing_reports(server, now=ts, limit=50)
+    if not missions:
         return []
-    target_by_xy = {
-        (int(m["target_x"]), int(m["target_y"])): int(m["target_village_id"])
-        for m in in_flight
-    }
-    from urllib.parse import urljoin
+
     from travian.modules.patrol import _goto
 
-    off_url = f"{server.rstrip('/')}/report/offensive"
-    try:
-        _goto(page, off_url)
-        page.wait_for_timeout(600)
-        rows = page.evaluate(
-            """() => {
-                const out = [];
-                for (const tr of document.querySelectorAll("table#overview tbody tr")) {
-                    const cb = tr.querySelector("input[type=checkbox]");
-                    const a = tr.querySelector("a[href^='?id='], a[href*='report?id='], a[href*='berichte.php?id=']");
-                    if (!a) continue;
-                    const href = a.getAttribute("href") || "";
-                    let rid = cb ? String(cb.value || "").trim() : "";
-                    if (!rid) {
-                        const m = href.match(/[?&]id=([^&%|]+)/);
-                        rid = m ? m[1] : href;
-                    }
-                    out.push({ report_id: rid, href: href, text: (a.innerText || "").trim() });
-                }
-                return out;
-            }"""
-        ) or []
-    except Exception:
-        return []
+    by_tvid: dict[int, dict] = {}
+    for m in missions:
+        tvid = int(m["target_village_id"])
+        by_tvid.setdefault(tvid, m)
 
     ingested: list[dict[str, Any]] = []
-    opened = 0
-    for row in rows:
-        if opened >= limit:
-            break
-        rid = str(row.get("report_id") or "").strip()
-        href = str(row.get("href") or "").strip()
-        if not rid or not href:
-            continue
-        opened += 1
+    per_target_limit = max(1, int(limit))
+    base = server.rstrip("/")
+    for tvid, mission in by_tvid.items():
+        ov_url = f"{base}/report/overview?villageId={tvid}"
         try:
-            _goto(page, urljoin(off_url, href))
-            page.wait_for_timeout(500)
-            html = page.evaluate(
+            _goto(page, ov_url)
+            page.wait_for_timeout(600)
+            rows = page.evaluate(
                 """() => {
-                    const root = document.querySelector("#reportWrapper, .report, #content .contentContainer, #content") || document.body;
-                    return root ? root.innerHTML : "";
+                    const out = [];
+                    for (const tr of document.querySelectorAll("table#overview tbody tr")) {
+                        const cb = tr.querySelector("input[type=checkbox]");
+                        const a = tr.querySelector("a[href^='?id='], a[href*='report?id='], a[href*='berichte.php?id=']");
+                        const img = tr.querySelector("img.iReport, i[class*='iReport']");
+                        if (!a) continue;
+                        const href = a.getAttribute("href") || "";
+                        let rid = cb ? String(cb.value || "").trim() : "";
+                        if (!rid) {
+                            const m = href.match(/[?&]id=([^&%|]+)/);
+                            rid = m ? m[1] : href;
+                        }
+                        out.push({
+                            report_id: rid,
+                            href: href,
+                            icon: img ? String(img.className || "") : "",
+                            text: (a.innerText || "").trim(),
+                        });
+                    }
+                    return out;
                 }"""
-            ) or ""
-            outcomes = parse_catapult_report_html(html)
-            if not outcomes:
-                continue
-            # Match target coordinate in report HTML
-            matched_vid = None
-            for m_xy in re.finditer(r"[?&]x=(-?\d+)&y=(-?\d+)", html):
-                xy = (int(m_xy.group(1)), int(m_xy.group(2)))
-                if xy in target_by_xy:
-                    matched_vid = target_by_xy[xy]
-                    break
-            if matched_vid is None:
-                continue
-            upd = apply_catapult_report(store, server, matched_vid, outcomes, report_id=rid, now=ts)
-            if upd:
-                ingested.append({"report_id": rid, "target_village_id": matched_vid, "updated": upd})
+            ) or []
         except Exception:
             continue
+
+        opened = 0
+        for row in rows:
+            if opened >= per_target_limit:
+                break
+            rid = str(row.get("report_id") or "").strip()
+            href = str(row.get("href") or "").strip()
+            icon = str(row.get("icon") or "")
+            if not rid or not href:
+                continue
+            # Skip obvious scout reports (iReport15..19) when scanning target overview
+            if re.search(r"\biReport1[5-9]\b", icon):
+                continue
+            opened += 1
+            try:
+                _goto(page, _resolve_report_url(base, href))
+                page.wait_for_timeout(500)
+                html = page.evaluate(
+                    """() => {
+                        const root = document.querySelector("#reportWrapper, .reportWrapper, .paper, #content") || document.body;
+                        return root ? root.innerHTML : "";
+                    }"""
+                ) or ""
+                battle = parse_catapult_battle_report_html(html)
+                if not battle.outcomes and not battle.has_catapults:
+                    continue
+                res = apply_catapult_battle_report(
+                    store,
+                    server,
+                    tvid,
+                    battle,
+                    report_id=rid,
+                    own_player_ids=own_player_ids,
+                    now=ts,
+                )
+                if res.get("updated") or res.get("troop_lockout"):
+                    ingested.append({
+                        "report_id": rid,
+                        "target_village_id": tvid,
+                        **res,
+                    })
+                    break
+            except Exception:
+                continue
     return ingested
