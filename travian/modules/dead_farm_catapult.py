@@ -667,7 +667,8 @@ def send_catapult_attack(
 
     result["ok"] = True
     result["sent"] = True
-    eta_at = (ts + float(duration)) if duration else (ts + 3600.0)
+    launch_ts = max(ts, time.time()) if not dry_run else ts
+    eta_at = (launch_ts + float(duration)) if duration else (launch_ts + 3600.0)
     result["eta_at"] = eta_at
     if store is not None and server:
         store.record_catapult_mission(
@@ -940,53 +941,82 @@ def fetch_and_ingest_catapult_reports(
         tvid = int(m["target_village_id"])
         by_tvid.setdefault(tvid, m)
 
+    def _is_non_attack_title(text: str, icon: str) -> bool:
+        if re.search(r"\biReport1[5-9]\b", icon or ""):
+            return True
+        low = (text or "").lower()
+        if any(tok in low for tok in ("搶奪", "抢夺", "偵察", "侦察", " raids ", " scouts ")):
+            return True
+        return False
+
+    def _is_attack_title(text: str) -> bool:
+        low = (text or "").lower()
+        return any(tok in low for tok in ("攻擊", "攻击", " attacks "))
+
     ingested: list[dict[str, Any]] = []
     per_target_limit = max(1, int(limit))
     base = server.rstrip("/")
     for tvid, mission in by_tvid.items():
-        ov_url = f"{base}/report/overview?villageId={tvid}"
-        try:
-            _goto(page, ov_url)
-            page.wait_for_timeout(600)
-            rows = page.evaluate(
-                """() => {
-                    const out = [];
-                    for (const tr of document.querySelectorAll("table#overview tbody tr")) {
-                        const cb = tr.querySelector("input[type=checkbox]");
-                        const a = tr.querySelector("a[href^='?id='], a[href*='report?id='], a[href*='berichte.php?id=']");
-                        const img = tr.querySelector("img.iReport, i[class*='iReport']");
-                        if (!a) continue;
-                        const href = a.getAttribute("href") || "";
-                        let rid = cb ? String(cb.value || "").trim() : "";
-                        if (!rid) {
-                            const m = href.match(/[?&]id=([^&%|]+)/);
-                            rid = m ? m[1] : href;
+        candidate_rows: list[dict[str, Any]] = []
+        seen_rids: set[str] = set()
+        for page_num in range(1, 4):
+            ov_url = (
+                f"{base}/report/overview?villageId={tvid}"
+                if page_num == 1
+                else f"{base}/report/overview?villageId={tvid}&page={page_num}"
+            )
+            try:
+                _goto(page, ov_url)
+                page.wait_for_timeout(550)
+                rows = page.evaluate(
+                    """() => {
+                        const out = [];
+                        for (const tr of document.querySelectorAll("table#overview tbody tr")) {
+                            const cb = tr.querySelector("input[type=checkbox]");
+                            const a = tr.querySelector("a[href^='?id='], a[href*='report?id='], a[href*='berichte.php?id=']");
+                            const img = tr.querySelector("img.iReport, i[class*='iReport']");
+                            if (!a) continue;
+                            const href = a.getAttribute("href") || "";
+                            let rid = cb ? String(cb.value || "").trim() : "";
+                            if (!rid) {
+                                const m = href.match(/[?&]id=([^&%|]+)/);
+                                rid = m ? m[1] : href;
+                            }
+                            out.push({
+                                report_id: rid,
+                                href: href,
+                                icon: img ? String(img.className || "") : "",
+                                text: (a.innerText || "").trim(),
+                            });
                         }
-                        out.push({
-                            report_id: rid,
-                            href: href,
-                            icon: img ? String(img.className || "") : "",
-                            text: (a.innerText || "").trim(),
-                        });
-                    }
-                    return out;
-                }"""
-            ) or []
-        except Exception:
-            continue
+                        return out;
+                    }"""
+                ) or []
+            except Exception:
+                break
+            if not rows:
+                break
+            for row in rows:
+                rid = str(row.get("report_id") or "").strip()
+                href = str(row.get("href") or "").strip()
+                if not rid or not href or rid in seen_rids:
+                    continue
+                seen_rids.add(rid)
+                if _is_non_attack_title(str(row.get("text") or ""), str(row.get("icon") or "")):
+                    continue
+                candidate_rows.append(row)
+            if any(_is_attack_title(str(r.get("text") or "")) for r in candidate_rows) or len(rows) < 10:
+                break
+
+        # Prioritize explicit normal-attack rows ("攻擊" / "attacks") before applying per_target_limit
+        candidate_rows.sort(key=lambda r: (0 if _is_attack_title(str(r.get("text") or "")) else 1))
 
         opened = 0
-        for row in rows:
+        for row in candidate_rows:
             if opened >= per_target_limit:
                 break
             rid = str(row.get("report_id") or "").strip()
             href = str(row.get("href") or "").strip()
-            icon = str(row.get("icon") or "")
-            if not rid or not href:
-                continue
-            # Skip obvious scout reports (iReport15..19) when scanning target overview
-            if re.search(r"\biReport1[5-9]\b", icon):
-                continue
             opened += 1
             try:
                 _goto(page, _resolve_report_url(base, href))
