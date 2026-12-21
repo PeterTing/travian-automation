@@ -311,15 +311,20 @@ def evaluate_village_unit_option(
     if dist <= 0.0:
         return None
 
+    eff_res_level = max(
+        int(target.get("scouted_residence_level") or target.get("residence_level") or 0),
+        int(target.get("scouted_palace_level") or target.get("palace_level") or 0),
+        int(target.get("scouted_command_center_level") or target.get("command_center_level") or 0),
+    )
     sol = solve_min_zero_loss_troops(
         attacker_tribe=village.tribe,
         unit=unit,
         smithy_level=int(village.smithy_levels.get(unit, 0) or 0),
         defender_tribe=int(target.get("tribe") or target.get("tribe_id") or 1),
         wall_level=int(target.get("scouted_wall_level") or target.get("wall_level") or 0),
-        residence_level=int(target.get("scouted_residence_level") or target.get("residence_level") or 0),
+        residence_level=eff_res_level,
         attacker_pop=float(village.population or 100.0),
-        defender_pop=float(target.get("population") or 10.0),
+        defender_pop=float(target.get("player_population") or target.get("population") or 10.0),
         max_expected_loss=max_expected_loss,
     )
     if sol is None:

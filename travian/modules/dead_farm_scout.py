@@ -553,6 +553,12 @@ def plan_next_scouts(
             if next_after is not None and ts >= float(next_after):
                 store.update_target(server, vid, state=STATE_SCOUT_DEF_QUEUED, updated_at=ts)
                 actions.append(ScoutAction(village_id=vid, x=x, y=y, mode=SCOUT_MODE_DEFENSE))
+        elif state in (STATE_SCOUTED_READY, STATE_ACTIVE) and target.get("wall_level") is None:
+            # Target only ever got a resource scout (no passive-defense intel yet): queue a
+            # non-disruptive defense scout so wall/residence/palace are learned before any downsizing.
+            pending_until = target.get("next_scout_after")
+            if pending_until is None or ts >= float(pending_until):
+                actions.append(ScoutAction(village_id=vid, x=x, y=y, mode=SCOUT_MODE_DEFENSE))
 
     return actions
 

@@ -518,10 +518,18 @@ def build_manual_optimization_plan(
             tvid = int(sl.get("target_id") or snap.get("village_id") or tgt.get("village_id") or 0)
             m = metrics_map.get(tvid) if tvid > 0 else None
 
+            def_scouted = (not tgt) or any(tgt.get(k) is not None for k in ("wall_level", "residence_level", "palace_level", "command_center_level"))
             wall_lv = int(tgt.get("wall_level") or 0)
             res_lv = int(tgt.get("residence_level") or 0)
             pal_lv = int(tgt.get("palace_level") or 0)
             cc_lv = int(tgt.get("command_center_level") or 0)
+            own_acct_pop = float(sum(float(v or 0.0) for v in vpops.values()) or vpops.get(svid) or 500.0)
+            def_pid = snap.get("player_id") if snap.get("player_id") is not None else tgt.get("player_id")
+            def_acct_pop = (
+                float(sum(float(s.get("population") or 0.0) for s in snaps.values() if s.get("player_id") == def_pid))
+                if def_pid is not None
+                else 0.0
+            ) or float(tgt.get("population") or snap.get("population") or 50.0)
 
             if len(units_map) == 1:
                 unit, cur_troops = next(iter(units_map.items()))
@@ -542,8 +550,8 @@ def build_manual_optimization_plan(
                     defender_tribe=int(tgt.get("tribe_id") or snap.get("tribe_id") or 1),
                     wall_level=wall_lv,
                     residence_level=max(res_lv, pal_lv, cc_lv),
-                    attacker_pop=float(vpops.get(svid) or 500.0),
-                    defender_pop=float(tgt.get("population") or snap.get("population") or 50.0),
+                    attacker_pop=own_acct_pop,
+                    defender_pop=def_acct_pop,
                 )
 
                 want: int | None = None
@@ -558,7 +566,7 @@ def build_manual_optimization_plan(
                 elif m is not None and m.raid_count >= 2:
                     ref_haul = max(float(m.steady_haul if m.steady_haul is not None else m.avg_haul), float(last_haul))
                     avg_fill = float(m.avg_haul) / float(max(1, cur_cap))
-                    if avg_fill < downsize_avg_fill and last_fill < downsize_last_fill and cur_troops > n_min:
+                    if def_scouted and avg_fill < downsize_avg_fill and last_fill < downsize_last_fill and cur_troops > n_min:
                         cand = max(n_min, int(math.ceil(ref_haul / carry * 1.15)))
                         saved = cur_troops - cand
                         if saved >= 1 and (saved >= 2 or (saved / float(cur_troops)) >= 0.20):
@@ -572,7 +580,7 @@ def build_manual_optimization_plan(
                             reason = "upsize_full"
                             detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f}"
                 else:
-                    if last_fill < downsize_avg_fill and cur_troops > n_min:
+                    if def_scouted and last_fill < downsize_avg_fill and cur_troops > n_min:
                         cand = max(n_min, int(math.ceil(max(1.0, float(last_haul)) / carry * 1.25)))
                         saved = cur_troops - cand
                         if saved >= 1 and (saved >= 2 or (saved / float(cur_troops)) >= 0.20):
@@ -628,8 +636,8 @@ def build_manual_optimization_plan(
                         defender_tribe=int(tgt.get("tribe_id") or snap.get("tribe_id") or 1),
                         wall_level=wall_lv,
                         residence_level=max(res_lv, pal_lv, cc_lv),
-                        attacker_pop=float(vpops.get(svid) or 500.0),
-                        defender_pop=float(tgt.get("population") or snap.get("population") or 50.0),
+                        attacker_pop=own_acct_pop,
+                        defender_pop=def_acct_pop,
                     )
                     for u in units_map
                 ]
@@ -648,7 +656,7 @@ def build_manual_optimization_plan(
                 elif m is not None and m.raid_count >= 2:
                     ref_haul = max(float(m.steady_haul if m.steady_haul is not None else m.avg_haul), float(last_haul))
                     avg_fill = float(m.avg_haul) / float(max(1, cur_cap))
-                    if avg_fill < downsize_avg_fill and last_fill < downsize_last_fill and cur_total > n_min_total:
+                    if def_scouted and avg_fill < downsize_avg_fill and last_fill < downsize_last_fill and cur_total > n_min_total:
                         scale = max(0.0, (ref_haul * 1.15) / float(max(1, cur_cap)))
                         cand_map = {u: max(1, min(cnt, int(math.ceil(cnt * scale)))) for u, cnt in units_map.items()}
                         while sum(cand_map.values()) < n_min_total:
@@ -676,7 +684,7 @@ def build_manual_optimization_plan(
                             reason = "upsize_full_multi"
                             detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f} {units_map}->{cand_map}"
                 else:
-                    if last_fill < downsize_avg_fill and cur_total > n_min_total:
+                    if def_scouted and last_fill < downsize_avg_fill and cur_total > n_min_total:
                         scale = max(0.0, (max(1.0, float(last_haul)) * 1.25) / float(max(1, cur_cap)))
                         cand_map = {u: max(1, min(cnt, int(math.ceil(cnt * scale)))) for u, cnt in units_map.items()}
                         while sum(cand_map.values()) < n_min_total:
@@ -756,8 +764,12 @@ def build_manual_optimization_plan(
                         int(tgt.get("palace_level") or 0),
                         int(tgt.get("command_center_level") or 0),
                     ),
-                    attacker_pop=float(vpops.get(svid) or 500.0),
-                    defender_pop=float(tgt.get("population") or snap.get("population") or 50.0),
+                    attacker_pop=float(sum(float(v or 0.0) for v in vpops.values()) or vpops.get(svid) or 500.0),
+                    defender_pop=(
+                        float(sum(float(s.get("population") or 0.0) for s in snaps.values() if s.get("player_id") == pid))
+                        if pid is not None
+                        else 0.0
+                    ) or float(tgt.get("population") or snap.get("population") or 50.0),
                 )
                 for u in units_map
             ]

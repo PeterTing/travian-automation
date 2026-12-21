@@ -1351,6 +1351,23 @@ def enforce_standby_lists_inactive(
     return summary
 
 
+def _slot_has_running_attacks(slot: dict | None) -> bool:
+    """Return True if a farm-list slot still has in-flight waves.
+
+    Deleting a slot while waves are in flight breaks Travian's link to the farm list's
+    onlyLosses=True setting and floods the inbox with green iReport1 reports until every
+    in-flight wave finishes landing. Always deactivate first and delete only once running == 0.
+    """
+    if not slot:
+        return False
+    if slot.get("is_running") or slot.get("isRunning"):
+        return True
+    try:
+        return int(slot.get("running") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 def cleanup_managed_inactive_clutter(
     page,
     slots: list[dict],
@@ -1364,9 +1381,10 @@ def cleanup_managed_inactive_clutter(
     """Delete inactive clutter rows from active auto-dead-* lists and legacy failed/pending lists.
 
     Also deletes rows from auto-dead-waiting whose coordinates are already active in another list.
+    Never deletes a slot that still has in-flight waves (preserves onlyLosses=True suppression).
     Hard safety invariant: NEVER deletes from non-auto-dead-* lists (manual or oasis).
     """
-    summary: dict[str, Any] = {"deleted": 0, "by_list": {}, "errors": []}
+    summary: dict[str, Any] = {"deleted": 0, "skipped_running": 0, "by_list": {}, "errors": []}
     if page is None:
         return summary
     from travian.modules.farm_list import open_farm_lists
@@ -1392,6 +1410,9 @@ def cleanup_managed_inactive_clutter(
         if not is_managed_dead_farm_list(lname, prefix=list_prefix):
             continue
         if sl.get("active"):
+            continue
+        if _slot_has_running_attacks(sl):
+            summary["skipped_running"] += 1
             continue
         x = int(sl["x"]) if sl.get("x") is not None else 0
         y = int(sl["y"]) if sl.get("y") is not None else 0
@@ -1464,6 +1485,7 @@ def apply_tiered_sync_plan(
         "added": 0,
         "deactivated": 0,
         "deleted": 0,
+        "deferred_running": 0,
         "skipped_non_managed": 0,
         "skipped_dedupe": 0,
         "errors": [],
@@ -1536,6 +1558,7 @@ def apply_tiered_sync_plan(
                     cur_unit = pos_units[0]
             slot_meta_by_key[skey] = {
                 "active": bool(sl.get("active")),
+                "running": _slot_has_running_attacks(sl),
                 "troops": t_sum,
                 "unit": cur_unit,
             }
@@ -1592,8 +1615,24 @@ def apply_tiered_sync_plan(
             if consec_del_fail >= 3:
                 continue
             lid = list_id_by_name.get(act.to_list)
-            sid = slot_id_by_key.get((act.to_list, act.x, act.y))
+            skey = (act.to_list, act.x, act.y)
+            sid = slot_id_by_key.get(skey)
             if lid is None or sid is None:
+                continue
+            meta = slot_meta_by_key.get(skey) or {}
+            if meta.get("running"):
+                # Keep slot inactive until in-flight waves land so onlyLosses=True stays active
+                if meta.get("active"):
+                    try:
+                        if deactivate_slot(page, lid, sid):
+                            summary["deactivated"] += 1
+                            applied += 1
+                            meta["active"] = False
+                            if store is not None and server and act.reason != "moved_or_duplicate_on_other_village":
+                                store.update_target(server, act.village_id, farm_list_name=act.to_list, slot_active=0)
+                    except Exception as exc:
+                        summary["errors"].append(f"delete_defer:{act.to_list}:{act.x}|{act.y}:{exc}")
+                summary["deferred_running"] = int(summary.get("deferred_running", 0)) + 1
                 continue
             try:
                 ok = _delete_slot_from_managed_list_ui(page, lid, sid, act.to_list, list_prefix=list_prefix, diag_log=summary.setdefault("diag", []))
@@ -1638,15 +1677,25 @@ def apply_tiered_sync_plan(
             try:
                 if act.from_list and act.from_list != act.to_list:
                     from_lid = list_id_by_name.get(act.from_list)
-                    from_sid = slot_id_by_key.get((act.from_list, act.x, act.y))
+                    from_key = (act.from_list, act.x, act.y)
+                    from_sid = slot_id_by_key.get(from_key)
+                    from_meta = slot_meta_by_key.get(from_key) or {}
                     if from_lid is not None and from_sid is not None:
-                        del_ok = _delete_slot_from_managed_list_ui(
-                            page, from_lid, from_sid, act.from_list, list_prefix=list_prefix
-                        )
-                        if del_ok:
-                            summary["deleted"] = int(summary.get("deleted", 0)) + 1
+                        if from_meta.get("running"):
+                            # Deactivate instead of deleting while waves are in flight so onlyLosses=True is preserved
+                            if from_meta.get("active"):
+                                if deactivate_slot(page, from_lid, from_sid):
+                                    summary["deactivated"] += 1
+                                    from_meta["active"] = False
+                            summary["deferred_running"] = int(summary.get("deferred_running", 0)) + 1
                         else:
-                            deactivate_slot(page, from_lid, from_sid)
+                            del_ok = _delete_slot_from_managed_list_ui(
+                                page, from_lid, from_sid, act.from_list, list_prefix=list_prefix
+                            )
+                            if del_ok:
+                                summary["deleted"] = int(summary.get("deleted", 0)) + 1
+                            else:
+                                deactivate_slot(page, from_lid, from_sid)
                 existing_to_sid = slot_id_by_key.get((act.to_list, act.x, act.y))
                 if existing_to_sid is not None:
                     # Target already sits in to_list: update troops & active state in-place instead of duplicate add
@@ -1926,6 +1975,22 @@ def load_live_dead_farm_context(
         for r in map_rows.values()
         if r.get("player_id") is not None
     }
+    own_total_pop = sum(int(r.get("population") or 0) for r in map_rows.values())
+    if own_player_ids:
+        try:
+            snap_dates = store.snapshot_dates(server)
+            if snap_dates:
+                with store._connect() as _conn:
+                    _ph = ",".join("?" for _ in own_player_ids)
+                    _row = _conn.execute(
+                        f"SELECT SUM(population) FROM village_snapshots WHERE server = ? AND snapshot_date = ? AND player_id IN ({_ph})",
+                        (server, snap_dates[-1], *sorted(own_player_ids)),
+                    ).fetchone()
+                    if _row and _row[0]:
+                        own_total_pop = max(own_total_pop, int(_row[0]))
+        except Exception:
+            pass
+    own_total_pop = max(100, own_total_pop)
 
     # Build initial VillageSupply stubs so we can resolve which villages actually need troop reads
     stub_villages: list[VillageSupply] = []
@@ -1942,6 +2007,7 @@ def load_live_dead_farm_context(
                 y=int(mrow["y"]),
                 tribe=int(tribe),
                 available_troops={},
+                population=own_total_pop,
             )
         )
 
@@ -1992,6 +2058,7 @@ def load_live_dead_farm_context(
                 tribe=tribe,
                 available_troops=troops,
                 roster_troops={u: c for u, c in roster.items() if int(c or 0) > 0},
+                population=stub.population,
             )
         )
     _save_roster_memory(roster_memory)
@@ -3278,7 +3345,20 @@ def run_dead_farm_cycle(
         def _unproven_size(opt) -> int:
             return unproven_probe_wave_size(opt.n_min, opt.wave_troops)
 
+        def_scouted_by_tvid = {
+            int(_t["village_id"]): any(_t.get(k) is not None for k in ("wall_level", "residence_level", "palace_level", "command_center_level"))
+            for _t in all_targets
+            if _t.get("village_id") is not None
+        }
+
         def _proven_size(opt):
+            floor = _floor(opt)
+            cur = int(opt.wave_troops or 0)
+            if cur < floor:
+                return floor
+            if not def_scouted_by_tvid.get(int(opt.target_village_id), False):
+                # Defense never scouted (wall_level is None): never downsize below proven wave
+                return None
             src = str(opt.haul_source or "")
             if not src.startswith("raid_history"):
                 return None
@@ -3286,9 +3366,7 @@ def run_dead_farm_cycle(
             carry = int(stats.get("carry") or 0)
             if carry <= 0 or float(opt.expected_haul or 0) <= 0:
                 return None
-            floor = _floor(opt)
             want = max(floor, int(_pc_math.ceil(float(opt.expected_haul) / carry)))
-            cur = int(opt.wave_troops or 0)
             return want if cur > want else None
 
         capped_notes = []
