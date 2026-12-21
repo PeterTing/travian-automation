@@ -540,6 +540,50 @@ def plan_dead_farm_allocations(
             if avail >= opt.committed_troops:
                 chosen = opt
                 break
+        if chosen is None:
+            # Idle-surplus unit fallback: when high-efficiency units (e.g. cavalry t4) are out of
+            # surplus, let owned idle units with actual remaining surplus (e.g. 08's idle t1 infantry)
+            # raid zero-loss positive-haul targets rather than leaving thousands of troops idle at home.
+            target_obj = next((t for t in eligible_targets if int(t["village_id"]) == vid), None)
+            if target_obj is not None:
+                metrics = metrics_map.get(vid)
+                idle_opts: list[DeadFarmOption] = []
+                for village in villages:
+                    rem_v = remaining.get(village.village_id, {})
+                    owned_v = initial_roster.get(village.village_id, {})
+                    for unit in sorted(rem_v):
+                        if rem_v.get(unit, 0) <= 0 or owned_v.get(unit, 0) <= 0:
+                            continue
+                        if not is_raiding_unit(village.tribe, unit):
+                            continue
+                        alt = evaluate_village_unit_option(
+                            target_obj,
+                            village,
+                            unit,
+                            raid_metrics=metrics,
+                            min_efficiency_ratio=min_efficiency_ratio,
+                            world_speed=world_speed,
+                            troop_speed_multiplier=troop_speed_multiplier,
+                            wave_interval_minutes=wave_interval_minutes,
+                            max_expected_loss=max_expected_loss,
+                            map_radius=map_radius,
+                            min_history_raids=min_history_raids,
+                            scout_capture_ratio=scout_capture_ratio,
+                            max_wave_troops=max_wave_troops,
+                            allow_below_efficiency_floor=True,
+                        )
+                        if alt is not None and alt.expected_haul > 0.0 and rem_v.get(unit, 0) >= alt.committed_troops:
+                            idle_opts.append(alt)
+                if idle_opts:
+                    idle_opts.sort(
+                        key=lambda o: (
+                            o.efficiency_ratio,
+                            o.net_resources_per_hr,
+                            -o.distance,
+                        ),
+                        reverse=True,
+                    )
+                    chosen = idle_opts[0]
         if chosen is None and allow_under_surplus:
             # Prefer a unit the village actually has in its roster (most remaining first),
             # then fall back to the tribe's best standard raiding unit by net yield.
@@ -982,28 +1026,36 @@ def switch_probes_off_oasis_units(
             target = targets_by_vid.get(int(opt.target_village_id))
             best = None
             if target is not None and spare:
-                for unit in sorted(spare):
-                    alt = evaluate_village_unit_option(
-                        target,
-                        village,
-                        unit,
-                        raid_metrics=metrics_map.get(int(opt.target_village_id)),
-                        min_efficiency_ratio=min_efficiency_ratio,
-                        world_speed=world_speed,
-                        troop_speed_multiplier=troop_speed_multiplier,
-                        wave_interval_minutes=wave_interval_minutes,
-                        max_expected_loss=max_expected_loss,
-                        map_radius=map_radius,
-                        min_history_raids=min_history_raids,
-                        scout_capture_ratio=scout_capture_ratio,
-                        max_wave_troops=max_probe_wave_troops,
-                        allow_nonstandard_unit=True,
-                    )
-                    if alt is None:
-                        continue
-                    key = (alt.net_resources_per_hr, int(roster.get(unit, 0) or 0))
-                    if best is None or key > best[0]:
-                        best = (key, alt)
+                for allow_below in (False, True):
+                    for unit in sorted(spare):
+                        if allow_below and v_surplus and int(v_surplus.get(unit, 0) or 0) <= 0:
+                            continue
+                        alt = evaluate_village_unit_option(
+                            target,
+                            village,
+                            unit,
+                            raid_metrics=metrics_map.get(int(opt.target_village_id)),
+                            min_efficiency_ratio=min_efficiency_ratio,
+                            world_speed=world_speed,
+                            troop_speed_multiplier=troop_speed_multiplier,
+                            wave_interval_minutes=wave_interval_minutes,
+                            max_expected_loss=max_expected_loss,
+                            map_radius=map_radius,
+                            min_history_raids=min_history_raids,
+                            scout_capture_ratio=scout_capture_ratio,
+                            max_wave_troops=max_probe_wave_troops,
+                            allow_nonstandard_unit=True,
+                            allow_below_efficiency_floor=allow_below,
+                        )
+                        if alt is None or alt.expected_haul <= 0.0:
+                            continue
+                        if allow_below and v_surplus and int(v_surplus.get(unit, 0) or 0) < max(1, int(alt.wave_troops or 0)):
+                            continue
+                        key = (alt.net_resources_per_hr, int(roster.get(unit, 0) or 0))
+                        if best is None or key > best[0]:
+                            best = (key, alt)
+                    if best is not None:
+                        break
             if best is None and target is not None and v_surplus:
                 cur_surp = int(v_surplus.get(str(opt.unit), 0) or 0)
                 for unit in sorted(u for u, c in roster.items() if int(c or 0) > 0 and str(u) != str(opt.unit)):
@@ -1137,30 +1189,34 @@ def rebalance_surplus_blocked_allocations(
     oasis_u_map = {int(k): {str(u) for u in v} for k, v in (oasis_units_by_village or {}).items()}
 
     def _best_owned(dest: VillageSupply, target: dict, stage_name: str, budget: dict[str, int]) -> DeadFarmOption | None:
-        best: tuple[tuple[int, float, float], DeadFarmOption] | None = None
         dest_oasis = oasis_u_map.get(int(dest.village_id), set())
-        for unit in sorted(owned_units(dest)):
-            alt = evaluate_village_unit_option(
-                target,
-                dest,
-                unit,
-                raid_metrics=metrics_map.get(int(target["village_id"])),
-                min_efficiency_ratio=min_efficiency_ratio,
-                world_speed=world_speed,
-                troop_speed_multiplier=troop_speed_multiplier,
-                wave_interval_minutes=wave_interval_minutes,
-                max_expected_loss=max_expected_loss,
-                map_radius=map_radius,
-                min_history_raids=probe_min_raids,
-                max_wave_troops=max_probe_wave_troops if stage_name == "probe" else max_wave_troops,
-            )
-            if alt is None or budget.get(unit, 0) < max(1, int(alt.wave_troops or 0)):
-                continue
-            non_oasis = 0 if str(unit) in dest_oasis else 1
-            rank = (non_oasis, alt.net_resources_per_hr, alt.efficiency_ratio)
-            if best is None or rank > best[0]:
-                best = (rank, alt)
-        return best[1] if best is not None else None
+        for allow_below in (False, True):
+            best: tuple[tuple[int, float, float], DeadFarmOption] | None = None
+            for unit in sorted(owned_units(dest)):
+                alt = evaluate_village_unit_option(
+                    target,
+                    dest,
+                    unit,
+                    raid_metrics=metrics_map.get(int(target["village_id"])),
+                    min_efficiency_ratio=min_efficiency_ratio,
+                    world_speed=world_speed,
+                    troop_speed_multiplier=troop_speed_multiplier,
+                    wave_interval_minutes=wave_interval_minutes,
+                    max_expected_loss=max_expected_loss,
+                    map_radius=map_radius,
+                    min_history_raids=probe_min_raids,
+                    max_wave_troops=max_probe_wave_troops if stage_name == "probe" else max_wave_troops,
+                    allow_below_efficiency_floor=allow_below,
+                )
+                if alt is None or alt.expected_haul <= 0.0 or budget.get(unit, 0) < max(1, int(alt.wave_troops or 0)):
+                    continue
+                non_oasis = 0 if str(unit) in dest_oasis else 1
+                rank = (non_oasis, alt.net_resources_per_hr, alt.efficiency_ratio)
+                if best is None or rank > best[0]:
+                    best = (rank, alt)
+            if best is not None:
+                return best[1]
+        return None
 
     # Keep a row on the village that already holds it (from an earlier rebalance) while that
     # village can still staff it, so rows do not bounce back to a nearest village that cannot.
@@ -1184,6 +1240,16 @@ def rebalance_surplus_blocked_allocations(
         target = targets_by_vid.get(int(opt.target_village_id))
         if target is None:
             continue
+        # First check if src itself has an idle unit with surplus (e.g. 08's 15k idle t1 infantry)
+        # that can staff this nearby target before shipping it away to a farther village.
+        src_budget = left.get(src)
+        if src_budget is not None and src in by_vid:
+            src_alt = _best_owned(by_vid[src], target, stage, src_budget)
+            if src_alt is not None:
+                src_budget[str(src_alt.unit)] -= max(1, int(src_alt.wave_troops or 0))
+                _place(int(opt.target_village_id), src, src, stage, src_alt)
+                moves.append((int(opt.target_village_id), src, src, str(src_alt.unit), int(src_alt.wave_troops)))
+                continue
         tx, ty = int(target["x"]), int(target["y"])
         candidates = sorted(
             (v for v in by_vid.values() if int(v.village_id) != src and int(v.village_id) in plans),

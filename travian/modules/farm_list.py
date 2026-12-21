@@ -1362,7 +1362,16 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 continue
             if str(farm_list.get("village_id") or "") != village_key:
                 continue
-            for slot in by_list.get(list_id, []):
+            list_slots = sorted(
+                by_list.get(list_id, []),
+                key=lambda s: (
+                    s.get("distance") is None,
+                    float(s.get("distance") or 0.0),
+                    s.get("order") is None,
+                    s.get("order") or 0,
+                ),
+            )
+            for slot in list_slots:
                 all_oasis_rows.append(slot)
                 if oasis_row_action(slot, state, now) in {"ok", "clear", "grace", "candidate"}:
                     rows.append(slot)

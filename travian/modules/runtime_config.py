@@ -97,7 +97,7 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
     ParamSpec("dead_farm.catapult_dry_run", "dead_farm", "bool", ("params", "dead_farm", "catapult_dry_run"), False, "投石車乾跑模式(不實發)"),
     ParamSpec("dead_farm.catapult_villages", "dead_farm", "csv", ("params", "dead_farm", "catapult_villages"), "", "投石車出兵村(空=全部有t8的村)"),
     ParamSpec("dead_farm.catapult_max_distance", "dead_farm", "float", ("params", "dead_farm", "catapult_max_distance"), 100.0, "投石車最大距離(格)", 1.0, 400.0),
-    ParamSpec("dead_farm.catapult_max_per_cycle", "dead_farm", "int", ("params", "dead_farm", "catapult_max_per_cycle"), 2, "每輪最多投石車波數", 0, 20),
+    ParamSpec("dead_farm.catapult_max_per_cycle", "dead_farm", "int", ("params", "dead_farm", "catapult_max_per_cycle"), 6, "每輪最多投石車波數", 0, 20),
     ParamSpec("dead_farm.catapult_cooldown_hours", "dead_farm", "float", ("params", "dead_farm", "catapult_cooldown_hours"), 24.0, "同目標投石車冷卻(小時)", 1.0, 168.0),
     ParamSpec("dead_farm.catapult_excluded_alliances", "dead_farm", "csv", ("params", "dead_farm", "catapult_excluded_alliances"), "", "禁止投石車聯盟(ASI/KOALA永遠禁止)"),
     ParamSpec("dead_farm.catapult_allowed_alliances", "dead_farm", "csv", ("params", "dead_farm", "catapult_allowed_alliances"), "", "允許投石車聯盟(空=非禁皆可)"),

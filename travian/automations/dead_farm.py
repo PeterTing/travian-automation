@@ -649,6 +649,16 @@ def _create_managed_farm_list_ui(page, village_id: int, list_name: str, *, list_
         return False
     _set_input(name_inp.first, list_name)
     vid_sel.first.select_option(str(int(village_id)))
+    # Default every newly created farm list to "report only on losses" (只建立有損失的報告)
+    only_losses = dlg.locator('input[name="onlyLosses"]')
+    if only_losses.count() > 0:
+        try:
+            if not only_losses.first.is_checked():
+                only_losses.first.check(force=True)
+        except Exception:
+            lbl = dlg.locator('label.checkbox:has(input[name="onlyLosses"])')
+            if lbl.count() > 0:
+                _click_locator(lbl.first)
     if not _click_locator(save_btn.first):
         page.keyboard.press("Escape")
         return False
@@ -838,10 +848,10 @@ def _update_slot_troops_ui(
         _dismiss_open_dialogs(page)
 
 
-CLUTTER_CLEANUP_MAX_DELETES = 20
-CLUTTER_CLEANUP_MAX_SECONDS = 45.0
-SYNC_DELETE_MAX_ACTIONS_PER_VILLAGE = 10
-SYNC_DELETE_MAX_SECONDS_PER_VILLAGE = 25.0
+CLUTTER_CLEANUP_MAX_DELETES = 100
+CLUTTER_CLEANUP_MAX_SECONDS = 120.0
+SYNC_DELETE_MAX_ACTIONS_PER_VILLAGE = 25
+SYNC_DELETE_MAX_SECONDS_PER_VILLAGE = 45.0
 
 
 def _delete_slot_from_managed_list_ui(
@@ -906,8 +916,8 @@ def _delete_slot_from_managed_list_ui(
         except Exception:
             if not _dom_click(menu.first):
                 continue
-        for _ in range(8):
-            page.wait_for_timeout(150)
+        for _ in range(10):
+            page.wait_for_timeout(80)
             cand = page.locator(del_sel)
             if cand.count() > 0:
                 del_btn = cand.first
@@ -962,11 +972,11 @@ def _delete_slot_from_managed_list_ui(
             return null;
         }"""
         dlg_del = None
-        for _ in range(16):
+        for _ in range(20):
             dlg_del = page.evaluate_handle(find_del_js).as_element()
             if dlg_del is not None:
                 break
-            page.wait_for_timeout(200)
+            page.wait_for_timeout(100)
         if dlg_del is None:
             if diag_log is not None and len(diag_log) < 3:
                 try:
@@ -1023,11 +1033,11 @@ def _delete_slot_from_managed_list_ui(
         ".dialog button.textButtonV2.red, [role=dialog] button.textButtonV2.red"
     )
     # Wait for confirmation dialog (or immediate slot removal) and click confirm reliably
-    for tick in range(18):
+    for tick in range(24):
         if page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])').count() == 0:
             _dismiss_open_dialogs(page)
             return True
-        if tick in (0, 2, 5, 9):
+        if tick in (0, 2, 6, 12):
             red_btn = page.locator(red_confirm_sel)
             if red_btn.count() > 0:
                 try:
@@ -1047,7 +1057,7 @@ def _delete_slot_from_managed_list_ui(
                             cbtn.evaluate("el => el.click()")
                         except Exception:
                             pass
-        page.wait_for_timeout(200)
+        page.wait_for_timeout(100)
     if diag_log is not None and len(diag_log) < 3:
         try:
             dlg_dump = page.evaluate("""() => [...document.querySelectorAll('.dialogWrapper button, .dialogV2 button, .dialog button, [role=dialog] button')].map(b => (b.className || '') + ':' + (b.innerText || '').trim()).slice(0, 12)""")
