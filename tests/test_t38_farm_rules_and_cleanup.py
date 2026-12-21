@@ -82,7 +82,7 @@ class OnlyLossesDefaultAndBackfillTests(unittest.TestCase):
         self.assertEqual(only_losses.check_calls, 1)
         self.assertEqual(vid_sel.selected, "17314")
 
-    def test_ensure_managed_lists_only_losses_updates_only_managed_false_lists(self):
+    def test_ensure_managed_lists_only_losses_updates_all_false_lists(self):
         farm_lists = [
             {"id": 1, "name": "auto-dead-probe", "only_losses": False},
             {"id": 2, "name": "auto-dead-1-10", "only_losses": True},
@@ -92,16 +92,20 @@ class OnlyLossesDefaultAndBackfillTests(unittest.TestCase):
         ]
         called: list[tuple[int, str]] = []
 
-        def fake_enable(_page, lid, lname, list_prefix="auto-dead"):
+        def fake_enable(_page, lid, lname, list_prefix="auto-dead", managed_only=False):
             called.append((lid, lname))
             return True
 
         with patch("travian.modules.farm_list.open_farm_lists", return_value=None),              patch.object(dead_farm, "_enable_only_losses_on_managed_list_ui", side_effect=fake_enable):
             res = dead_farm.ensure_managed_lists_only_losses(MagicMock(), farm_lists)
 
-        self.assertEqual(res["updated"], 2)
+        # Since T-42 every farm list (not only auto-dead-*) with only_losses False is updated.
+        self.assertEqual(res["updated"], 4)
         self.assertEqual(res["errors"], [])
-        self.assertEqual(called, [(1, "auto-dead-probe"), (5, "auto-dead-waiting")])
+        self.assertEqual(
+            called,
+            [(1, "auto-dead-probe"), (3, "dead"), (4, "oasis-1"), (5, "auto-dead-waiting")],
+        )
 
 
 class OasisFrontFirstOrderingTests(unittest.TestCase):
