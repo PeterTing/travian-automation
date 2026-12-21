@@ -33,7 +33,12 @@ _SCOUT_UNIT_SLOTS = frozenset({"t3", "t4"})
 _BOUNTY_INDICATOR_RE = re.compile(r"(?:\b(?:bounty|booty|carry)\b|掠奪|掠夺)", re.IGNORECASE)
 
 _WALL_PATTERNS = (
-    re.compile(r"(?:city wall|earth wall|palisade|stone wall|makeshift wall|defensive wall|wall|城牆|城墙|土牆|土墙|木柵欄|木栅栏|石牆|石墙|臨時城牆|临时城墙|防禦牆|防御墙)\s*(?:level|lv\.?|等級|等级)?\s*(\d+)", re.IGNORECASE),
+    re.compile(
+        r"(?:city wall|earth wall|palisade|stone wall|makeshift wall|defensive wall|wall|"
+        r"城[牆墙墻]|土[牆墙墻]|木[牆墙墻]|木[柵栅][欄栏]?|石[牆墙墻]|"
+        r"[臨临][時时](?:的|城)?[牆墙墻]|防[禦御][牆墙墻])\s*(?:level|lv\.?|等級|等级)?\s*(\d+)",
+        re.IGNORECASE,
+    ),
 )
 _RESIDENCE_PATTERNS = (
     re.compile(r"(?:residence|行宮|行宫)\s*(?:level|lv\.?|等級|等级)?\s*(\d+)", re.IGNORECASE),

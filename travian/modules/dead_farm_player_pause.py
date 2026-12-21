@@ -210,11 +210,42 @@ def load_owner_index(store, server: str) -> OwnerIndex:
 
 
 
-def _undersized_wave(slot: dict[str, Any], source_tribe: int | None, target_tribe: int | None) -> bool:
-    """True when the slot's wave is below the zero-loss floor against base village defence.
+def _passive_defense_by_village(store, server: str) -> dict[int, tuple[int, int]]:
+    """Return {village_id: (wall_level, max_residence_like_level)} from known target intel."""
+    out: dict[int, tuple[int, int]] = {}
+    try:
+        with store._connect() as conn:
+            for r in conn.execute(
+                "SELECT village_id, wall_level, residence_level, palace_level, command_center_level "
+                "FROM dead_farm_targets WHERE server = ?",
+                (server,),
+            ):
+                wall = max(0, int(r["wall_level"] or 0))
+                res_like = max(
+                    0,
+                    int(r["residence_level"] or 0),
+                    int(r["palace_level"] or 0),
+                    int(r["command_center_level"] or 0),
+                )
+                if wall > 0 or res_like > 0:
+                    out[int(r["village_id"])] = (wall, res_like)
+    except Exception:
+        pass
+    return out
 
-    A red/yellow sword from such a wave (e.g. 1 t1 against base defence 10) means our wave was
-    too small, not that the target has defenders, so it must not lock the whole player.
+
+def _undersized_wave(
+    slot: dict[str, Any],
+    source_tribe: int | None,
+    target_tribe: int | None,
+    *,
+    passive_defense: tuple[int, int] | None = None,
+) -> bool:
+    """True when the slot's wave is below the zero-loss floor against known passive defence.
+
+    A red/yellow sword from such a wave (e.g. 1 t1 against base defence 10, or 4 t1 against
+    a known lv8 wall) means our wave was too small for the village's passive defence, not that
+    the target has defenders, so it must not lock the whole player.
     """
     troops = slot.get("troops") or slot.get("troop") or {}
     if not isinstance(troops, dict) or not source_tribe:
@@ -226,6 +257,8 @@ def _undersized_wave(slot: dict[str, Any], source_tribe: int | None, target_trib
         from travian.modules.dead_farm_combat import min_troops_for_unit, solve_min_zero_loss_troops
     except Exception:
         return False
+    wall_lv = max(0, int(passive_defense[0])) if passive_defense else 0
+    res_lv = max(0, int(passive_defense[1])) if passive_defense else 0
     floors = []
     for u in units:
         floor = max(1, int(min_troops_for_unit(int(source_tribe), u) or 1))
@@ -234,11 +267,17 @@ def _undersized_wave(slot: dict[str, Any], source_tribe: int | None, target_trib
                 attacker_tribe=int(source_tribe),
                 unit=u,
                 defender_tribe=int(target_tribe or 1),
+                wall_level=wall_lv,
+                residence_level=res_lv,
             )
         except Exception:
             sol = None
         if sol is not None:
             floor = max(floor, int(sol.n_min))
+        elif wall_lv > 0 or res_lv > 0:
+            # Passive defence is so high that no zero-loss wave exists up to MAX_SOLVER_TROOPS:
+            # any normal farm-list raid wave is guaranteed to take passive losses.
+            return True
         floors.append(floor)
     if not floors:
         return False
@@ -361,12 +400,13 @@ def collect_troop_triggers(
                 reason = "sword_loss"
             at = r["last_scout_at"] or r["updated_at"]
             raw.append((int(r["village_id"]), reason, float(at) if at else None, f"target:{r['village_id']}:{fr}"))
-        for r in conn.execute(
-            "SELECT id, village_id, sword_color, raided_at FROM raid_history WHERE server = ? "
-            "AND sword_color IN ('red', 'yellow')",
-            (server,),
-        ):
-            raw.append((int(r["village_id"]), "sword_loss", float(r["raided_at"] or 0) or None, f"raid:{r['id']}"))
+        raid_rows = list(
+            conn.execute(
+                "SELECT id, village_id, source_village_id, sent_troops_json, sword_color, raided_at "
+                "FROM raid_history WHERE server = ? AND sword_color IN ('red', 'yellow')",
+                (server,),
+            )
+        )
 
     rows_by_lid: dict[int, list[dict]] = {}
     for sl in slots or []:
@@ -374,9 +414,33 @@ def collect_troop_triggers(
             rows_by_lid.setdefault(int(sl["list_id"]), []).append(sl)
     name_by_lid: dict[int, dict] = {int(fl["id"]): fl for fl in (farm_lists or []) if fl.get("id") is not None}
     tribes = _tribe_by_village(store, server)
+    passive_defs = _passive_defense_by_village(store, server)
     scouted_defenders = _villages_with_scouted_defenders(store, server)
     undersized_vids: set[int] = set()
     adequate_vids: set[int] = set()
+
+    for r in raid_rows:
+        r_vid = int(r["village_id"])
+        r_src = r["source_village_id"]
+        r_troops: dict[str, Any] = {}
+        try:
+            parsed = json.loads(r["sent_troops_json"] or "{}")
+            if isinstance(parsed, dict):
+                r_troops = parsed
+        except Exception:
+            r_troops = {}
+        r_src_tribe = tribes.get(int(r_src)) if r_src is not None else None
+        r_tgt_tribe = tribes.get(r_vid)
+        r_pd = passive_defs.get(r_vid)
+        if r_troops and r_src_tribe and _undersized_wave(
+            {"troops": r_troops}, r_src_tribe, r_tgt_tribe, passive_defense=r_pd
+        ):
+            undersized_vids.add(r_vid)
+            continue
+        if r_troops and r_src_tribe:
+            adequate_vids.add(r_vid)
+        raw.append((r_vid, "sword_loss", float(r["raided_at"] or 0) or None, f"raid:{r['id']}"))
+
     for lid, fl in name_by_lid.items():
         lslots = rows_by_lid.get(lid, [])
         if is_oasis_farm_list(fl, lslots):
@@ -395,7 +459,8 @@ def collect_troop_triggers(
                     src_tribe = tribes.get(int(sl["village_id"]))
                 tgt_tribe = tribes.get(int(o_chk["village_id"]))
                 _tv = int(o_chk["village_id"])
-                if _undersized_wave(sl, src_tribe, tgt_tribe) or _wiped_by_earlier_undersized_wave(
+                _pd = passive_defs.get(_tv)
+                if _undersized_wave(sl, src_tribe, tgt_tribe, passive_defense=_pd) or _wiped_by_earlier_undersized_wave(
                     sl, src_tribe, tgt_tribe, scouted_defenders, _tv
                 ):
                     undersized_vids.add(int(o_chk["village_id"]))
