@@ -471,7 +471,6 @@ def parse_scout_report_html(html: str, *, report_id: str | None = None, map_radi
 
 # Hours a dispatched scout is assumed still outstanding (long round trips on this map).
 SCOUT_INFLIGHT_HOURS = 30.0
-SCOUT_LEGACY_GRACE_SECONDS = 10 * 60.0
 # Back-off after a scout send that did not go out (e.g. target village no longer exists).
 SCOUT_SEND_FAIL_BACKOFF_HOURS = 6.0
 SCOUT_SEND_FAIL_BACKOFF_AFTER = 3
@@ -519,17 +518,12 @@ def plan_next_scouts(
         elif state == STATE_SCOUT_RES_QUEUED:
             # A resource scout already on its way (or waiting for its report) must not be sent
             # again: next_scout_after holds the in-flight deadline set when it was dispatched.
+            # next_scout_after is written ONLY after a scout was actually dispatched (in-flight
+            # deadline) or as a send-failure backoff. NULL therefore means no resource scout is
+            # outstanding: it was never sent (dispatch skipped/failed, per-cycle limit, or queued
+            # before in-flight tracking existed) and must be dispatched now. Never infer an
+            # in-flight scout from last_scout_at: that stranded never-sent targets for 30h.
             pending_until = target.get("next_scout_after")
-            if (
-                pending_until is None
-                and target.get("last_scout_at") is not None
-                and ts - float(target["last_scout_at"]) > SCOUT_LEGACY_GRACE_SECONDS
-            ):
-                # Queued in an earlier cycle before in-flight tracking existed: the resource
-                # scout went out right after the defense report, so it is still outstanding.
-                # A defense report ingested in this same cycle is fresh and gets its first
-                # resource scout now.
-                pending_until = float(target["last_scout_at"]) + SCOUT_INFLIGHT_HOURS * 3600.0
             if pending_until is not None and ts < float(pending_until):
                 continue
             actions.append(ScoutAction(village_id=vid, x=x, y=y, mode=SCOUT_MODE_RESOURCES))
