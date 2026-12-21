@@ -133,6 +133,36 @@ class ScoutReportParserTests(unittest.TestCase):
         self.assertEqual(rep.crop, 1050)
         self.assertEqual(rep.total_resources, 4000)
 
+    def test_parse_all_six_tribes_tw_wall_names(self):
+        cases = [
+            ("城牆 等級 10", 10),         # Tribe 1 Romans
+            ("土牆 等級 5", 5),           # Tribe 2 Teutons
+            ("木牆 等級 10", 10),         # Tribe 3 Gauls (actual Travian TW)
+            ("木柵欄 等級 4", 4),         # Tribe 3 Gauls (legacy/variant)
+            ("石墻 等級 8", 8),           # Tribe 6 Egyptians (actual Travian TW U+5899)
+            ("石牆 等級 6", 6),           # Tribe 6 Egyptians (standard U+7246)
+            ("臨時的墻 等級 18", 18),     # Tribe 7 Huns (actual Travian TW with 的 + U+5899)
+            ("臨時城牆 等級 3", 3),       # Tribe 7 Huns (legacy/variant)
+            ("防禦牆 等級 3", 3),         # Tribe 8 Spartans
+        ]
+        for wall_txt, expected_lv in cases:
+            html = f"""
+            <div class="report">
+              <table class="attacker">
+                <tr class="units"><td>軍隊</td><td>0</td><td>0</td><td>0</td><td>1</td></tr>
+                <tr class="casualties"><td>傷亡</td><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+              </table>
+              <div class="info">資訊 行宮 等級 1 集結點 等級 1 {wall_txt}</div>
+              <table class="defender">
+                <tr class="units"><td>軍隊</td><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+              </table>
+            </div>
+            """
+            rep = parse_scout_report_html(html, report_id="tw-wall")
+            self.assertEqual(rep.scout_type, SCOUT_MODE_DEFENSE, wall_txt)
+            self.assertEqual(rep.wall_level, expected_lv, wall_txt)
+            self.assertEqual(rep.residence_level, 1, wall_txt)
+
 
 class TwoStageScoutStateMachineTests(unittest.TestCase):
     def setUp(self):

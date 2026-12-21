@@ -364,6 +364,63 @@ class T41AlertAccuracyTests(PlayerPauseTestBase):
         self.assertTrue(self.sent[0].startswith("⚠️ 玩家全村暫停"))
 
 
+class T43PassiveDefenseYellowSwordTests(PlayerPauseTestBase):
+    def _setup_kshi_4_29(self):
+        # Source village 1 (Teuton, tribe_id=2) attacking target village 11 (Egyptian, tribe_id=6, wall_level=8)
+        with self.store._connect() as conn:
+            conn.execute(
+                "INSERT INTO village_snapshots (server, snapshot_date, field_id, x, y, tribe_id, village_id, "
+                "village_name, player_id, player_name, alliance_id, alliance_name, population) "
+                "VALUES (?, '2026-12-20', 9001, 0, 0, 2, 100, '11-Teuton-2C', 999, 'Own', 19, 'ASI', 500)",
+                (SERVER,),
+            )
+            conn.execute(
+                "UPDATE village_snapshots SET tribe_id = 6 WHERE server = ? AND village_id = 11",
+                (SERVER,),
+            )
+            conn.execute(
+                "INSERT INTO dead_farm_targets (server, village_id, x, y, tribe_id, village_name, player_id, "
+                "player_name, population, state, wall_level, residence_level, updated_at) "
+                "VALUES (?, 11, 10, 10, 6, 'Kshi', 500, 'Wolf', 278, 'scouted_ready', 8, 0, 1000.0)",
+                (SERVER,),
+            )
+
+    def test_passive_wall_undersized_live_yellow_sword_does_not_lock_player(self):
+        self._setup_kshi_4_29()
+        # t1=4 Clubswingers against lv8 Egyptian Stone Wall is below the zero-loss floor
+        sl = slot(1, 101, 10, 10, active=True, icon="2")
+        sl["troops"] = {"t1": 4}
+        res = self.run_pause([sl], now=2000.0)
+        self.assertNotIn(500, self.locks())
+        self.assertEqual(res["paused"], 0)
+        self.assertEqual(self.sent, [])
+
+    def test_passive_wall_undersized_raid_history_yellow_sword_does_not_lock_player(self):
+        self._setup_kshi_4_29()
+        self.store.record_raid(
+            SERVER,
+            11,
+            farm_list_name="auto-dead-1-10",
+            source_village_id=100,
+            sent_troops={"t1": 4},
+            sword_color="yellow",
+            raided_at=1900.0,
+        )
+        res = self.run_pause([slot(3, 106, 50, 50)], now=2000.0)
+        self.assertNotIn(500, self.locks())
+        self.assertEqual(self.sent, [])
+
+    def test_passive_wall_adequate_wave_yellow_sword_still_locks_player(self):
+        self._setup_kshi_4_29()
+        # Adequate wave (t1=200) taking a yellow sword implies actual defenders -> must lock & alert
+        sl = slot(1, 101, 10, 10, active=True, icon="2")
+        sl["troops"] = {"t1": 200}
+        res = self.run_pause([sl], now=2000.0)
+        self.assertIn(500, self.locks())
+        self.assertEqual(res["paused"], 1)
+        self.assertEqual(len(self.sent), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
 
