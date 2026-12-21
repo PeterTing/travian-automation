@@ -672,9 +672,10 @@ def _enable_only_losses_on_managed_list_ui(
     list_name: str,
     *,
     list_prefix: str = "auto-dead",
+    managed_only: bool = True,
 ) -> bool:
-    """Open Edit Farm List dialog for a bot-managed auto-dead-* list and enable onlyLosses."""
-    if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
+    """Open Edit Farm List dialog for a farm list and enable onlyLosses (only that checkbox is changed)."""
+    if managed_only and not is_managed_dead_farm_list(list_name, prefix=list_prefix):
         return False
     from travian.modules.farm_list import _farm_list_wrapper
     from travian.modules.patrol import _click_locator
@@ -720,15 +721,21 @@ def ensure_managed_lists_only_losses(
     *,
     list_prefix: str = "auto-dead",
     max_updates: int = 30,
+    managed_only: bool = False,
 ) -> dict[str, Any]:
-    """Ensure all bot-managed auto-dead-* lists have 'report only on losses' (onlyLosses) enabled."""
+    """Ensure every farm list (oasis, manual non-oasis and auto-dead-*) has 'report only on losses' enabled.
+
+    Peter 2026-12-21: the earlier backfill only touched auto-dead-* lists, leaving manual lists
+    (scout / wait-scout / next target / 觀察) and the oasis list "oasis" without the setting.
+    Only the onlyLosses checkbox is changed; names, villages, slots and default troops are untouched.
+    """
     summary: dict[str, Any] = {"updated": 0, "errors": []}
     if page is None:
         return summary
     targets = [
         fl for fl in (farm_lists or [])
         if fl.get("id") is not None
-        and is_managed_dead_farm_list(str(fl.get("name") or "").strip(), prefix=list_prefix)
+        and (not managed_only or is_managed_dead_farm_list(str(fl.get("name") or "").strip(), prefix=list_prefix))
         and fl.get("only_losses") is False
     ]
     if not targets:
@@ -740,7 +747,7 @@ def ensure_managed_lists_only_losses(
         lid = int(fl["id"])
         lname = str(fl.get("name") or "").strip()
         try:
-            ok = _enable_only_losses_on_managed_list_ui(page, lid, lname, list_prefix=list_prefix)
+            ok = _enable_only_losses_on_managed_list_ui(page, lid, lname, list_prefix=list_prefix, managed_only=managed_only)
             if ok:
                 summary["updated"] += 1
             else:
@@ -3724,7 +3731,7 @@ def run_dead_farm_cycle(
         except Exception as _cexc:
             print(f"dead_farm: clutter_cleanup skipped {type(_cexc).__name__}: {_cexc}", flush=True)
 
-    # 4e. Ensure all bot-managed auto-dead-* lists have onlyLosses ("只建立有損失的報告") enabled
+    # 4e. Ensure ALL farm lists (oasis, manual, auto-dead-*) have onlyLosses ("只建立有損失的報告") enabled
     if page is not None and not effective_dry_run:
         try:
             _ol_lists = (_cl_ctx.get("farm_lists") if "_cl_ctx" in locals() and isinstance(_cl_ctx, dict) else live_farm_lists) or []
