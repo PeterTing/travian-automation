@@ -1060,6 +1060,20 @@ def _click_locator_safe(loc) -> bool:
     return bool(_click_locator(loc))
 
 
+def unproven_probe_wave_size(n_min, wave_troops) -> int:
+    """Wave size for an unproven probe: zero-loss passive-defence floor plus a small margin.
+
+    Scouted resources are deliberately NOT an input: they are unverified (cranny / competing
+    raiders) and must never size a probe up (live 02 auto-dead-probe -108|-32: unproven, wall 0,
+    scout lootable 20,844 -> 25 t4 before this rule).
+    """
+    floor = max(1, int(n_min or 1))
+    want = max(floor, PROBE_UNPROVEN_SMALL_TROOPS)
+    limit = max(floor, PROBE_UNPROVEN_MAX_TROOPS)
+    cur = int(wave_troops or 0)
+    return max(floor, min(cur, want, limit)) if cur > 0 else want
+
+
 CLUTTER_CLEANUP_MAX_DELETES = 100
 CLUTTER_CLEANUP_MAX_SECONDS = 120.0
 SYNC_DELETE_MAX_ACTIONS_PER_VILLAGE = 25
@@ -3262,15 +3276,7 @@ def run_dead_farm_cycle(
             return _pc_replace(opt, wave_troops=int(n), committed_troops=int(n) * waves)
 
         def _unproven_size(opt) -> int:
-            # Unproven targets are sized ONLY from the zero-loss passive-defence minimum plus a
-            # small margin (never above max(n_min, 10)). Scouted resources are unverified (they may
-            # sit in a cranny or be taken by competing raiders), so they never size a probe up
-            # (live 02 auto-dead-probe -108|-32: unproven, wall 0, scout lootable 20,844 -> 25 t4).
-            floor = _floor(opt)
-            want = max(floor, PROBE_UNPROVEN_SMALL_TROOPS)
-            limit = max(floor, PROBE_UNPROVEN_MAX_TROOPS)
-            cur = int(opt.wave_troops or 0)
-            return max(floor, min(cur, want, limit)) if cur > 0 else want
+            return unproven_probe_wave_size(opt.n_min, opt.wave_troops)
 
         def _proven_size(opt):
             src = str(opt.haul_source or "")
