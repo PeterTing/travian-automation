@@ -855,7 +855,7 @@ def _dismiss_open_dialogs(page) -> None:
         page.wait_for_timeout(300)
 
 
-_SLOT_TROOPS_JS = """(slotId) => {
+_SLOT_TROOPS_JS = r"""(slotId) => {
     const script = [...document.scripts].map((n) => n.textContent || "").find((t) => t.includes('"farmLists"'));
     if (!script) return null;
     const marker = "viewData: ";
@@ -971,7 +971,7 @@ def _update_slot_troops_ui(
                 list_prefix=list_prefix,
             )
         set_res = dlg_handle.evaluate(
-            """(dlg, arg) => {
+            r"""(dlg, arg) => {
                 const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
                 const units = [...dlg.querySelectorAll('input.unitAmount, input[name^="t"]')]
                     .filter((i) => /^t\d+$/.test(i.name || ''));
@@ -3703,10 +3703,10 @@ def run_dead_farm_cycle(
             ui_sync_results[vid] = dres
 
         # Troop-count corrections (e.g. shrinking an inflated unproven probe) go BEFORE adds/moves:
-            # adds are slow UI dialogs and used to exhaust the per-village action/time budget first,
-            # so an existing auto-dead-probe row kept 25 t4 although wave sizing planned 5
-            # (live 02 auto-dead-probe -108|-32, ui_added=8..10 every cycle).
-            _action_prio = {"update_troops": 0, "move": 1, "add": 2, "noop": 9}
+        # adds are slow UI dialogs and used to exhaust the per-village action/time budget first,
+        # so an existing auto-dead-probe row kept 25 t4 although wave sizing planned 5
+        # (live 02 auto-dead-probe -108|-32, ui_added=8..10 every cycle).
+        _action_prio = {"update_troops": 0, "move": 1, "add": 2, "noop": 9}
         for vid, splan in sync_plans.items():
             rest_actions = [a for a in splan.actions if a.action not in ("deactivate", "delete")]
             rest_actions.sort(key=lambda a: (_action_prio.get(str(a.action), 5), int(a.village_id)))
