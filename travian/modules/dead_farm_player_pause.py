@@ -53,6 +53,15 @@ NATURE_PLAYER_NAMES = {"natars", "nature"}
 _OASIS_NAME_TOKENS = ("oasis", "wood-crop", "brick-iron", "brick-icon")
 _NON_RAID_NAME_TOKENS = ("timer", "spawn", "wait-scout", "wait scout", "觀察")
 
+# notify_status values meaning this player's lock was already handled (alert sent or
+# deliberately kept silent); a later incident with no newly paused row must not re-alert.
+HANDLED_NOTIFY_STATUSES = frozenset({
+    "sent",
+    "silent_backfill_no_active_rows",
+    "already_notified_player",
+    "silent_no_active_rows",
+})
+
 REASON_LABELS = {
     "scout_defenders": "偵查發現防兵",
     "scout_losses": "偵查發現防兵（偵察兵全滅）",
@@ -592,7 +601,12 @@ def format_player_pause_alert(
     *,
     villages_total: int | None = None,
 ) -> str:
-    lines = ["⚠️ 玩家全村暫停（目標突然出現兵力）", f"玩家：{player_name or '未知'}（ID {player_id}）"]
+    if paused_rows:
+        title = "⚠️ 玩家全村暫停（目標突然出現兵力）"
+    else:
+        # No active farm-list row was paused: saying "全村暫停" would be misleading.
+        title = "⚠️ 目標偵測到防兵（已鎖定，無啟用羊單列）"
+    lines = [title, f"玩家：{player_name or '未知'}（ID {player_id}）"]
     seen = set()
     for inc in incidents:
         k = (inc.get("trigger_x"), inc.get("trigger_y"), inc.get("reason"))
@@ -719,7 +733,13 @@ def run_player_troop_pause(
         # The player was already alerted for this active lock and no new farm-list row had to be
         # paused now: a later incident on another of the player's villages is recorded silently
         # instead of sending a duplicate "玩家全村暫停" alert.
-        already_notified = any(str(i.get("notify_status") or "") == "sent" for i in p_incs)
+        # Any prior incident of this player that was already handled (alerted, silently
+        # backfilled, deduped, or silently locked as candidate-only) counts as handled.
+        pending_ids = {int(i["id"]) for i in pending}
+        already_notified = any(
+            int(i["id"]) not in pending_ids and str(i.get("notify_status") or "") in HANDLED_NOTIFY_STATUSES
+            for i in p_incs
+        )
         if should_send and not p_paused and already_notified:
             with store._connect() as conn:
                 conn.executemany(
@@ -729,6 +749,28 @@ def run_player_troop_pause(
             summary["alerts_deduped"] = summary.get("alerts_deduped", 0) + 1
             print(
                 f"dead_farm: player_pause alert suppressed (already notified) player="
+                f"{p_incs[0].get('player_name') or ''}({pid}) incidents={len(pending)}",
+                flush=True,
+            )
+            continue
+        # Pure candidate discovery (scout wiped / scout_losses) on a player that had no
+        # active non-oasis farm-list row paused: lock silently instead of pushing a
+        # misleading "玩家全村暫停" alert with paused=0. Combat evidence on a raided
+        # target (sword / catapult / scout defenders) still alerts with an accurate title.
+        if (
+            should_send
+            and not p_paused
+            and not retry_failed
+            and all(str(i.get("reason") or "") == "scout_losses" for i in pending)
+        ):
+            with store._connect() as conn:
+                conn.executemany(
+                    "UPDATE player_troop_lockouts SET notify_status = 'silent_no_active_rows' WHERE id = ?",
+                    [(int(i["id"]),) for i in pending],
+                )
+            summary["alerts_silent_candidates"] = summary.get("alerts_silent_candidates", 0) + 1
+            print(
+                f"dead_farm: player_pause alert skipped (candidate scout_losses, no active rows) player="
                 f"{p_incs[0].get('player_name') or ''}({pid}) incidents={len(pending)}",
                 flush=True,
             )
