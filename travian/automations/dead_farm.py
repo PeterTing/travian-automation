@@ -855,6 +855,53 @@ def _dismiss_open_dialogs(page) -> None:
         page.wait_for_timeout(300)
 
 
+_SLOT_TROOPS_JS = """(slotId) => {
+    const script = [...document.scripts].map((n) => n.textContent || "").find((t) => t.includes('"farmLists"'));
+    if (!script) return null;
+    const marker = "viewData: ";
+    const start = script.indexOf(marker);
+    if (start < 0) return null;
+    let depth = 0, end = start + marker.length;
+    for (let i = start + marker.length; i < script.length; i += 1) {
+        if (script[i] === "{") depth += 1;
+        else if (script[i] === "}") { depth -= 1; if (depth === 0) { end = i + 1; break; } }
+    }
+    let data;
+    try { data = JSON.parse(script.slice(start + marker.length, end)); } catch (e) { return null; }
+    for (const fl of ((data.ownPlayer && data.ownPlayer.farmLists) || [])) {
+        for (const slot of (fl.slots || fl.targets || [])) {
+            if (String(slot.id) !== String(slotId)) continue;
+            const raw = slot.troops || slot.units || slot.troopCounts || slot.unitCounts || slot.troop || {};
+            const out = {};
+            const put = (key, value) => {
+                const m = String(key).match(/(\d+)/);
+                const c = Number(value && value.count != null ? value.count : value);
+                if (!m || !Number.isFinite(c) || c <= 0) return;
+                out["t" + m[1]] = (out["t" + m[1]] || 0) + c;
+            };
+            if (Array.isArray(raw)) raw.forEach((it, idx) => {
+                if (it && typeof it === "object") put(it.id || it.unit || it.nr || idx + 1, it.count ?? it.amount ?? it.number);
+                else put(idx + 1, it);
+            });
+            else if (raw && typeof raw === "object") for (const [k, v] of Object.entries(raw)) put(k, v);
+            return out;
+        }
+    }
+    return null;
+}"""
+
+
+def _read_slot_troops_from_view(page, slot_id) -> dict[str, int] | None:
+    """Troop map of one farm-list slot from the page's embedded viewData (None if unknown)."""
+    try:
+        res = page.evaluate(_SLOT_TROOPS_JS, str(slot_id))
+    except Exception:
+        return None
+    if not isinstance(res, dict):
+        return None
+    return {str(k): int(v or 0) for k, v in res.items()}
+
+
 def _update_slot_troops_ui(
     page,
     list_id: int,
@@ -870,14 +917,21 @@ def _update_slot_troops_ui(
 ) -> bool:
     """Update troop count on an existing bot-managed auto-dead-* slot in-game.
 
-    Edits troops directly in Travian's edit-target modal (never touching disabled x/y
-    inputs) and always dismisses modals before returning so no dialog stays stuck.
+    Edits troops in Travian's edit-target dialog and always dismisses modals before returning.
+    The dialog is the VISIBLE dialog holding this unit's amount input (the same lookup the manual
+    optimizer uses), values are set through the native input setter, and success is only reported
+    after the slot's troops in the reloaded farm-list viewData equal the requested count. The old
+    path used ``page.locator(".dialogWrapper, .dialogV2, .dialog").first``; when a hidden dialog
+    came first it filled/saved that one, returned True, and the row kept its old troops (live
+    02 auto-dead-probe -108|-32 stayed 25 t4 while wave sizing planned 5, and no auto-dead-* row
+    changed troop count across four sync cycles although ui_updated was 2..11).
     """
     if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
         raise ValueError(f"Refusing to update non-managed farm list: {list_name!r}")
-    from travian.modules.farm_list import _ensure_farm_list_expanded
-    from travian.modules.patrol import _click_locator, _set_input
+    from travian.modules.farm_list import _ensure_farm_list_expanded, open_farm_lists
 
+    unit_key = str(unit or "t1")
+    want = max(1, int(troops or 1))
     _dismiss_open_dialogs(page)
     _ensure_farm_list_expanded(page, int(list_id))
     row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
@@ -893,36 +947,97 @@ def _update_slot_troops_ui(
         _dismiss_open_dialogs(page)
         return False
     edit_btn.first.click(force=True)
-    page.wait_for_timeout(800)
-    try:
-        dlg = page.locator(".dialogWrapper, .dialogV2, .dialog").first
-        unit_key = str(unit or "t1")
-        unit_inp = dlg.locator(f'input[name="{unit_key}"], input[name="troops[{unit_key}]"]')
-        if unit_inp.count() > 0:
-            for k in ("t1", "t2", "t3", "t4", "t5", "t6"):
-                inp = dlg.locator(f'input[name="{k}"], input[name="troops[{k}]"]')
-                if inp.count() > 0:
-                    _set_input(inp.first, str(max(1, int(troops or 1))) if k == unit_key else "0")
-            save_btn = dlg.locator('button[type="submit"].save, button.save, button.green[type="submit"]')
-            if save_btn.count() > 0 and _click_locator(save_btn.first):
-                page.wait_for_timeout(800)
-                _dismiss_open_dialogs(page)
-                return True
-            _dismiss_open_dialogs(page)
-            return False
 
-        # Fallback: delete managed slot via edit modal, ensure modal is closed, then re-add
-        del_btn = dlg.locator("button.delete")
-        if del_btn.count() == 0 or not _click_locator(del_btn.first):
+    find_dialog_js = """(unit) => {
+        const visible = (el) => !!(el && (el.offsetParent !== null || el.getClientRects().length));
+        const inputs = [...document.querySelectorAll('input.unitAmount[name="' + unit + '"], input[name="' + unit + '"]')]
+            .filter((i) => visible(i) && i.closest('.dialogWrapper, .dialogV2, .dialog, [role=dialog]'));
+        if (!inputs.length) return null;
+        const inp = inputs[inputs.length - 1];
+        return inp.closest('.dialogWrapper, .dialogV2, .dialog, [role=dialog]');
+    }"""
+    try:
+        dlg_handle = None
+        for _ in range(16):
+            page.wait_for_timeout(250)
+            dlg_handle = page.evaluate_handle(find_dialog_js, unit_key).as_element()
+            if dlg_handle is not None:
+                break
+        if dlg_handle is None:
+            # No editable unit inputs in the dialog: replace the managed slot instead.
             _dismiss_open_dialogs(page)
+            return _replace_slot_via_delete_ui(
+                page, list_id, slot_id, list_name, x=x, y=y, unit=unit_key, troops=want, active=active,
+                list_prefix=list_prefix,
+            )
+        set_res = dlg_handle.evaluate(
+            """(dlg, arg) => {
+                const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+                const units = [...dlg.querySelectorAll('input.unitAmount, input[name^="t"]')]
+                    .filter((i) => /^t\d+$/.test(i.name || ''));
+                if (!units.some((i) => i.name === arg.unit)) return 'unit_input_missing:' + arg.unit;
+                for (const inp of units) {
+                    setter.call(inp, inp.name === arg.unit ? String(arg.want) : '0');
+                    inp.dispatchEvent(new Event('input', {bubbles: true}));
+                    inp.dispatchEvent(new Event('change', {bubbles: true}));
+                }
+                const got = {};
+                for (const inp of units) got[inp.name] = inp.value;
+                return got;
+            }""",
+            {"unit": unit_key, "want": want},
+        )
+        if not isinstance(set_res, dict) or str(set_res.get(unit_key)) != str(want):
+            return False
+        page.wait_for_timeout(200)
+        save = dlg_handle.query_selector('button.save, button[type="submit"].save, button.green[type="submit"]')
+        if save is None:
+            return False
+        save.click(force=True)
+        page.wait_for_timeout(900)
+    finally:
+        _dismiss_open_dialogs(page)
+
+    # Verify against the game instead of trusting the click.
+    try:
+        open_farm_lists(page, fresh=True)
+    except Exception:
+        pass
+    got = _read_slot_troops_from_view(page, slot_id)
+    if got is None:
+        return False
+    positive = {k: v for k, v in got.items() if v > 0}
+    return positive == {unit_key: want}
+
+
+def _replace_slot_via_delete_ui(
+    page,
+    list_id: int,
+    slot_id,
+    list_name: str,
+    *,
+    x: int,
+    y: int,
+    unit: str,
+    troops: int,
+    active: bool,
+    list_prefix: str = "auto-dead",
+) -> bool:
+    """Fallback when the edit dialog exposes no unit inputs: delete the managed slot and re-add it."""
+    try:
+        dlg = page.locator(".dialogWrapper:visible, .dialogV2:visible, .dialog:visible").first
+        if dlg.count() == 0:
+            return False
+        del_btn = dlg.locator("button.delete")
+        if del_btn.count() == 0 or not _click_locator_safe(del_btn.first):
             return False
         page.wait_for_timeout(500)
         confirm = page.locator('.dialogWrapper button.green, .dialogV2 button.green, button.ok')
         if confirm.count() > 0:
-            _click_locator(confirm.first)
+            _click_locator_safe(confirm.first)
             page.wait_for_timeout(700)
         _dismiss_open_dialogs(page)
-        if page.locator(".dialogWrapper, .dialogV2, .dialog").count() > 0:
+        if page.locator(".dialogWrapper:visible, .dialogV2:visible, .dialog:visible").count() > 0:
             return False
         return _add_slot_to_managed_list_ui(
             page,
@@ -930,13 +1045,19 @@ def _update_slot_troops_ui(
             list_name,
             x=x,
             y=y,
-            unit=unit_key,
+            unit=unit,
             troops=troops,
             active=active,
             list_prefix=list_prefix,
         )
     finally:
         _dismiss_open_dialogs(page)
+
+
+def _click_locator_safe(loc) -> bool:
+    from travian.modules.patrol import _click_locator
+
+    return bool(_click_locator(loc))
 
 
 CLUTTER_CLEANUP_MAX_DELETES = 100
