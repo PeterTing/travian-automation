@@ -2341,6 +2341,7 @@ def run_dead_farm_cycle(
         cooldown_s = float(get_param(config, "dead_farm.rescout_cooldown_hours")) * 3600.0
         live_zero_booty: dict[int, int] = {}
         live_booty_positive: set[int] = set()
+        live_rows_seen: set[int] = set()
         try:
             from travian.modules.patrol import _unix_time as _zt_unix, sword_color as _zt_sword
 
@@ -2360,6 +2361,9 @@ def run_dead_farm_cycle(
                     failed_list_name.lower(),
                 }:
                     continue
+                _seen = sl.get("target_id") or _zt_vid.get((int(sl["x"]), int(sl["y"])))
+                if _seen:
+                    live_rows_seen.add(int(_seen))
                 tb = _slot_total_booty(sl)
                 if tb is None:
                     continue
@@ -2418,7 +2422,12 @@ def run_dead_farm_cycle(
             # A cranny lock is wrong when the row's in-game totalBooty shows loot and the
             # (deduplicated) history no longer ends in ZERO_HAUL_LOCK_RAIDS zero-haul greens.
             if (
-                tvid in live_booty_positive
+                (
+                    tvid in live_booty_positive
+                    # Clutter cleanup deletes locked inactive rows, so a wrongly locked target can
+                    # lose its slot; then its own raid history showing loot is the evidence.
+                    or (tvid not in live_rows_seen and bool(item.get("confirmed_green_haul")))
+                )
                 and tvid not in live_zero_booty
                 and int(item.get("trailing_green_zero") or 0) < ZERO_HAUL_LOCK_RAIDS
             ):
