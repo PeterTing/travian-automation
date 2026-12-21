@@ -658,6 +658,14 @@ def pause_rows(page, rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], 
     return paused, errors
 
 
+_DEFENDER_EVIDENCE_REASONS = {
+    "scout_defenders",
+    "scout_losses",
+    "catapult_defenders",
+    "catapult_red_sword",
+}
+
+
 def format_player_pause_alert(
     player_id: int,
     player_name: str,
@@ -668,9 +676,14 @@ def format_player_pause_alert(
 ) -> str:
     if paused_rows:
         title = "⚠️ 玩家全村暫停（目標突然出現兵力）"
-    else:
+    elif any(str(i.get("reason") or "") in _DEFENDER_EVIDENCE_REASONS for i in incidents):
         # No active farm-list row was paused: saying "全村暫停" would be misleading.
         title = "⚠️ 目標偵測到防兵（已鎖定，無啟用羊單列）"
+    else:
+        # Sword / loss evidence only: the report shows our raid lost troops, which can be passive
+        # wall/residence defence with 0 defenders (live MOJJ(171) 92|-76 report 157854616:
+        # 18 t1, 1 lost, defender troops 0). Do not claim defenders were detected.
+        title = "⚠️ 目標出現紅黃劍／掉兵（已鎖定，無啟用羊單列）"
     lines = [title, f"玩家：{player_name or '未知'}（ID {player_id}）"]
     seen = set()
     for inc in incidents:

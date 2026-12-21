@@ -270,6 +270,19 @@ def save_send_state(state: dict, notes: dict, stamped: set[str], refused: bool =
 
 OASIS_GUARD_SECONDS = 120.0
 
+# Standby / holding lists are never sent: their rows are parked targets (under-surplus dead farms,
+# pending scouts, failed scouts). Travian creates newly added rows ACTIVE, so a standby row can be
+# active in the UI; the send lane must still never raid from these lists.
+_STANDBY_EXACT = {"auto-dead-failed", "auto-dead-pending"}
+_STANDBY_MARKERS = ("waiting", "standby", "parked")
+
+
+def is_standby_farm_list(name) -> bool:
+    low = str(name or "").strip().lower()
+    if low in _STANDBY_EXACT:
+        return True
+    return low.startswith("auto-dead-") and any(m in low for m in _STANDBY_MARKERS)
+
 
 def _list_kind_for_priority(farm_list: dict, rows: list) -> str:
     name = str(farm_list.get("name") or "").strip().lower()
@@ -433,11 +446,10 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     from travian.store import load
 
     farm.open_farm_lists(page, fresh=True)
-    _never_send = {"auto-dead-failed", "auto-dead-pending"}
     lists = {
         str(item["id"]): item
         for item in farm.list_farm_lists(page)
-        if str(item.get("name") or "").strip().lower() not in _never_send
+        if not is_standby_farm_list(item.get("name"))
     }
     slots = red_sword_slots(page)
     slots = farm.fill_missing_rows(page, list(lists.values()), slots)

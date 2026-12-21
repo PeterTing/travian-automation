@@ -1160,6 +1160,62 @@ def _delete_slot_from_managed_list_ui(
     return page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])').count() == 0
 
 
+def enforce_standby_lists_inactive(
+    page,
+    slots: list[dict],
+    farm_lists: list[dict],
+    *,
+    store: Any = None,
+    server: str | None = None,
+) -> dict[str, Any]:
+    """Guarantee every row on a standby list (auto-dead-waiting / pending / failed) is switched OFF.
+
+    Travian adds new farm-list rows as ACTIVE by default, and a standby row can also be left active
+    by an interrupted add/move. Standby lists are holding areas, so any active row there is turned
+    off regardless of what the per-target sync plan decided (live 11-Teuton-2C auto-dead-waiting
+    2257: (181|-76) active with 2 t1 and farm_send tried to raid from the waiting list).
+    """
+    summary: dict[str, Any] = {"checked": 0, "deactivated": 0, "errors": []}
+    if page is None:
+        return summary
+    from travian.modules.farm_list import deactivate_slot, open_farm_lists
+    from travian.modules.farm_send import is_standby_farm_list
+
+    name_by_lid = {
+        int(fl["id"]): str(fl.get("name") or "").strip()
+        for fl in (farm_lists or [])
+        if fl.get("id") is not None
+    }
+    todo = []
+    for sl in slots or []:
+        lid = sl.get("list_id")
+        sid = sl.get("slot_id")
+        if lid is None or sid is None or not sl.get("active"):
+            continue
+        lname = str(sl.get("list_name") or name_by_lid.get(int(lid), "")).strip()
+        if not is_standby_farm_list(lname):
+            continue
+        todo.append((int(lid), lname, sid, sl.get("x"), sl.get("y")))
+    summary["checked"] = len(todo)
+    if not todo:
+        return summary
+    open_farm_lists(page, fresh=True)
+    for lid, lname, sid, x, y in todo:
+        try:
+            ok = deactivate_slot(page, lid, sid)
+            if not ok:
+                open_farm_lists(page, fresh=True)
+                ok = deactivate_slot(page, lid, sid)
+            if ok:
+                summary["deactivated"] += 1
+                summary.setdefault("rows", []).append(f"{lname}:{x}|{y}")
+            else:
+                summary["errors"].append(f"standby_deactivate:{lname}:{x}|{y}:failed")
+        except Exception as exc:
+            summary["errors"].append(f"standby_deactivate:{lname}:{x}|{y}:{type(exc).__name__}")
+    return summary
+
+
 def cleanup_managed_inactive_clutter(
     page,
     slots: list[dict],
@@ -3085,18 +3141,11 @@ def run_dead_farm_cycle(
             return _pc_replace(opt, wave_troops=int(n), committed_troops=int(n) * waves)
 
         def _unproven_size(opt) -> int:
+            # Unproven targets are sized ONLY from the zero-loss passive-defence minimum plus a
+            # small margin (never above max(n_min, 10)). Scouted resources are unverified (they may
+            # sit in a cranny or be taken by competing raiders), so they never size a probe up
+            # (live 02 auto-dead-probe -108|-32: unproven, wall 0, scout lootable 20,844 -> 25 t4).
             floor = _floor(opt)
-            tvid = int(opt.target_village_id)
-            lootable = lootable_by_tvid.get(tvid)
-            if lootable is not None and lootable > 0:
-                stats = _pc_stats(tribe_by_vid.get(int(opt.source_village_id)), str(opt.unit)) or {}
-                carry = int(stats.get("carry") or 0)
-                if carry > 0:
-                    # Confirmed post-cranny lootable resources: size from 50% of lootable
-                    # (capped at min(max_probe_wave, 25) to guard against competing raiders).
-                    cap = max(floor, min(int(max_probe_wave), 25))
-                    want = max(floor, min(cap, int(_pc_math.ceil((lootable * 0.5) / carry))))
-                    return want
             want = max(floor, PROBE_UNPROVEN_SMALL_TROOPS)
             limit = max(floor, PROBE_UNPROVEN_MAX_TROOPS)
             cur = int(opt.wave_troops or 0)
@@ -3730,6 +3779,23 @@ def run_dead_farm_cycle(
                 )
         except Exception as _cexc:
             print(f"dead_farm: clutter_cleanup skipped {type(_cexc).__name__}: {_cexc}", flush=True)
+
+    # 4d2. Standby invariant: every row on auto-dead-waiting / pending / failed must be inactive.
+    if page is not None and not effective_dry_run:
+        try:
+            _sb_ctx = load_live_dead_farm_context(page, config, db, server)
+            standby_summary = enforce_standby_lists_inactive(
+                page, _sb_ctx.get("slots") or [], _sb_ctx.get("farm_lists") or []
+            )
+            if standby_summary.get("checked") or standby_summary.get("errors"):
+                print(
+                    f"dead_farm: standby_inactive active_found={standby_summary.get('checked', 0)} "
+                    f"deactivated={standby_summary.get('deactivated', 0)} "
+                    f"rows={standby_summary.get('rows', [])[:20]} errors={standby_summary.get('errors', [])[:5]}",
+                    flush=True,
+                )
+        except Exception as _sbexc:
+            print(f"dead_farm: standby_inactive skipped {type(_sbexc).__name__}: {_sbexc}", flush=True)
 
     # 4e. Ensure ALL farm lists (oasis, manual, auto-dead-*) have onlyLosses ("只建立有損失的報告") enabled
     if page is not None and not effective_dry_run:
