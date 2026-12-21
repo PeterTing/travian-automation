@@ -300,6 +300,70 @@ class OasisAndNatureSafetyTests(PlayerPauseTestBase):
         self.assertEqual(self.sent, [])
 
 
+class T41AlertAccuracyTests(PlayerPauseTestBase):
+    def _insert_prior(self, pid, name, vid, x, y, reason, status, locked_at=1000.0):
+        pp.ensure_player_lock_schema(self.store)
+        with self.store._connect() as conn:
+            conn.execute(
+                "INSERT INTO player_troop_lockouts (server, player_id, player_name, trigger_village_id, trigger_x, trigger_y, "
+                "reason, incident_key, locked_at, notified_at, notify_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (SERVER, pid, name, vid, x, y, reason, f"prior:{pid}:{vid}:{status}", locked_at,
+                 locked_at if status else None, status),
+            )
+
+    def _status(self, key_like):
+        with self.store._connect() as conn:
+            return conn.execute(
+                "SELECT notify_status FROM player_troop_lockouts WHERE incident_key LIKE ? ORDER BY id DESC",
+                (key_like,),
+            ).fetchone()[0]
+
+    def test_prior_silent_backfill_player_is_not_realerted_by_late_scout_losses(self):
+        # TLJ / QuemSera / DeadTheKidD / ivi pattern: locked + silently backfilled at 00:14, then a
+        # pre-fix scout landed later and produced a new incident with paused=0.
+        self._insert_prior(500, "Wolf", 11, 10, 10, "scout_losses", "silent_backfill_no_active_rows")
+        self.store.record_scout_report(SERVER, 12, scout_type="failed", scout_sent=1, scout_lost=1,
+                                       report_id="late-1")
+        self.run_pause([slot(3, 106, 50, 50)], now=6000.0)
+        self.assertEqual(self.sent, [])
+        self.assertIn(500, self.locks())
+
+    def test_prior_already_notified_marker_counts_as_handled(self):
+        self._insert_prior(500, "Wolf", 11, 10, 10, "scout_losses", "already_notified_player")
+        self.store.record_raid(SERVER, 13, sword_color="yellow", farm_list_name="dead", raided_at=6000.0)
+        self.run_pause([slot(3, 106, 50, 50)], now=6000.0)
+        self.assertEqual(self.sent, [])
+
+    def test_brand_new_candidate_scout_losses_without_active_rows_is_silent(self):
+        # An unrelated earlier lock exists so this is not the first backfill.
+        self._insert_prior(600, "Bear", 21, 50, 50, "scout_losses", "sent")
+        self.store.record_scout_report(SERVER, 12, scout_type="failed", scout_sent=1, scout_lost=1,
+                                       report_id="jay-like")
+        self.run_pause([slot(3, 106, 70, 70)], now=6000.0)
+        self.assertEqual(self.sent, [])
+        self.assertIn(500, self.locks())
+        self.assertEqual(self._status("%"), "silent_no_active_rows")
+        # Still silent on the next cycle.
+        self.run_pause([slot(3, 106, 70, 70)], now=7000.0)
+        self.assertEqual(self.sent, [])
+
+    def test_brand_new_scout_defenders_without_active_rows_alerts_with_accurate_title(self):
+        self._insert_prior(600, "Bear", 21, 50, 50, "scout_losses", "sent")
+        self.store.record_scout_report(SERVER, 11, scout_type="defense", scout_sent=1, has_defenders=True,
+                                       report_id="def-new")
+        self.run_pause([slot(3, 106, 70, 70)], now=6000.0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0].startswith("⚠️ 目標偵測到防兵（已鎖定，無啟用羊單列）"))
+        self.assertNotIn("玩家全村暫停", self.sent[0])
+        self.assertIn("Wolf", self.sent[0])
+
+    def test_paused_rows_keep_full_pause_title(self):
+        self.store.record_scout_report(SERVER, 11, scout_type="defense", has_defenders=True, report_id="r1")
+        self.run_pause(wolf_rows_everywhere(), now=1000.0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(self.sent[0].startswith("⚠️ 玩家全村暫停"))
+
+
 if __name__ == "__main__":
     unittest.main()
 

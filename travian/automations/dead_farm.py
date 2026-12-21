@@ -3449,35 +3449,6 @@ def run_dead_farm_cycle(
                 own_alliance_ids=own_alliance_ids,
                 own_player_ids=own_player_ids,
             )
-            try:
-                from travian.modules.manual_farm_optimizer import (
-                    _consecutive_zero_raids as _czr,
-                    _extract_last_raid_haul as _elh,
-                    _slot_icon_code as _sic,
-                    is_optimizable_manual_list as _ioml,
-                )
-                _dl = {int(f["id"]): f for f in m_lists if f.get("id") is not None}
-                _planned = {(int(a.list_id), str(a.slot_id)): a.reason for a in m_plan.actions}
-                _notes = []
-                for _sl in m_slots:
-                    if _sl.get("x") is None or _sl.get("y") is None or _sl.get("list_id") is None:
-                        continue
-                    _xy = (int(_sl["x"]), int(_sl["y"]))
-                    if _xy not in {(111, 81), (96, 71), (113, 102), (17, 75)}:
-                        continue
-                    _fl = _dl.get(int(_sl["list_id"]), {})
-                    _tv = int(_sl.get("target_id") or target_vid_by_coord.get(_xy) or 0)
-                    _mm = m_metrics.get(_tv)
-                    _notes.append(
-                        f"{_fl.get('name')}@{_fl.get('village_id')}:{_xy[0]}|{_xy[1]} slot={_sl.get('slot_id')} "
-                        f"active={_sl.get('active')} icon={_sic(_sl)} last={_elh(_sl)} raid_at={_sl.get('raid_at')} "
-                        f"tid={_sl.get('target_id')} tvid={_tv} streak0={_czr(db, server, _tv)} "
-                        f"raids={getattr(_mm, 'raid_count', None)} avg={getattr(_mm, 'avg_haul', None)} "
-                        f"opt={_ioml(_fl, [])} planned={_planned.get((int(_sl['list_id']), str(_sl.get('slot_id'))))}"
-                    )
-                print("dead_farm: manual_opt zero_haul_diag " + " || ".join(_notes), flush=True)
-            except Exception as _de:
-                print(f"dead_farm: manual_opt zero_haul_diag error {type(_de).__name__}: {_de}", flush=True)
             m_max_acts = int(get_param(config, "dead_farm.manual_max_actions_per_cycle") or 150)
             manual_opt_summary = apply_manual_optimization_plan(
                 page,
