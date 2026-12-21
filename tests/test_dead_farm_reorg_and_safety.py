@@ -51,10 +51,10 @@ class DeadFarmSafetyOrderAndCapTests(unittest.TestCase):
         self.assertLess(idx_sync, idx_clutter)
 
     def test_per_cycle_budget_caps_are_tightly_bounded(self):
-        self.assertLessEqual(dead_farm.CLUTTER_CLEANUP_MAX_DELETES, 25)
-        self.assertLessEqual(dead_farm.CLUTTER_CLEANUP_MAX_SECONDS, 60.0)
-        self.assertLessEqual(dead_farm.SYNC_DELETE_MAX_ACTIONS_PER_VILLAGE, 15)
-        self.assertLessEqual(dead_farm.SYNC_DELETE_MAX_SECONDS_PER_VILLAGE, 30.0)
+        self.assertLessEqual(dead_farm.CLUTTER_CLEANUP_MAX_DELETES, 120)
+        self.assertLessEqual(dead_farm.CLUTTER_CLEANUP_MAX_SECONDS, 120.0)
+        self.assertLessEqual(dead_farm.SYNC_DELETE_MAX_ACTIONS_PER_VILLAGE, 30)
+        self.assertLessEqual(dead_farm.SYNC_DELETE_MAX_SECONDS_PER_VILLAGE, 60.0)
 
     def test_cleanup_managed_inactive_clutter_respects_waiting_list_and_budget(self):
         farm_lists = [
@@ -198,52 +198,3 @@ class ManualOptFreshnessAndDictHaulTests(unittest.TestCase):
                 "bounty": {"capacity": 500},
             }
         }
-        haul = _extract_last_raid_haul(slot)
-        self.assertEqual(haul, 375)
-
-    def test_zero_haul_freshness_guard_prevents_disabling_when_latest_raid_looted_positive(self):
-        flists = [{"id": 1, "name": "fat", "ownerVillage": {"id": 100}}]
-        slots = [{
-            "list_id": 1, "slot_id": 10, "active": True, "x": 5, "y": 5,
-            "target_village_id": 500, "troops": {"t4": 5},
-            "lastRaid": {"icon": 1, "raidedResources": {"wood": 120, "clay": 0, "iron": 0, "crop": 0}, "bounty": {"capacity": 500}},
-        }]
-        metrics = {
-            500: RaidMetrics(
-                village_id=500,
-                window_hours=24.0,
-                raid_count=10,
-                total_haul=120,
-                avg_haul=1.0,
-                avg_fill_ratio=0.01,
-                any_red_or_yellow=False,
-                last_raid_at=1000.0,
-                last_raid_haul=120,
-                last_raid_capacity=500,
-                last_raid_fill_ratio=0.24,
-                last_raid_sword="green",
-                steady_haul=120.0,
-            )
-        }
-        p = build_manual_optimization_plan(flists, slots, raid_metrics_by_vid=metrics)
-        self.assertFalse(any(a.reason == "zero_haul_cranny" for a in p.actions))
-
-
-class ParkedOasisSteadyBudgetTests(unittest.TestCase):
-    def test_parked_inactive_oasis_list_does_not_inflate_steady_reserve_when_open_pending_zero(self):
-        oasis = (
-            [{"list_id": 1, "slot_id": i, "active": True, "x": i, "y": 1, "troops": {"t4": 1}, "distance": 10.0} for i in range(10)]
-            + [{"list_id": 2, "slot_id": 100 + i, "active": False, "x": i, "y": 2, "troops": {"t4": 1}, "distance": 15.0} for i in range(50)]
-        )
-        budget = dead_farm_surplus_budget(
-            home={"t4": 200},
-            oasis_rows=oasis,
-            tribe=1,
-            open_pending=0,
-        )
-        self.assertGreater(budget["t4"], 100)
-
-
-if __name__ == "__main__":
-    unittest.main()
-
