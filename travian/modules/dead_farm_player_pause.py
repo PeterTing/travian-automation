@@ -716,6 +716,23 @@ def run_player_troop_pause(
         unnotified_fresh = any(i.get("notify_status") is None for i in pending)
         retry_failed = any(str(i.get("notify_status") or "").startswith("error:") for i in pending)
         should_send = bool(p_paused) or (unnotified_fresh and not first_backfill) or retry_failed
+        # The player was already alerted for this active lock and no new farm-list row had to be
+        # paused now: a later incident on another of the player's villages is recorded silently
+        # instead of sending a duplicate "玩家全村暫停" alert.
+        already_notified = any(str(i.get("notify_status") or "") == "sent" for i in p_incs)
+        if should_send and not p_paused and already_notified:
+            with store._connect() as conn:
+                conn.executemany(
+                    "UPDATE player_troop_lockouts SET notify_status = 'already_notified_player' WHERE id = ?",
+                    [(int(i["id"]),) for i in pending],
+                )
+            summary["alerts_deduped"] = summary.get("alerts_deduped", 0) + 1
+            print(
+                f"dead_farm: player_pause alert suppressed (already notified) player="
+                f"{p_incs[0].get('player_name') or ''}({pid}) incidents={len(pending)}",
+                flush=True,
+            )
+            continue
         if not should_send:
             with store._connect() as conn:
                 conn.executemany(

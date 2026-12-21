@@ -331,6 +331,8 @@ def plan_catapult_demolitions(
     *,
     busy_target_ids: set[int] | None = None,
     own_player_ids: set[int] | None = None,
+    locked_player_ids: set[int] | None = None,
+    locked_coords: set[tuple[int, int]] | None = None,
     alliance_policies: dict[str, dict[str, Any]] | None = None,
     excluded_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
     allowed_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
@@ -346,6 +348,8 @@ def plan_catapult_demolitions(
         return []
 
     busy = {int(v) for v in (busy_target_ids or set())}
+    locked_pids = {int(p) for p in (locked_player_ids or set())}
+    locked_xy = {(int(a), int(b)) for a, b in (locked_coords or set())}
     vfilter = set(parse_csv_tokens(catapult_villages))
     eligible_villages = [
         v for v in villages
@@ -367,6 +371,14 @@ def plan_catapult_demolitions(
         vid = int(t["village_id"])
         if vid in busy:
             continue
+        # Never catapult any village of a player under an active troop lockout.
+        if locked_pids or locked_xy:
+            try:
+                _tpid = int(t.get("player_id") or 0)
+            except (TypeError, ValueError):
+                _tpid = 0
+            if (_tpid and _tpid in locked_pids) or (int(t["x"]), int(t["y"])) in locked_xy:
+                continue
         # Strictly require verified 0 defenders (never NULL/unknown or > 0)
         if t.get("has_defenders") != 0:
             continue
@@ -983,6 +995,18 @@ def fetch_and_ingest_catapult_reports(
                             const img = tr.querySelector("img.iReport, i[class*='iReport']");
                             if (!a) continue;
                             const href = a.getAttribute("href") || "";
+                            // The reportId= anchor is the (empty) icon/preview link; the visible
+                            // title ("08 攻擊 5" / "08 搶奪 5") lives on the "?id=<rid>|<hash>" link.
+                            // Reading a.innerText returned "" for every row, so raid rows were never
+                            // filtered out and attack rows were never prioritised.
+                            let title = (a.textContent || "").trim();
+                            if (!title) {
+                                for (const la of tr.querySelectorAll("a")) {
+                                    const t = (la.textContent || "").trim();
+                                    if (t) { title = t; break; }
+                                }
+                            }
+                            if (!title) title = (tr.textContent || "").replace(/\\s+/g, " ").trim();
                             const mRep = href.match(/[?&]reportId=([^&%|]+)/);
                             let rid = mRep ? mRep[1] : (cb ? String(cb.value || "").trim() : "");
                             if (!rid && !href.includes("/building")) {
@@ -993,7 +1017,7 @@ def fetch_and_ingest_catapult_reports(
                                 report_id: rid,
                                 href: href,
                                 icon: img ? String(img.className || "") : "",
-                                text: (a.innerText || "").trim(),
+                                text: title,
                             });
                         }
                         return out;

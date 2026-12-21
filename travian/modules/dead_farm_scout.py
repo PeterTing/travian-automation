@@ -485,10 +485,19 @@ def plan_next_scouts(
     excluded_coords: set[tuple[int, int]] | None = None,
     excluded_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
     excluded_players: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    locked_player_ids: set[int] | None = None,
+    locked_coords: set[tuple[int, int]] | None = None,
 ) -> list[ScoutAction]:
-    """Select targets needing Wave 1 (defense) or Wave 2 (resources) scouting."""
+    """Select targets needing Wave 1 (defense) or Wave 2 (resources) scouting.
+
+    Villages of players under an active troop lockout (player_troop_lockouts) are never
+    scouted: the whole player is paused, so re-scouting only wastes scouts and produces
+    repeat troop incidents.
+    """
     ts = time.time() if now is None else float(now)
     excl = {(int(cx), int(cy)) for cx, cy in (excluded_coords or set())}
+    locked_pids = {int(p) for p in (locked_player_ids or set())}
+    locked_xy = {(int(cx), int(cy)) for cx, cy in (locked_coords or set())}
     actions: list[ScoutAction] = []
     targets = store.list_targets(server)
 
@@ -500,6 +509,13 @@ def plan_next_scouts(
         x, y = int(target["x"]), int(target["y"])
         if (x, y) in excl:
             continue
+        if locked_pids or locked_xy:
+            try:
+                tpid = int(target.get("player_id") or 0)
+            except (TypeError, ValueError):
+                tpid = 0
+            if (tpid and tpid in locked_pids) or (x, y) in locked_xy:
+                continue
         if excluded_alliances or excluded_players:
             from travian.modules.dead_farm_planner import is_target_excluded
             if is_target_excluded(target, excluded_alliances, excluded_players):

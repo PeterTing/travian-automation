@@ -2120,6 +2120,26 @@ def run_dead_farm_cycle(
             page, db, server, config=config, now=ts, limit=50
         )
 
+    # 0b. Record player-wide troop lockouts from the freshly ingested scout reports BEFORE any
+    # scout is planned, so villages of a player that just showed troops are never scouted again
+    # in this same cycle (the UI pause itself still runs later in step 3d/4c).
+    try:
+        from travian.modules.dead_farm_player_pause import (
+            collect_troop_triggers as _pre_collect,
+            load_owner_index as _pre_owners,
+            record_trigger_incidents as _pre_record,
+        )
+
+        _pre_record(
+            db,
+            server,
+            _pre_collect(db, server, _pre_owners(db, server)),
+            own_player_ids=own_player_ids,
+            now=ts,
+        )
+    except Exception as _pre_exc:
+        print(f"dead_farm: player_pause pre-scout record skipped {type(_pre_exc).__name__}: {_pre_exc}", flush=True)
+
     # 1. Discover dead-farm candidates around supplied villages (or origin 0|0)
     discovered = 0
     excluded_by_dedupe = 0
@@ -2154,6 +2174,20 @@ def run_dead_farm_cycle(
             discovered += 1
 
     # 2. Plan & optionally dispatch scouts ONLY from configured scout villages
+    _scout_locked_pids: set[int] = set()
+    _scout_locked_xy: set[tuple[int, int]] = set()
+    try:
+        from travian.modules.dead_farm_player_pause import (
+            active_player_locks as _scout_locks,
+            load_owner_index as _scout_owners,
+            locked_player_coords as _scout_locked_coords,
+        )
+
+        _scout_locked_pids = {int(p) for p in _scout_locks(db, server)} - {int(p) for p in own_player_ids}
+        if _scout_locked_pids:
+            _scout_locked_xy = _scout_locked_coords(db, server, _scout_owners(db, server))
+    except Exception as _sl_exc:
+        print(f"dead_farm: scout locked-player lookup skipped {type(_sl_exc).__name__}: {_sl_exc}", flush=True)
     scout_actions = plan_next_scouts(
         db,
         server,
@@ -2162,7 +2196,15 @@ def run_dead_farm_cycle(
         excluded_coords=all_existing_coords,
         excluded_alliances=excl_alliances,
         excluded_players=excl_players,
+        locked_player_ids=_scout_locked_pids,
+        locked_coords=_scout_locked_xy,
     )
+    if _scout_locked_pids:
+        print(
+            f"dead_farm: scout plan excludes {len(_scout_locked_pids)} troop-locked players "
+            f"({len(_scout_locked_xy)} villages)",
+            flush=True,
+        )
     scout_dispatches: list[dict[str, Any]] = []
     for act in scout_actions:
         if villages_list:
@@ -3807,10 +3849,26 @@ def run_dead_farm_cycle(
                     cata_village_supplies.append(_v)
 
             _cata_targets = db.list_targets(server)
+            _cata_locked_pids: set[int] = set()
+            _cata_locked_xy: set[tuple[int, int]] = set()
+            try:
+                from travian.modules.dead_farm_player_pause import (
+                    active_player_locks as _cata_locks,
+                    load_owner_index as _cata_owners,
+                    locked_player_coords as _cata_locked_coords,
+                )
+
+                _cata_locked_pids = {int(p) for p in _cata_locks(db, server)} - {int(p) for p in own_player_ids}
+                if _cata_locked_pids:
+                    _cata_locked_xy = _cata_locked_coords(db, server, _cata_owners(db, server))
+            except Exception as _cl_exc:
+                print(f"dead_farm: catapult locked-player lookup skipped {type(_cl_exc).__name__}: {_cl_exc}", flush=True)
             cata_plans = plan_catapult_demolitions(
                 _cata_targets,
                 cata_village_supplies,
                 busy_target_ids=busy_cata,
+                locked_player_ids=_cata_locked_pids,
+                locked_coords=_cata_locked_xy,
                 own_player_ids=own_player_ids,
                 alliance_policies=alliance_policies,
                 excluded_alliances=cata_excl,
