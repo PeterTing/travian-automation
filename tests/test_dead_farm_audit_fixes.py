@@ -93,13 +93,22 @@ class NoDuplicateResourceScoutTests(unittest.TestCase):
         retry = plan_next_scouts(self.store, self.server, now=1101.0 + SCOUT_INFLIGHT_HOURS * 3600 + 1)
         self.assertEqual([a.mode for a in retry], [SCOUT_MODE_RESOURCES])
 
-    def test_legacy_queued_target_from_earlier_cycle_is_not_resent(self):
+    def test_res_queued_without_dispatch_marker_is_scouted_not_held_as_legacy(self):
+        # next_scout_after is only written after a real dispatch. NULL means the resource
+        # scout was never sent, so it must go out now instead of being assumed in flight
+        # for 30h from last_scout_at (live: 33 targets stuck 27-28h with scouts_sent=0/0).
         self._queue_resources()
-        # no marker (queued before fix), defense report hours old -> outstanding
-        self.assertEqual(plan_next_scouts(self.store, self.server, now=1100.0 + 4 * 3600), [])
-        # after the round-trip window with no report, one retry is allowed
-        again = plan_next_scouts(self.store, self.server, now=1100.0 + (SCOUT_INFLIGHT_HOURS + 1) * 3600)
-        self.assertEqual([a.mode for a in again], [SCOUT_MODE_RESOURCES])
+        self.assertIsNone(self.store.get_target(self.server, 101)["next_scout_after"])
+        for later in (1100.0 + 3600, 1100.0 + 4 * 3600, 1100.0 + 28 * 3600):
+            acts = plan_next_scouts(self.store, self.server, now=later)
+            self.assertEqual([(a.village_id, a.mode) for a in acts], [(101, SCOUT_MODE_RESOURCES)])
+        # Once actually dispatched (marker set) it is not duplicated while outstanding.
+        self.store.update_target(self.server, 101, next_scout_after=1100.0 + 28 * 3600 + SCOUT_INFLIGHT_HOURS * 3600)
+        self.assertEqual(plan_next_scouts(self.store, self.server, now=1100.0 + 29 * 3600), [])
+        # An expired send-failure backoff is retried.
+        self.store.update_target(self.server, 101, next_scout_after=1100.0 + 30 * 3600)
+        retry = plan_next_scouts(self.store, self.server, now=1100.0 + 31 * 3600)
+        self.assertEqual([(a.village_id, a.mode) for a in retry], [(101, SCOUT_MODE_RESOURCES)])
 
     def test_resource_report_finishes_target(self):
         self._queue_resources()
