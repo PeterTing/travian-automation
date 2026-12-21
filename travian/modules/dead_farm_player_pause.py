@@ -703,21 +703,26 @@ def run_player_troop_pause(
                         "UPDATE player_troop_lockouts SET paused_json = ? WHERE id = ?",
                         (json.dumps(prev, ensure_ascii=False), int(i["id"])),
                     )
-        pending = [i for i in p_incs if i.get("notified_at") is None]
+        pending = [
+            i
+            for i in p_incs
+            if i.get("notified_at") is None and i.get("notify_status") != "silent_backfill_no_active_rows"
+        ]
         if not pending or dry_run:
             continue
-        new_incident = any(float(i["locked_at"]) >= ts for i in pending)
-        # Notify when rows were actually paused now, or when a brand-new incident appeared after
-        # the first backfill. Backfilled historical incidents with nothing left active are marked
-        # silently so Peter is not spammed with old events.
+        unnotified_fresh = any(i.get("notify_status") is None for i in pending)
+        # Notify when rows were actually paused now, or when a fresh unnotified incident appeared
+        # after the first backfill (including catapult lockouts inserted right before this pass).
+        # Backfilled historical incidents with nothing left active are closed silently (with
+        # notified_at set) so they are never pulled into later alerts for the same player.
         retry_failed = any(str(i.get("notify_status") or "").startswith("error:") for i in pending)
-        should_send = bool(p_paused) or (new_incident and not first_backfill) or retry_failed
+        should_send = bool(p_paused) or (unnotified_fresh and not first_backfill) or retry_failed
         if not should_send:
             with store._connect() as conn:
                 conn.executemany(
-                    "UPDATE player_troop_lockouts SET notify_status = 'silent_backfill_no_active_rows' "
+                    "UPDATE player_troop_lockouts SET notified_at = ?, notify_status = 'silent_backfill_no_active_rows' "
                     "WHERE id = ?",
-                    [(int(i["id"]),) for i in pending],
+                    [(ts, int(i["id"])) for i in pending],
                 )
             continue
         name = str(p_incs[0].get("player_name") or locks.get(pid, {}).get("player_name") or "")
