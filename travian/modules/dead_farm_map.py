@@ -1181,7 +1181,15 @@ class DeadFarmStore:
         created_at: float | None = None,
     ) -> int:
         ts = time.time() if created_at is None else float(created_at)
+        rid_clean = str(report_id or "").strip() or None
         with self._connect() as conn:
+            if rid_clean is not None:
+                existing = conn.execute(
+                    "SELECT id FROM scout_reports WHERE server = ? AND village_id = ? AND report_id = ? LIMIT 1",
+                    (server, village_id, rid_clean),
+                ).fetchone()
+                if existing is not None:
+                    return int(existing["id"])
             cur = conn.execute(
                 """
                 INSERT INTO scout_reports (

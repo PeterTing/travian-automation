@@ -837,7 +837,10 @@ def apply_catapult_battle_report(
 
     troop_lockout = False
     lockout_reason: str | None = None
-    if battle.has_defenders or battle.defender_unknown or battle.attacker_lost_total > 0:
+    # Only lock the player when real defenders were present, defenders were hidden (total wipe),
+    # or red sword (total wipe). Do NOT false-lock on a yellow sword with 0 defenders (e.g. 1
+    # escort troop lost to passive wall/residence defense).
+    if battle.has_defenders or battle.defender_unknown or battle.sword_color == "red":
         troop_lockout = True
         if battle.has_defenders:
             lockout_reason = "catapult_defenders"
@@ -900,9 +903,12 @@ def apply_catapult_battle_report(
     }
 
 
-def _resolve_report_url(server: str, href: str) -> str:
+def _resolve_report_url(server: str, href: str, report_id: str | None = None) -> str:
     h = str(href or "").strip()
     base = server.rstrip("/")
+    rid = str(report_id or "").strip()
+    if rid and ("/building" in h or "reportId=" in h):
+        return f"{base}/report?id={rid}"
     if h.startswith("http://") or h.startswith("https://"):
         return h
     if h.startswith("?"):
@@ -973,14 +979,15 @@ def fetch_and_ingest_catapult_reports(
                         const out = [];
                         for (const tr of document.querySelectorAll("table#overview tbody tr")) {
                             const cb = tr.querySelector("input[type=checkbox]");
-                            const a = tr.querySelector("a[href^='?id='], a[href*='report?id='], a[href*='berichte.php?id=']");
+                            const a = tr.querySelector("a[href*='reportId='], a[href^='?id='], a[href*='report?id='], a[href*='berichte.php?id=']");
                             const img = tr.querySelector("img.iReport, i[class*='iReport']");
                             if (!a) continue;
                             const href = a.getAttribute("href") || "";
-                            let rid = cb ? String(cb.value || "").trim() : "";
-                            if (!rid) {
+                            const mRep = href.match(/[?&]reportId=([^&%|]+)/);
+                            let rid = mRep ? mRep[1] : (cb ? String(cb.value || "").trim() : "");
+                            if (!rid && !href.includes("/building")) {
                                 const m = href.match(/[?&]id=([^&%|]+)/);
-                                rid = m ? m[1] : href;
+                                rid = m ? m[1] : "";
                             }
                             out.push({
                                 report_id: rid,
@@ -1019,7 +1026,7 @@ def fetch_and_ingest_catapult_reports(
             href = str(row.get("href") or "").strip()
             opened += 1
             try:
-                _goto(page, _resolve_report_url(base, href))
+                _goto(page, _resolve_report_url(base, href, report_id=rid))
                 page.wait_for_timeout(500)
                 html = page.evaluate(
                     """() => {

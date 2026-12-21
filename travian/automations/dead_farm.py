@@ -2913,6 +2913,7 @@ def run_dead_farm_cycle(
     #  - Proven targets: size from the actual steady haul, max(n_min, ceil(actual_haul / carry)),
     #    so a small-haul target with low wall/residence keeps a small wave.
     try:
+        import json as _pc_json
         import math as _pc_math
         from dataclasses import replace as _pc_replace
         from travian.modules.dead_farm_combat import get_unit_stats as _pc_stats
@@ -2926,7 +2927,7 @@ def run_dead_farm_cycle(
             if not _rj:
                 continue
             try:
-                _rd = json.loads(str(_rj))
+                _rd = _pc_json.loads(str(_rj))
                 if isinstance(_rd, dict) and _rd.get("lootable") is not None:
                     lootable_by_tvid[int(_t["village_id"])] = max(0, int(_rd["lootable"]))
             except Exception:
