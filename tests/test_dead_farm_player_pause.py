@@ -220,13 +220,29 @@ class AlertDedupeTests(PlayerPauseTestBase):
             self.run_pause([slot(3, 106, 50, 50)], now=t)
         self.assertEqual(len(self.sent), 1)
 
-    def test_new_incident_for_same_player_alerts_again(self):
+    def test_new_incident_for_already_notified_player_without_new_pause_is_silent(self):
         self.store.record_scout_report(SERVER, 11, scout_type="defense", has_defenders=True, report_id="r1")
         self.run_pause(wolf_rows_everywhere(), now=1000.0)
         self.assertEqual(len(self.sent), 1)
-        # Later a different village of Wolf shows a yellow sword: new incident.
+        # Later a different village of Wolf shows a yellow sword: new incident, but the player
+        # was already alerted and no active row needs pausing -> no duplicate Telegram alert.
         self.store.record_raid(SERVER, 13, sword_color="yellow", farm_list_name="dead", raided_at=6000.0)
-        self.run_pause([slot(3, 106, 50, 50)], now=6000.0)
+        res = self.run_pause([slot(3, 106, 50, 50)], now=6000.0)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(res.get("alerts_deduped"), 1)
+        with self.store._connect() as conn:
+            st = conn.execute(
+                "SELECT notify_status FROM player_troop_lockouts WHERE trigger_village_id = 13"
+            ).fetchone()[0]
+        self.assertEqual(st, "already_notified_player")
+
+    def test_new_incident_for_notified_player_alerts_when_rows_paused_again(self):
+        self.store.record_scout_report(SERVER, 11, scout_type="defense", has_defenders=True, report_id="r1")
+        self.run_pause(wolf_rows_everywhere(), now=1000.0)
+        self.assertEqual(len(self.sent), 1)
+        # A Wolf row became active again and is paused now -> alert is still sent.
+        self.store.record_raid(SERVER, 13, sword_color="yellow", farm_list_name="dead", raided_at=6000.0)
+        self.run_pause([slot(3, 103, 12, 10, active=True), slot(3, 106, 50, 50)], now=6000.0)
         self.assertEqual(len(self.sent), 2)
         self.assertIn("(12|10)", self.sent[1])
 
