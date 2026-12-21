@@ -666,6 +666,90 @@ def _create_managed_farm_list_ui(page, village_id: int, list_name: str, *, list_
     return True
 
 
+def _enable_only_losses_on_managed_list_ui(
+    page,
+    list_id: int,
+    list_name: str,
+    *,
+    list_prefix: str = "auto-dead",
+) -> bool:
+    """Open Edit Farm List dialog for a bot-managed auto-dead-* list and enable onlyLosses."""
+    if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
+        return False
+    from travian.modules.farm_list import _farm_list_wrapper
+    from travian.modules.patrol import _click_locator
+
+    _dismiss_open_dialogs(page)
+    wrapper = _farm_list_wrapper(page, int(list_id))
+    edit_btn = wrapper.locator(".editFarmListName")
+    if edit_btn.count() == 0:
+        return False
+    try:
+        edit_btn.first.scroll_into_view_if_needed(timeout=2_000)
+    except Exception:
+        pass
+    if not _click_locator(edit_btn.first):
+        try:
+            edit_btn.first.click(force=True, timeout=3_000)
+        except Exception:
+            return False
+    page.wait_for_timeout(450)
+    dlg = page.locator(".dialogWrapper, .dialogV2, .dialog").first
+    only_losses = dlg.locator('input[name="onlyLosses"]')
+    save_btn = dlg.locator('button[type="submit"].save, button.save')
+    if only_losses.count() == 0 or save_btn.count() == 0:
+        _dismiss_open_dialogs(page)
+        return False
+    try:
+        if not only_losses.first.is_checked():
+            only_losses.first.check(force=True)
+    except Exception:
+        lbl = dlg.locator('label.checkbox:has(input[name="onlyLosses"])')
+        if lbl.count() > 0:
+            _click_locator(lbl.first)
+    if not _click_locator(save_btn.first):
+        _dismiss_open_dialogs(page)
+        return False
+    page.wait_for_timeout(450)
+    return True
+
+
+def ensure_managed_lists_only_losses(
+    page,
+    farm_lists: list[dict],
+    *,
+    list_prefix: str = "auto-dead",
+    max_updates: int = 30,
+) -> dict[str, Any]:
+    """Ensure all bot-managed auto-dead-* lists have 'report only on losses' (onlyLosses) enabled."""
+    summary: dict[str, Any] = {"updated": 0, "errors": []}
+    if page is None:
+        return summary
+    targets = [
+        fl for fl in (farm_lists or [])
+        if fl.get("id") is not None
+        and is_managed_dead_farm_list(str(fl.get("name") or "").strip(), prefix=list_prefix)
+        and fl.get("only_losses") is False
+    ]
+    if not targets:
+        return summary
+    from travian.modules.farm_list import open_farm_lists
+
+    open_farm_lists(page, fresh=True)
+    for fl in targets[:max_updates]:
+        lid = int(fl["id"])
+        lname = str(fl.get("name") or "").strip()
+        try:
+            ok = _enable_only_losses_on_managed_list_ui(page, lid, lname, list_prefix=list_prefix)
+            if ok:
+                summary["updated"] += 1
+            else:
+                summary["errors"].append(f"only_losses:{lid}:{lname}:ui_failed")
+        except Exception as exc:
+            summary["errors"].append(f"only_losses:{lid}:{lname}:{exc}")
+    return summary
+
+
 def _add_slot_to_managed_list_ui(
     page,
     list_id: int,
@@ -3597,6 +3681,19 @@ def run_dead_farm_cycle(
                 )
         except Exception as _cexc:
             print(f"dead_farm: clutter_cleanup skipped {type(_cexc).__name__}: {_cexc}", flush=True)
+
+    # 4e. Ensure all bot-managed auto-dead-* lists have onlyLosses ("只建立有損失的報告") enabled
+    if page is not None and not effective_dry_run:
+        try:
+            _ol_lists = (_cl_ctx.get("farm_lists") if "_cl_ctx" in locals() and isinstance(_cl_ctx, dict) else live_farm_lists) or []
+            _ol_res = ensure_managed_lists_only_losses(page, _ol_lists)
+            if _ol_res.get("updated") or _ol_res.get("errors"):
+                print(
+                    f"dead_farm: only_losses updated={_ol_res.get('updated', 0)} errors={len(_ol_res.get('errors', []))}",
+                    flush=True,
+                )
+        except Exception as _olexc:
+            print(f"dead_farm: only_losses skipped {type(_olexc).__name__}: {_olexc}", flush=True)
 
     # 5. Catapult demolition of Residence / Palace / Command Center
     catapult_dispatches: list[dict[str, Any]] = []

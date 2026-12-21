@@ -650,6 +650,7 @@ def list_farm_lists(page) -> list:
                 last_started: farmList.lastStartedTime,
                 village_id: farmList.ownerVillage ? farmList.ownerVillage.id : null,
                 village: farmList.ownerVillage ? villages[farmList.ownerVillage.id] || "" : "",
+                only_losses: Boolean(farmList.onlyLosses),
             }));
         }"""
     )
