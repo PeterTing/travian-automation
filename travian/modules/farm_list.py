@@ -1775,7 +1775,9 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     )
                     if on_way is None:
                         continue
-                    attempted = float(unrecorded_clear_attempts.get(key) or time.time())
+                    attempt = unrecorded_clear_attempts.get(key)
+                    attempt = attempt if isinstance(attempt, dict) else {"at": attempt}
+                    attempted = float(attempt.get("at") or time.time())
                     factor_, level_ = speed_inputs(state, village_key, time.time())
                     leg_ = one_way_seconds(
                         slot.get("distance"),
@@ -1783,7 +1785,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                         world_speed, factor_, level_,
                     )
                     if leg_ is not None and float(leg_) > 0:
-                        wave_units = {"t4": 1}
+                        wave_units = {str(u): int(v or 0) for u, v in (attempt.get("units") or {}).items() if int(v or 0) > 0} or {"t4": 1}
                         record_clearing_wave(
                             state, village_key, key, wave_units,
                             attempted, 2.0 * float(leg_), reopened=not slot.get("active"),
@@ -1977,7 +1979,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             if reason == "confirm click missed" and not result.get("movements_read", True):
                 # Could not read the rally point: remember the attempt so the next check looks
                 # for an outgoing wave to this oasis before sending another clearing wave.
-                unrecorded_clear_attempts[key] = time.time()
+                unrecorded_clear_attempts[key] = {"at": time.time(), "units": dict(result.get("units") or {})}
             if not reason:
                 unrecorded_clear_attempts.pop(key, None)
                 for unit, value in (slot.get("troops") or {}).items():

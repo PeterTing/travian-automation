@@ -1119,7 +1119,7 @@ def send_clear_wave(page, *, village_id, x: int, y: int, decide, dry_run: bool =
                 "duration": duration,
                 "verified_movements": True,
             }
-        return {"ok": False, "reason": "confirm click missed", "tribe": tribe, "movements_read": sent is not None}
+        return {"ok": False, "reason": "confirm click missed", "tribe": tribe, "units": units, "movements_read": sent is not None}
     for _ in range(8):
         page.wait_for_timeout(500)
         try:
