@@ -94,7 +94,10 @@ _CATA_DESTROYED_RE = re.compile(
 _CATA_NEGATED_RE = re.compile(
     r"(?:未[被受]?|沒有?被?|没有?被?|不(?:會|会)?被|not|no)\s*$", re.IGNORECASE
 )
-_CATA_LEVEL_BEFORE_RE = re.compile(rf"{_CATA_LEVEL}\s*(\d+)\s*[級级]?\s*$", re.IGNORECASE)
+_CATA_LEVEL_BEFORE_RE = re.compile(
+    rf"{_CATA_LEVEL}\s*(\d+)\s*[級级]?\s*(?:已(?:經|经)?)?\s*(?:被|was)?\s*(?:完全|completely)?\s*$",
+    re.IGNORECASE,
+)
 
 @dataclass(frozen=True)
 class CatapultPlan:
