@@ -145,10 +145,11 @@ class FarmRound(RoundCase):
         # The ownership row is reported and never touched.
         self.assertIn("所有權變更", text)
         self.assertNotIn("s1-70", self.calls["close"] + self.calls["open"])
-        # Oasis: the red row and one planned off row were cleared with 200 Steppe Riders + 1 Marauder.
+        # Oasis: active red row uses fast clear (no slow escort) to beat in-flight waves; off reopen keeps escort.
         cleared = [x for x, _ in self.calls["clear"]]
         self.assertEqual(sorted(cleared), [11, 12])
-        self.assertEqual(self.calls["clear"][0][1]["units"], {"t4": 200, "t6": 1})
+        self.assertEqual(self.calls["clear"][0][1]["units"], {"t4": 200})
+        self.assertEqual(self.calls["clear"][1][1]["units"], {"t4": 200, "t6": 1})
         self.assertIn("s212", self.calls["open"])
         self.assertNotIn("s211", self.calls["close"])
 
@@ -211,7 +212,7 @@ class TeutonFollowUp(RoundCase):
     def test_teuton_follow_up_waits_for_the_clubswinger_wave_then_goes_alone(self):
         patrol_tribe = {"enabled": True, "count": 200, "villages": {"500": {"name": "11", "tribe": 2}}}
         module.start_due_farm_lists(FakePage(), last_sent={}, patrol=patrol_tribe, rules={}, now=NOW, startup=False, lane=self.lane)
-        self.assertEqual(self.calls["clear"][0][1]["units"], {"t1": 200, "t6": 1})
+        self.assertEqual(self.calls["clear"][0][1]["units"], {"t1": 200})
         # The cavalry follow-up would land before the slower Clubswingers: not sent yet, held back.
         self.assertEqual(self.calls["single"], [])
         key = rules.row_key(self.slots[1])
@@ -698,10 +699,8 @@ class DynamicOasisClearing(RoundCase):
         by_x = {x: dec["units"] for x, dec in self.calls["clear"]}
         self.assertIn(11, by_x)
         self.assertGreaterEqual(by_x[11]["t4"], 5)
-        # raid two-stage with row troops {t4:1, t5:1, t6:1} + ~13m travel buffer (bear 10->11)
-        # + strongest-animal buffer for unknown oasis type (2 tigers) + stage-2 rate < 0.30: min_n=68 -> ceil(68*1.15)=79
-        self.assertEqual(by_x[11]["t4"], 79)
-        self.assertEqual(by_x[11]["t6"], 1)
+        # Active red row uses fast clear (pure t4, no slow t6 escort): min_n=69 -> ceil(69*1.15)=80
+        self.assertEqual(by_x[11], {"t4": 80})
         self.assertEqual(by_x[12], {"t4": 9, "t6": 1})
         self.assertEqual(by_x[13], {"t4": 17, "t6": 1})
         # Smithy read once and cached in state["smithy"]["500"]
@@ -863,7 +862,7 @@ class DynamicOasisClearing(RoundCase):
         }
         self.slots = [row(2, 10, 0), row(2, 11, 1, icon="3", raid_at=NOW - 400)]
         self.run_round()
-        self.assertEqual(self.calls["clear"][0][1]["units"], {"t4": 200, "t6": 1})
+        self.assertEqual(self.calls["clear"][0][1]["units"], {"t4": 200})
 
     def test_short_clear_alert_reports_dynamic_count_not_200(self):
         self.home = {"t4": 10, "t5": 300, "t6": 300}

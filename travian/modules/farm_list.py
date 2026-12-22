@@ -26,6 +26,7 @@ from travian.modules.farm_rules import (
     slowest_cavalry,
     follow_delay_until,
     farm_row_action,
+    grace_status,
     note_manual_reopens,
     measured_speed_factor,
     merge_clocks,
@@ -1623,6 +1624,12 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         village_key = str(village_id or "")
         actions = {row_key(slot): oasis_row_action(slot, state, now) for slot in rows}
         for slot in rows:
+            gkey = row_key(slot)
+            if slot.get("active") and actions[gkey] == "ok" and gkey in state["grace"]:
+                if grace_status(slot, state["grace"].get(gkey), now) != "waiting":
+                    state["grace"].pop(gkey, None)
+                    (state.get("clear_meta") or {}).pop(gkey, None)
+        for slot in rows:
             if slot.get("active") and slot_color(slot) == "yellow":
                 ykey = row_key(slot)
                 if not sword_event_seen(state, "oasis_yellow", ykey, slot.get("raid_at")):
@@ -1846,10 +1853,11 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                         queue_substitute(slot)
                     continue
                 pre_over_cap = None
+                fast_clear = bool(slot.get("active"))
                 if oasis_status == "ok":
                     if tribe is not None:
                         clear_unit = CLEAR_UNIT.get(tribe)
-                        slow_preview = slowest_cavalry(tribe, slot.get("troops") or {})
+                        slow_preview = None if fast_clear else slowest_cavalry(tribe, slot.get("troops") or {})
                         sm_lvl = int(smithy_levels.get(clear_unit, 0)) if clear_unit else 0
                         ex_lvl = int(smithy_levels.get(slow_preview, 0)) if slow_preview else 0
                         preview_units = {clear_unit: 1} if clear_unit else {}
@@ -1908,12 +1916,12 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     continue
                 bag = pending_need.setdefault(village_key, {})
 
-                def decide(form_tribe, home, slot=slot, bag=bag, dyn=dynamic_count, oinfo=oasis_info, slevels=smithy_levels):
+                def decide(form_tribe, home, slot=slot, bag=bag, dyn=dynamic_count, oinfo=oasis_info, slevels=smithy_levels, fast_clear=fast_clear):
                     rainbow = rainbow_units(form_tribe, village_rows or [slot])
                     count = dyn
                     if tribe is None and oinfo.get("status") == "ok" and form_tribe in CLEAR_UNIT:
                         c_unit = CLEAR_UNIT[form_tribe]
-                        s_prev = slowest_cavalry(form_tribe, slot.get("troops") or {})
+                        s_prev = None if fast_clear else slowest_cavalry(form_tribe, slot.get("troops") or {})
                         sm_l = int(slevels.get(c_unit, 0))
                         ex_l = int(slevels.get(s_prev, 0)) if s_prev else 0
                         p_units = {c_unit: 1}
@@ -1948,7 +1956,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                             return {"skip": "over_cap", "need": sim2["count"], "cap": cap, "animals": sim2["animals"]}
                         count = sim2["count"]
                     units_guess = {CLEAR_UNIT.get(form_tribe) or "t4": count}
-                    slow = slowest_cavalry(form_tribe, slot.get("troops") or {})
+                    slow = None if fast_clear else slowest_cavalry(form_tribe, slot.get("troops") or {})
                     if slow and slow != CLEAR_UNIT.get(form_tribe):
                         units_guess[slow] = 1
                     leg = one_way_seconds(
@@ -1968,7 +1976,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     )
                     demand["total"] = (state.get("plan_total") or {}).get(village_key) or None
                     demand["clearing_out"] = dict(clearing_out)
-                    return clear_wave(form_tribe, slot.get("troops") or {}, home, rainbow, bag, count, demand)
+                    return clear_wave(form_tribe, slot.get("troops") or {}, home, rainbow, bag, count, demand, include_slowest=not fast_clear)
 
                 lane.yield_to_send()
                 result = send_clear_wave(page, village_id=village_id, x=int(slot["x"]), y=int(slot["y"]), decide=decide)

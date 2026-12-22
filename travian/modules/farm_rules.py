@@ -36,6 +36,8 @@ SEND_HARD_SECONDS = 10 * 60 + 50
 # Using 610s avoids cliff-edge +1 wave overcounts on ~100 min outer oases while staying below the mean.
 PLAN_GAP_SECONDS = SEND_EARLIEST_SECONDS + 16
 GRACE_SLACK_SECONDS = 90
+# Only reports within this window after expected follow-up arrival count as the follow-up wave.
+GRACE_LANDING_WINDOW = 15 * 60
 # The follow-up wave must land at least this long after the clearing wave.
 FOLLOW_MARGIN_SECONDS = 30
 GRACE_MAX_SECONDS = 3 * 3600
@@ -140,10 +142,20 @@ def prune_rules(state: dict, now: float) -> None:
             for key, stamp in state[name].items()
             if now - float(stamp or 0) < NOTE_KEEP_SECONDS
         }
+    def _grace_alive(grace: object) -> bool:
+        if not isinstance(grace, dict):
+            return False
+        if grace.get("pending"):
+            return now - float(grace.get("sent_at") or 0) <= GRACE_MAX_SECONDS
+        arrive = unix_time(grace.get("arrive"))
+        if arrive is None:
+            arrive = float(grace.get("sent_at") or 0)
+        return now <= arrive + GRACE_MAX_SECONDS
+
     state["grace"] = {
         key: grace
         for key, grace in state["grace"].items()
-        if now - float(grace.get("sent_at") or 0) < GRACE_MAX_SECONDS + NOTE_KEEP_SECONDS
+        if _grace_alive(grace)
     }
     state["clearing_waves"] = {
         key: wave
@@ -153,7 +165,7 @@ def prune_rules(state: dict, now: float) -> None:
     state["clear_meta"] = {
         key: meta
         for key, meta in (state.get("clear_meta") or {}).items()
-        if isinstance(meta, dict) and now - float(meta.get("at") or 0) < GRACE_MAX_SECONDS + NOTE_KEEP_SECONDS
+        if isinstance(meta, dict) and key in state["grace"]
     }
     pruned_sends: dict[str, list[float]] = {}
     for key, stamps in (state.get("row_sends") or {}).items():
@@ -333,11 +345,13 @@ def grace_status(slot: dict, grace: dict | None, now: float) -> str:
     sent_at = float(grace.get("sent_at") or 0)
     if arrive is None:
         arrive = sent_at
-    report_at = unix_time(slot.get("raid_at"))
-    if report_at is not None and report_at >= arrive - GRACE_SLACK_SECONDS:
-        return "landed"
     if now > arrive + GRACE_MAX_SECONDS:
         return "none"
+    report_at = unix_time(slot.get("raid_at"))
+    if report_at is not None and report_at >= arrive - GRACE_SLACK_SECONDS:
+        if report_at > arrive + GRACE_LANDING_WINDOW:
+            return "none"
+        return "landed"
     return "waiting"
 
 
@@ -594,6 +608,8 @@ def clear_wave(
     pending_need: dict | None = None,
     count: int = CLEAR_COUNT,
     demand: dict | None = None,
+    *,
+    include_slowest: bool = True,
 ) -> dict:
     """What to send to clear one row, or why not.
 
@@ -610,7 +626,7 @@ def clear_wave(
         return {"skip": "tribe_off"}
     home = {key: int(value or 0) for key, value in (home or {}).items()}
     units = {unit: int(count)}
-    slowest = slowest_cavalry(tribe, row_troops)
+    slowest = slowest_cavalry(tribe, row_troops) if include_slowest else None
     if slowest and slowest != unit:
         units[slowest] = 1
     if slowest and slowest != unit and home.get(slowest, 0) < 1:
