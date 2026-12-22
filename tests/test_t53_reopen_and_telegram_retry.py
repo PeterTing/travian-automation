@@ -134,6 +134,7 @@ class ManualOptClearedSwordSummaryTests(unittest.TestCase):
             "icon": "3",
             "raid_at": "1797824307",
             "troops": {"t1": 73},
+            "target_name": "Dorf von Housetime",
         }]
         with mock.patch("travian.modules.farm_list.open_farm_lists"),              mock.patch("travian.modules.farm_list.activate_slot", return_value=True),              mock.patch("travian.modules.manual_farm_optimizer._scroll_slot_into_dom", return_value=True):
             res = apply_manual_optimization_plan(
