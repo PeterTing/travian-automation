@@ -26,7 +26,7 @@ from travian.modules.dead_farm_combat import (
     min_troops_for_unit,
     solve_min_zero_loss_troops,
 )
-from travian.modules.dead_farm_map import DeadFarmStore, RaidMetrics
+from travian.modules.dead_farm_map import DeadFarmStore, RaidMetrics, toroidal_distance
 from travian.modules.farm_rules import is_oasis_row
 from travian.modules.farm_send import _list_kind_for_priority
 
@@ -172,9 +172,73 @@ def _consecutive_zero_raids(
     return streak
 
 
+def _slot_has_running_attacks(slot: dict[str, Any] | None) -> bool:
+    """Return True if a slot has in-flight waves or unknown running state.
+
+    Deleting a slot with in-flight waves breaks Travian's link to onlyLosses=True
+    and floods the inbox with green reports. Always deactivate first and delete
+    only once running == 0.
+    """
+    if not isinstance(slot, dict):
+        return False
+    if slot.get("running_known") is False:
+        return True
+    try:
+        if int(slot.get("running") or 0) > 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    rf = slot.get("raid_fields") or {}
+    if isinstance(rf, dict):
+        try:
+            if int(rf.get("runningAttacks") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+def _parse_slot_raid_unix(slot: dict[str, Any]) -> float:
+    """Return last raid unix timestamp (> 1e9) if known, else 0.0."""
+    for raw in (slot.get("raid_at"), (slot.get("raid_fields") or {}).get("lastRaidTime")):
+        if raw is None or raw == "":
+            continue
+        try:
+            val = float(raw)
+            if val > 1_000_000_000:
+                return val
+        except (TypeError, ValueError):
+            continue
+    return 0.0
+
+
+def _is_non_oasis_dedupe_list(
+    farm_list: dict[str, Any],
+    slots: list[dict[str, Any]],
+    *,
+    managed_prefix: str = "auto-dead",
+) -> bool:
+    """Return True for any active-tier non-oasis list (manual OR auto-dead-* active/probe).
+
+    Excludes oasis lists and standby/failed/pending auto-dead-* lists so cross-list
+    deduplication compares efficiency across ALL real raiding lists.
+    """
+    if is_optimizable_manual_list(farm_list, slots, managed_prefix=managed_prefix):
+        return True
+    name = str(farm_list.get("name") or "").strip().lower()
+    pref = (managed_prefix.strip("-") or "auto-dead").lower() + "-"
+    if not name.startswith(pref):
+        return False
+    if name in (f"{pref}waiting", f"{pref}pending", f"{pref}failed"):
+        return False
+    if _list_kind_for_priority(farm_list, slots) == "oasis":
+        return False
+    return True
+
+
 @dataclass(frozen=True)
 class ManualSlotAction:
-    action: str  # "deactivate" | "update_troops"
+    action: str  # "deactivate" | "delete" | "activate" | "update_troops"
     list_id: int
     list_name: str
     village_id: int
@@ -295,6 +359,8 @@ def build_manual_optimization_plan(
     *,
     village_tribes: dict[int, int] | None = None,
     village_pops: dict[int, float] | None = None,
+    village_coords: dict[int, tuple[int, int]] | None = None,
+    village_surplus_budgets: dict[int, dict[str, int]] | None = None,
     snapshot_by_coord: dict[tuple[int, int], dict[str, Any]] | None = None,
     target_by_coord: dict[tuple[int, int], dict[str, Any]] | None = None,
     raid_metrics_by_vid: dict[int, RaidMetrics] | None = None,
@@ -302,6 +368,11 @@ def build_manual_optimization_plan(
     server: str = "",
     own_alliance_ids: set[int] | None = None,
     own_player_ids: set[int] | None = None,
+    locked_player_ids: set[int] | None = None,
+    locked_coords: set[tuple[int, int]] | None = None,
+    excluded_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    excluded_players: str | list[str] | tuple[str, ...] | set[str] | None = None,
+    catapult_completed_at_by_vid: dict[int, float] | None = None,
     downsize_avg_fill: float = 0.35,
     downsize_last_fill: float = 0.50,
     upsize_avg_fill: float = 0.90,
@@ -311,15 +382,42 @@ def build_manual_optimization_plan(
     zero_haul_consecutive: int = 3,
     max_upsize_step: int = 3,
     managed_prefix: str = "auto-dead",
+    map_radius: int = 200,
 ) -> ManualOptimizationPlan:
-    """Compute deterministic deactivation & troop-sizing actions for manual non-oasis lists."""
+    """Compute deterministic maintenance actions for all existing manual non-oasis lists.
+
+    Full lifecycle management:
+      1. Own-alliance (ASI) / own-player rows (active OR disabled): DELETE when
+         running == 0, else deactivate until in-flight waves return.
+      2. Active-row guards: settler placeholders, red/yellow sword lockout,
+         player troop lockouts, excluded alliances/players, zero-haul/cranny lockout.
+      3. Cross-list efficiency-based deduplication across ALL non-oasis lists
+         (manual + active auto-dead-*): keep highest-efficiency row (surplus
+         availability -> shortest travel time -> shortest distance -> active),
+         and DELETE lower-efficiency manual duplicates when running == 0 (or
+         deactivate while waves are in flight).
+      4. Dynamic troop downsizing & gentle upsizing on active green-sword rows.
+      5. Auto-enable (activate) eligible disabled rows when owning village has
+         sufficient post-oasis surplus troops:
+           - Green/unraided rows that are NOT cranny/player/alliance-locked.
+           - Red/yellow sword rows ONLY once verified cleared (has_defenders == 0,
+             no remaining Residence/Palace/CC > 0, fresh scout/catapult timestamp
+             >= last raid time), upsizing to zero-loss floor n_min first if needed.
+    """
+    from travian.modules.dead_farm_catapult import select_target_building
+    from travian.modules.dead_farm_planner import is_target_excluded
+
     tribes = village_tribes or {}
     vpops = village_pops or {}
+    vcoords = village_coords or {}
     snaps = snapshot_by_coord or {}
     targets = target_by_coord or {}
     metrics_map = raid_metrics_by_vid or {}
     own_aids = {int(a) for a in (own_alliance_ids or set())}
     own_pids = {int(p) for p in (own_player_ids or set())}
+    locked_pids = {int(p) for p in (locked_player_ids or set())}
+    locked_xy = {(int(a), int(b)) for a, b in (locked_coords or set())}
+    cata_done = {int(k): float(v) for k, v in (catapult_completed_at_by_vid or {}).items()}
 
     rows_by_lid: dict[int, list[dict]] = {}
     for sl in slots or []:
@@ -327,6 +425,8 @@ def build_manual_optimization_plan(
             rows_by_lid.setdefault(int(sl["list_id"]), []).append(sl)
 
     opt_lists: list[tuple[dict, list[dict]]] = []
+    opt_lids: set[int] = set()
+    dedupe_lists: list[tuple[dict, list[dict]]] = []
     for fl in farm_lists or []:
         if fl.get("id") is None:
             continue
@@ -334,24 +434,68 @@ def build_manual_optimization_plan(
         lrows = rows_by_lid.get(lid, [])
         if is_optimizable_manual_list(fl, lrows, managed_prefix=managed_prefix):
             opt_lists.append((fl, lrows))
+            opt_lids.add(lid)
+            dedupe_lists.append((fl, lrows))
+        elif _is_non_oasis_dedupe_list(fl, lrows, managed_prefix=managed_prefix):
+            dedupe_lists.append((fl, lrows))
 
     actions: list[ManualSlotAction] = []
     deactivated_keys: set[tuple[int, Any]] = set()
+    deleted_keys: set[tuple[int, Any]] = set()
     active_count = 0
 
-    # Collect surviving active rows for cross-list dedupe & troop sizing
-    surviving_by_coord: dict[tuple[int, int], list[tuple[dict, dict]]] = {}
+    def _is_own_or_asi(snap: dict, tgt: dict) -> tuple[bool, Any, Any, str]:
+        aid = snap.get("alliance_id") if snap.get("alliance_id") is not None else tgt.get("alliance_id")
+        pid = snap.get("player_id") if snap.get("player_id") is not None else tgt.get("player_id")
+        aname = str(snap.get("alliance_name") or tgt.get("alliance_name") or "").strip().upper()
+        is_asi = (
+            (aid is not None and int(aid) in own_aids)
+            or (pid is not None and int(pid) in own_pids)
+            or aname == "ASI"
+        )
+        return is_asi, aid, pid, aname
+
+    def _is_excluded(snap: dict, tgt: dict) -> bool:
+        if not excluded_alliances and not excluded_players:
+            return False
+        merged = {
+            "alliance_id": snap.get("alliance_id") if snap.get("alliance_id") is not None else tgt.get("alliance_id"),
+            "alliance_name": snap.get("alliance_name") or tgt.get("alliance_name") or "",
+            "player_id": snap.get("player_id") if snap.get("player_id") is not None else tgt.get("player_id"),
+            "player_name": snap.get("player_name") or tgt.get("player_name") or "",
+        }
+        return is_target_excluded(merged, excluded_alliances, excluded_players)
+
+    def _is_zero_haul_cranny(sl: dict, tvid: int, tgt: dict) -> tuple[bool, str]:
+        last_haul = _extract_last_raid_haul(sl)
+        m = metrics_map.get(tvid) if tvid > 0 else None
+        consec_zero = _consecutive_zero_raids(store, server, tvid, limit=max(zero_haul_consecutive, 5))
+        latest_history_is_zero = (
+            (consec_zero >= 1) if (store is not None and m is not None and m.raid_count > 0) else True
+        )
+        if (
+            last_haul == 0
+            and latest_history_is_zero
+            and (
+                (m is not None and m.raid_count >= zero_haul_min_raids and m.avg_haul <= zero_haul_max_avg)
+                or consec_zero >= zero_haul_consecutive
+            )
+        ):
+            return True, f"raids={m.raid_count if m else 0} avg={m.avg_haul if m else 0:.1f} streak0={consec_zero}"
+        if last_haul == 0 and str(tgt.get("fail_reason") or "").startswith("zero_haul_cranny"):
+            return True, f"db_cranny={tgt.get('fail_reason')}"
+        return False, ""
+
+    # Step 1: Scan all rows (active AND disabled) in opt_lists for ASI deletion & active-row guards
+    surviving_active_by_coord: dict[tuple[int, int], list[tuple[dict, dict]]] = {}
 
     for fl, lrows in opt_lists:
         lid = int(fl["id"])
         lname = str(fl.get("name") or "").strip()
         svid = int(fl.get("village_id") or 0)
         for sl in lrows:
-            if not sl.get("active"):
-                continue
             if sl.get("x") is None or sl.get("y") is None or sl.get("slot_id") is None:
                 continue
-            active_count += 1
             x, y = int(sl["x"]), int(sl["y"])
             xy = (x, y)
             sid = sl["slot_id"]
@@ -360,33 +504,53 @@ def build_manual_optimization_plan(
             tgt = targets.get(xy) or {}
             tvid = int(sl.get("target_id") or snap.get("village_id") or tgt.get("village_id") or 0)
 
-            # 1. Own alliance (ASI) / own player hard guard
-            aid = snap.get("alliance_id") if snap.get("alliance_id") is not None else tgt.get("alliance_id")
-            pid = snap.get("player_id") if snap.get("player_id") is not None else tgt.get("player_id")
-            aname = str(snap.get("alliance_name") or tgt.get("alliance_name") or "").strip().upper()
-            if (
-                (aid is not None and int(aid) in own_aids)
-                or (pid is not None and int(pid) in own_pids)
-                or aname == "ASI"
-            ):
-                actions.append(ManualSlotAction(
-                    action="deactivate",
-                    list_id=lid,
-                    list_name=lname,
-                    village_id=svid,
-                    slot_id=sid,
-                    x=x,
-                    y=y,
-                    unit=unit,
-                    from_troops=cur_troops,
-                    to_troops=0,
-                    reason="own_alliance_asi",
-                    detail=f"aid={aid} pid={pid} aname={aname}",
-                ))
-                deactivated_keys.add((lid, sid))
+            # 1a. Own alliance (ASI) / own player hard guard (active OR disabled -> DELETE when safe)
+            is_asi, aid, pid, aname = _is_own_or_asi(snap, tgt)
+            if is_asi:
+                if sl.get("active"):
+                    active_count += 1
+                if not _slot_has_running_attacks(sl):
+                    actions.append(ManualSlotAction(
+                        action="delete",
+                        list_id=lid,
+                        list_name=lname,
+                        village_id=svid,
+                        slot_id=sid,
+                        x=x,
+                        y=y,
+                        unit=unit,
+                        from_troops=cur_troops,
+                        to_troops=0,
+                        reason="own_alliance_asi",
+                        detail=f"aid={aid} pid={pid} aname={aname}",
+                    ))
+                    deleted_keys.add((lid, sid))
+                elif sl.get("active"):
+                    actions.append(ManualSlotAction(
+                        action="deactivate",
+                        list_id=lid,
+                        list_name=lname,
+                        village_id=svid,
+                        slot_id=sid,
+                        x=x,
+                        y=y,
+                        unit=unit,
+                        from_troops=cur_troops,
+                        to_troops=0,
+                        reason="own_alliance_asi",
+                        detail=f"aid={aid} pid={pid} aname={aname} running={sl.get('running')}",
+                    ))
+                    deactivated_keys.add((lid, sid))
+                else:
+                    deactivated_keys.add((lid, sid))
                 continue
 
-            # 2. Settler-only placeholder guard (e.g. next target t10=1)
+            if not sl.get("active"):
+                continue
+
+            active_count += 1
+
+            # 1b. Settler-only placeholder guard (e.g. next target t10=1)
             if is_settler_only:
                 actions.append(ManualSlotAction(
                     action="deactivate",
@@ -405,7 +569,7 @@ def build_manual_optimization_plan(
                 deactivated_keys.add((lid, sid))
                 continue
 
-            # 3. Red / yellow sword lockout
+            # 1c. Red / yellow sword lockout
             icon = _slot_icon_code(sl)
             if icon in ("2", "3"):
                 actions.append(ManualSlotAction(
@@ -425,19 +589,46 @@ def build_manual_optimization_plan(
                 deactivated_keys.add((lid, sid))
                 continue
 
-            # 4. Zero-haul / cranny lockout (freshness-guarded: never disable if latest raid looted > 0)
-            last_haul = _extract_last_raid_haul(sl)
-            m = metrics_map.get(tvid) if tvid > 0 else None
-            consec_zero = _consecutive_zero_raids(store, server, tvid, limit=max(zero_haul_consecutive, 5))
-            latest_history_is_zero = (consec_zero >= 1) if (store is not None and m is not None and m.raid_count > 0) else True
-            if (
-                last_haul == 0
-                and latest_history_is_zero
-                and (
-                    (m is not None and m.raid_count >= zero_haul_min_raids and m.avg_haul <= zero_haul_max_avg)
-                    or consec_zero >= zero_haul_consecutive
-                )
-            ):
+            # 1d. Player troop lockout or excluded alliance/player
+            if (pid is not None and int(pid) in locked_pids) or xy in locked_xy:
+                actions.append(ManualSlotAction(
+                    action="deactivate",
+                    list_id=lid,
+                    list_name=lname,
+                    village_id=svid,
+                    slot_id=sid,
+                    x=x,
+                    y=y,
+                    unit=unit,
+                    from_troops=cur_troops,
+                    to_troops=0,
+                    reason="player_troop_locked",
+                    detail=f"pid={pid}",
+                ))
+                deactivated_keys.add((lid, sid))
+                continue
+
+            if _is_excluded(snap, tgt):
+                actions.append(ManualSlotAction(
+                    action="deactivate",
+                    list_id=lid,
+                    list_name=lname,
+                    village_id=svid,
+                    slot_id=sid,
+                    x=x,
+                    y=y,
+                    unit=unit,
+                    from_troops=cur_troops,
+                    to_troops=0,
+                    reason="excluded_target",
+                    detail=f"aid={aid} pid={pid}",
+                ))
+                deactivated_keys.add((lid, sid))
+                continue
+
+            # 1e. Zero-haul / cranny lockout (freshness-guarded: never disable if latest raid looted > 0)
+            is_cranny, cranny_detail = _is_zero_haul_cranny(sl, tvid, tgt)
+            if is_cranny:
                 actions.append(ManualSlotAction(
                     action="deactivate",
                     list_id=lid,
@@ -450,51 +641,131 @@ def build_manual_optimization_plan(
                     from_troops=cur_troops,
                     to_troops=0,
                     reason="zero_haul_cranny",
-                    detail=f"raids={m.raid_count if m else 0} avg={m.avg_haul if m else 0:.1f} streak0={consec_zero}",
+                    detail=cranny_detail,
                 ))
                 deactivated_keys.add((lid, sid))
                 continue
 
-            surviving_by_coord.setdefault(xy, []).append((fl, sl))
+            surviving_active_by_coord.setdefault(xy, []).append((fl, sl))
 
-    # 5. Cross-list coordinate deduplication (keep closest village row active; deactivate duplicates)
+    # Step 2: Cross-list efficiency-based deduplication across ALL non-oasis lists (active & disabled)
+    all_by_coord: dict[tuple[int, int], list[tuple[dict, dict]]] = {}
+    for fl, lrows in dedupe_lists:
+        lid = int(fl["id"])
+        for sl in lrows:
+            if sl.get("x") is None or sl.get("y") is None or sl.get("slot_id") is None:
+                continue
+            sid = sl["slot_id"]
+            if (lid, sid) in deleted_keys:
+                continue
+            _, _, is_settler = _single_raiding_unit(sl.get("troops") or {})
+            if is_settler:
+                continue
+            xy = (int(sl["x"]), int(sl["y"]))
+            all_by_coord.setdefault(xy, []).append((fl, sl))
+
+    def _row_distance_and_travel_hours(fl_i: dict, sl_i: dict) -> tuple[float, float]:
+        svid_i = int(fl_i.get("village_id") or 0)
+        dist = 0.0
+        try:
+            dist = float(sl_i.get("distance") or 0.0)
+        except (TypeError, ValueError):
+            dist = 0.0
+        if dist <= 0.0 and svid_i in vcoords and sl_i.get("x") is not None and sl_i.get("y") is not None:
+            vx, vy = vcoords[svid_i]
+            dist = toroidal_distance(vx, vy, int(sl_i["x"]), int(sl_i["y"]), map_radius=map_radius)
+        if dist <= 0.0:
+            dist = 9999.0
+        tribe_i = int(tribes.get(svid_i) or 0)
+        umap, _, _ = _raiding_units_map(sl_i.get("troops") or {})
+        speeds = []
+        if tribe_i and umap:
+            for u in umap:
+                st = get_unit_stats(tribe_i, u)
+                if st and float(st.get("speed") or 0) > 0:
+                    speeds.append(float(st["speed"]))
+        slowest_speed = min(speeds) if speeds else 10.0
+        return dist, dist / slowest_speed
+
+    def _efficiency_rank(item: tuple[dict, dict]) -> tuple[int, float, float, int, int]:
+        fl_i, sl_i = item
+        svid_i = int(fl_i.get("village_id") or 0)
+        dist, travel_hrs = _row_distance_and_travel_hours(fl_i, sl_i)
+        has_troops_rank = 0
+        if village_surplus_budgets is not None:
+            vbud = village_surplus_budgets.get(svid_i)
+            umap, _, _ = _raiding_units_map(sl_i.get("troops") or {})
+            if sl_i.get("active"):
+                has_troops_rank = 0
+            elif vbud is not None and umap and all(int(vbud.get(u, 0)) >= c for u, c in umap.items()):
+                has_troops_rank = 0
+            elif vbud is not None:
+                has_troops_rank = 1
+        active_rank = 0 if sl_i.get("active") else 1
+        return (has_troops_rank, round(travel_hrs, 4), round(dist, 4), active_rank, int(fl_i["id"]))
+
     dedupe_losers: set[tuple[int, Any]] = set()
-    for xy, entries in surviving_by_coord.items():
+    for xy, entries in all_by_coord.items():
         if len(entries) <= 1:
             continue
-        def _owner_rank(item: tuple[dict, dict]) -> tuple[float, int, int]:
-            fl_i, sl_i = item
-            dist = float(sl_i.get("distance") or 9999.0)
-            _, cnt, _ = _single_raiding_unit(sl_i.get("troops") or {})
-            return (dist, cnt if cnt > 0 else 9999, int(fl_i["id"]))
-        ordered = sorted(entries, key=_owner_rank)
+        ordered = sorted(entries, key=_efficiency_rank)
         winner_fl, winner_sl = ordered[0]
+        w_dist, w_hrs = _row_distance_and_travel_hours(winner_fl, winner_sl)
         for loser_fl, loser_sl in ordered[1:]:
             lid = int(loser_fl["id"])
             sid = loser_sl["slot_id"]
-            unit, cur_troops, _ = _single_raiding_unit(loser_sl.get("troops") or {})
-            actions.append(ManualSlotAction(
-                action="deactivate",
-                list_id=lid,
-                list_name=str(loser_fl.get("name") or "").strip(),
-                village_id=int(loser_fl.get("village_id") or 0),
-                slot_id=sid,
-                x=xy[0],
-                y=xy[1],
-                unit=unit,
-                from_troops=cur_troops,
-                to_troops=0,
-                reason="cross_list_duplicate",
-                detail=f"kept={winner_fl.get('name')}@{winner_fl.get('village_id')}(d={winner_sl.get('distance')})",
-            ))
+            if lid not in opt_lids:
+                continue
+            if (lid, sid) in deleted_keys:
+                continue
             dedupe_losers.add((lid, sid))
+            unit, cur_troops, _ = _single_raiding_unit(loser_sl.get("troops") or {})
+            detail = (
+                f"kept={winner_fl.get('name')}@{winner_fl.get('village_id')}"
+                f"(t={w_hrs:.2f}h,d={w_dist:.1f})"
+            )
+            if not _slot_has_running_attacks(loser_sl):
+                if (lid, sid) in deactivated_keys:
+                    # Replace any earlier deactivate with delete since running == 0
+                    actions = [a for a in actions if not (a.list_id == lid and a.slot_id == sid and a.action == "deactivate")]
+                actions.append(ManualSlotAction(
+                    action="delete",
+                    list_id=lid,
+                    list_name=str(loser_fl.get("name") or "").strip(),
+                    village_id=int(loser_fl.get("village_id") or 0),
+                    slot_id=sid,
+                    x=xy[0],
+                    y=xy[1],
+                    unit=unit,
+                    from_troops=cur_troops,
+                    to_troops=0,
+                    reason="cross_list_duplicate",
+                    detail=detail,
+                ))
+                deleted_keys.add((lid, sid))
+            elif loser_sl.get("active") and (lid, sid) not in deactivated_keys:
+                actions.append(ManualSlotAction(
+                    action="deactivate",
+                    list_id=lid,
+                    list_name=str(loser_fl.get("name") or "").strip(),
+                    village_id=int(loser_fl.get("village_id") or 0),
+                    slot_id=sid,
+                    x=xy[0],
+                    y=xy[1],
+                    unit=unit,
+                    from_troops=cur_troops,
+                    to_troops=0,
+                    reason="cross_list_duplicate",
+                    detail=f"{detail} running={loser_sl.get('running')}",
+                ))
+                deactivated_keys.add((lid, sid))
 
     # 6. Dynamic troop downsizing & gentle upsizing on surviving green-sword rows (single-unit AND multi-unit)
-    for xy, entries in surviving_by_coord.items():
+    for xy, entries in surviving_active_by_coord.items():
         for fl, sl in entries:
             lid = int(fl["id"])
             sid = sl["slot_id"]
-            if (lid, sid) in deactivated_keys or (lid, sid) in dedupe_losers:
+            if (lid, sid) in deactivated_keys or (lid, sid) in deleted_keys or (lid, sid) in dedupe_losers:
                 continue
             units_map, is_settler, has_special = _raiding_units_map(sl.get("troops") or {})
             if is_settler or has_special or not units_map:
@@ -731,6 +1002,9 @@ def build_manual_optimization_plan(
     # 7. Inactive rows left below the zero-loss floor (e.g. t1=1 closed by a sword after being
     #    shrunk): raise their troops to the floor so a later re-enable cannot repeat the wipe.
     #    Troops only; the row stays inactive.
+
+    # Step 4: Restore inactive rows below passive-defense n_min (existing safety floor)
+    restored_keys: set[tuple[int, Any]] = set()
     for fl, lrows in opt_lists:
         lid = int(fl["id"])
         svid = int(fl.get("village_id") or 0)
@@ -742,13 +1016,14 @@ def build_manual_optimization_plan(
                 continue
             if sl.get("x") is None or sl.get("y") is None or sl.get("slot_id") is None:
                 continue
+            sid = sl["slot_id"]
+            if (lid, sid) in deleted_keys or (lid, sid) in dedupe_losers:
+                continue
             xy = (int(sl["x"]), int(sl["y"]))
             snap = snaps.get(xy) or {}
             tgt = targets.get(xy) or {}
-            aid = snap.get("alliance_id") if snap.get("alliance_id") is not None else tgt.get("alliance_id")
-            pid = snap.get("player_id") if snap.get("player_id") is not None else tgt.get("player_id")
-            aname = str(snap.get("alliance_name") or tgt.get("alliance_name") or "").strip().upper()
-            if (aid is not None and int(aid) in own_aids) or (pid is not None and int(pid) in own_pids) or aname == "ASI":
+            is_asi, _, pid, _ = _is_own_or_asi(snap, tgt)
+            if is_asi:
                 continue
             units_map, is_settler, has_special = _raiding_units_map(sl.get("troops") or {})
             if is_settler or has_special or not units_map:
@@ -786,7 +1061,7 @@ def build_manual_optimization_plan(
                 list_id=lid,
                 list_name=str(fl.get("name") or "").strip(),
                 village_id=svid,
-                slot_id=sl["slot_id"],
+                slot_id=sid,
                 x=xy[0],
                 y=xy[1],
                 unit=next(iter(units_map)) if single else ",".join(sorted(cand_map)),
@@ -797,14 +1072,192 @@ def build_manual_optimization_plan(
                 from_troops_map=None if single else dict(units_map),
                 to_troops_map=None if single else dict(cand_map),
             ))
+            restored_keys.add((lid, sid))
 
-    # Order actions: deactivations first (ASI/sword/dup/zero-haul), then largest troop savings first
+    # Step 5: Auto-activate eligible disabled rows when owning village has sufficient surplus troops
+    if village_surplus_budgets is not None:
+        rem_budget: dict[int, dict[str, int]] = {
+            int(vid): {str(u): max(0, int(c or 0)) for u, c in (b or {}).items()}
+            for vid, b in village_surplus_budgets.items()
+        }
+        # Collect candidates: (sort_key, fl, sl, req_units_map, activate_reason, detail, need_upsize_to)
+        reopen_candidates: list[tuple[tuple[float, float, int], dict, dict, dict[str, int], str, str, int | None]] = []
+
+        for fl, lrows in opt_lists:
+            lid = int(fl["id"])
+            svid = int(fl.get("village_id") or 0)
+            if svid not in rem_budget:
+                continue
+            tribe = int(tribes.get(svid) or 0)
+            for sl in lrows:
+                if sl.get("active"):
+                    continue
+                if sl.get("x") is None or sl.get("y") is None or sl.get("slot_id") is None:
+                    continue
+                sid = sl["slot_id"]
+                if (lid, sid) in deleted_keys or (lid, sid) in deactivated_keys or (lid, sid) in dedupe_losers:
+                    continue
+                xy = (int(sl["x"]), int(sl["y"]))
+                snap = snaps.get(xy)
+                # If snapshot_by_coord was provided and this coord is missing, target village is gone
+                if snaps and snap is None:
+                    continue
+                snap = snap or {}
+                tgt = targets.get(xy) or {}
+                is_asi, _, pid, _ = _is_own_or_asi(snap, tgt)
+                if is_asi:
+                    continue
+                if (pid is not None and int(pid) in locked_pids) or xy in locked_xy:
+                    continue
+                if _is_excluded(snap, tgt):
+                    continue
+                units_map, is_settler, has_special = _raiding_units_map(sl.get("troops") or {})
+                if is_settler or has_special or not units_map:
+                    continue
+
+                tvid = int(sl.get("target_id") or snap.get("village_id") or tgt.get("village_id") or 0)
+                icon = _slot_icon_code(sl)
+                dist, travel_hrs = _row_distance_and_travel_hours(fl, sl)
+                last_haul = _extract_last_raid_haul(sl)
+
+                if icon in ("2", "3"):
+                    # Red/yellow sword row: ONLY reopen once verified defender-free and Residence/Palace/CC cleared
+                    if not tgt:
+                        continue
+                    if tgt.get("has_defenders") != 0:
+                        continue
+                    def_scouted = any(
+                        tgt.get(k) is not None
+                        for k in ("wall_level", "residence_level", "palace_level", "command_center_level")
+                    )
+                    if not def_scouted:
+                        continue
+                    if select_target_building(tgt) is not None:
+                        continue
+                    slot_raid_at = _parse_slot_raid_unix(sl)
+                    cleared_at = max(
+                        float(tgt.get("last_scout_at") or 0.0),
+                        float(cata_done.get(tvid, 0.0)),
+                    )
+                    if slot_raid_at > 0.0 and cleared_at < slot_raid_at:
+                        continue
+                    req_map = dict(units_map)
+                    need_upsize: int | None = None
+                    if len(units_map) == 1 and tribe:
+                        u_only, cur_u = next(iter(units_map.items()))
+                        own_acct_pop = float(sum(float(v or 0.0) for v in vpops.values()) or vpops.get(svid) or 500.0)
+                        def_acct_pop = (
+                            float(sum(float(s.get("population") or 0.0) for s in snaps.values() if s.get("player_id") == pid))
+                            if pid is not None
+                            else 0.0
+                        ) or float(tgt.get("population") or snap.get("population") or 50.0)
+                        n_min = _zero_loss_floor(
+                            attacker_tribe=tribe,
+                            unit=u_only,
+                            defender_tribe=int(tgt.get("tribe_id") or snap.get("tribe_id") or 1),
+                            wall_level=int(tgt.get("wall_level") or 0),
+                            residence_level=0,
+                            attacker_pop=own_acct_pop,
+                            defender_pop=def_acct_pop,
+                        )
+                        if cur_u < n_min:
+                            req_map[u_only] = n_min
+                            if (lid, sid) not in restored_keys:
+                                need_upsize = n_min
+                    reopen_candidates.append((
+                        (0.0, travel_hrs, lid),
+                        fl,
+                        sl,
+                        req_map,
+                        "cleared_sword_reopen",
+                        f"icon={icon} wall={tgt.get('wall_level')} cleared_at={int(cleared_at)}",
+                        need_upsize,
+                    ))
+                else:
+                    # Green sword or unraided: skip only if genuinely cranny/zero-haul locked
+                    is_cranny, _ = _is_zero_haul_cranny(sl, tvid, tgt)
+                    if is_cranny:
+                        continue
+                    # Prioritize higher last_haul and shorter travel time
+                    haul_score = -float(last_haul if last_haul is not None else 10)
+                    reopen_candidates.append((
+                        (haul_score, travel_hrs, lid),
+                        fl,
+                        sl,
+                        dict(units_map),
+                        "surplus_reopen",
+                        f"icon={icon or 'none'} last_haul={last_haul} t={travel_hrs:.2f}h",
+                        None,
+                    ))
+
+        reopen_candidates.sort(key=lambda item: item[0])
+        for _, fl, sl, req_map, reason, detail, need_upsize in reopen_candidates:
+            lid = int(fl["id"])
+            lname = str(fl.get("name") or "").strip()
+            svid = int(fl.get("village_id") or 0)
+            sid = sl["slot_id"]
+            x, y = int(sl["x"]), int(sl["y"])
+            vbud = rem_budget.get(svid) or {}
+            if not all(int(vbud.get(u, 0)) >= cnt for u, cnt in req_map.items()):
+                continue
+            for u, cnt in req_map.items():
+                vbud[u] = max(0, int(vbud.get(u, 0)) - cnt)
+            single = len(req_map) == 1
+            unit_key = next(iter(req_map)) if single else ",".join(sorted(req_map))
+            total_req = sum(req_map.values())
+            if need_upsize is not None and single:
+                cur_u = int((sl.get("troops") or {}).get(unit_key) or 0)
+                actions.append(ManualSlotAction(
+                    action="update_troops",
+                    list_id=lid,
+                    list_name=lname,
+                    village_id=svid,
+                    slot_id=sid,
+                    x=x,
+                    y=y,
+                    unit=unit_key,
+                    from_troops=cur_u,
+                    to_troops=need_upsize,
+                    reason="post_clear_upsize_nmin",
+                    detail=f"cur={cur_u} n_min={need_upsize}",
+                ))
+            actions.append(ManualSlotAction(
+                action="activate",
+                list_id=lid,
+                list_name=lname,
+                village_id=svid,
+                slot_id=sid,
+                x=x,
+                y=y,
+                unit=unit_key,
+                from_troops=0,
+                to_troops=total_req,
+                reason=reason,
+                detail=detail,
+                to_troops_map=None if single else dict(req_map),
+            ))
+
+    # Order actions:
+    # 0-2: deactivations (ASI -> sword -> other)
+    # 3:   deletions (ASI -> cross-list duplicates)
+    # 4:   pre-activate n_min upsizes
+    # 5:   activations (cleared sword & surplus reopen)
+    # 6-7: troop downsizing (largest savings first), then upsizing
     def _act_priority(a: ManualSlotAction) -> tuple[int, int, int, str]:
+        if a.reason == "own_alliance_asi":
+            return (0, 0 if a.action == "delete" else 1, a.list_id, f"{a.x}|{a.y}")
         if a.action == "deactivate":
-            p = 0 if a.reason == "own_alliance_asi" else (1 if a.reason == "sword_loss" else 2)
+            p = 1 if a.reason == "sword_loss" else 2
             return (p, -a.from_troops, a.list_id, f"{a.x}|{a.y}")
+        if a.action == "delete":
+            return (3, 0, a.list_id, f"{a.x}|{a.y}")
+        if a.action == "update_troops" and a.reason in ("restore_inactive_below_n_min", "post_clear_upsize_nmin"):
+            return (4, 0, a.list_id, f"{a.x}|{a.y}")
+        if a.action == "activate":
+            p = 0 if a.reason == "cleared_sword_reopen" else 1
+            return (5, p, a.list_id, f"{a.x}|{a.y}")
         saved = a.from_troops - a.to_troops
-        return (3 if saved > 0 else 4, -saved, a.list_id, f"{a.x}|{a.y}")
+        return (6 if saved > 0 else 7, -saved, a.list_id, f"{a.x}|{a.y}")
 
     actions.sort(key=_act_priority)
     return ManualOptimizationPlan(
@@ -1158,6 +1611,8 @@ def apply_manual_optimization_plan(
         "active_rows_inspected": plan.active_rows_inspected,
         "planned": len(plan.actions),
         "deactivated": 0,
+        "deleted": 0,
+        "activated": 0,
         "downsized": 0,
         "upsized": 0,
         "troops_saved": 0,
@@ -1168,7 +1623,8 @@ def apply_manual_optimization_plan(
     if dry_run or page is None or not plan.actions:
         return summary
 
-    from travian.modules.farm_list import deactivate_slot, open_farm_lists
+    from travian.modules.farm_list import activate_slot, deactivate_slot, open_farm_lists
+    from travian.automations.dead_farm import _delete_slot_ui
 
     # Double-check allowed list IDs right before UI mutation (defense-in-depth)
     rows_by_lid: dict[int, list[dict]] = {}
@@ -1208,6 +1664,42 @@ def apply_manual_optimization_plan(
                     applied += 1
                 else:
                     summary["errors"].append(f"deactivate:{act.list_name}:{act.x}|{act.y}:failed")
+            elif act.action == "delete":
+                # Defense-in-depth: never delete a slot that has in-flight waves
+                live_match = next(
+                    (
+                        s for s in rows_by_lid.get(int(act.list_id), [])
+                        if str(s.get("slot_id")) == str(act.slot_id)
+                    ),
+                    None,
+                )
+                if live_match is not None and _slot_has_running_attacks(live_match):
+                    summary["errors"].append(f"delete_skipped_running:{act.list_name}:{act.x}|{act.y}")
+                    continue
+                ok = _delete_slot_ui(page, int(act.list_id), act.slot_id, diag_log=summary["diag"])
+                if not ok:
+                    open_farm_lists(page, fresh=True)
+                    ok = _delete_slot_ui(page, int(act.list_id), act.slot_id, diag_log=summary["diag"])
+                if ok:
+                    summary["deleted"] += 1
+                    summary["troops_saved"] += max(0, int(act.from_troops))
+                    summary["by_reason"][act.reason] = summary["by_reason"].get(act.reason, 0) + 1
+                    applied += 1
+                else:
+                    summary["errors"].append(f"delete:{act.list_name}:{act.x}|{act.y}:failed")
+            elif act.action == "activate":
+                _scroll_slot_into_dom(page, int(act.list_id), act.slot_id)
+                res = activate_slot(page, int(act.list_id), act.slot_id)
+                if not res:
+                    open_farm_lists(page, fresh=True)
+                    _scroll_slot_into_dom(page, int(act.list_id), act.slot_id)
+                    res = activate_slot(page, int(act.list_id), act.slot_id)
+                if res:
+                    summary["activated"] += 1
+                    summary["by_reason"][act.reason] = summary["by_reason"].get(act.reason, 0) + 1
+                    applied += 1
+                else:
+                    summary["errors"].append(f"activate:{act.list_name}:{act.x}|{act.y}:failed")
             elif act.action == "update_troops" and act.unit and act.to_troops > 0:
                 if consec_edit_fail >= 5:
                     summary["errors"].append("edit:circuit_breaker_tripped")

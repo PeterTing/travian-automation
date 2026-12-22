@@ -1091,13 +1091,27 @@ def _delete_slot_from_managed_list_ui(
 ) -> bool:
     """Delete a single target row from a bot-managed auto-dead-* farm list via UI.
 
-    Supports both:
-    1. Context-menu delete entry (.contextMenuWrapper button.entry.delete / remove / 刪除)
-    2. Travian T4.6 Edit-slot dialog delete button (open Edit -> click button.delete -> confirm)
     Hard safety invariant: refuses any non-managed list (never deletes manual or oasis rows).
     """
     if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
         return False
+    return _delete_slot_ui(page, list_id, slot_id, diag_log=diag_log)
+
+
+def _delete_slot_ui(
+    page,
+    list_id: int,
+    slot_id: Any,
+    *,
+    diag_log: list[str] | None = None,
+) -> bool:
+    """Delete a single target row from an allowed non-oasis farm list via UI.
+
+    Supports both:
+    1. Context-menu delete entry (.contextMenuWrapper button.entry.delete / remove / 刪除)
+    2. Travian T4.6 Edit-slot dialog delete button (open Edit -> click button.delete -> confirm)
+    Callers MUST enforce list allowlist and running==0 safety invariants before calling.
+    """
     from travian.modules.farm_list import _dismiss_context_menu, _ensure_farm_list_expanded
     from travian.modules.manual_farm_optimizer import _dom_click, _scroll_slot_into_dom
 
@@ -2456,12 +2470,137 @@ def run_dead_farm_cycle(
             _scout_locked_xy = _scout_locked_coords(db, server, _scout_owners(db, server))
     except Exception as _sl_exc:
         print(f"dead_farm: scout locked-player lookup skipped {type(_sl_exc).__name__}: {_sl_exc}", flush=True)
+    # Enroll red/yellow sword targets in existing manual non-oasis lists into dead_farm_targets
+    # so they enter the defense-scout -> catapult -> reopen pipeline instead of staying disabled forever.
+    manual_sword_coords: set[tuple[int, int]] = set()
+    try:
+        from travian.modules.dead_farm_map import DeadFarmCandidate as _ManualCand
+        from travian.modules.dead_farm_planner import is_target_excluded as _manual_is_excl
+        from travian.modules.dead_farm_scout import STATE_SCOUT_DEF_QUEUED as _STATE_DEF_Q
+        from travian.modules.manual_farm_optimizer import (
+            _parse_slot_raid_unix as _m_raid_unix,
+            _slot_icon_code as _m_icon_code,
+            is_optimizable_manual_list as _m_is_opt,
+        )
+
+        _ms_rows_by_lid: dict[int, list[dict]] = {}
+        for _sl in (live_slots or []):
+            if _sl.get("list_id") is not None:
+                _ms_rows_by_lid.setdefault(int(_sl["list_id"]), []).append(_sl)
+        _ms_snaps: dict[tuple[int, int], dict[str, Any]] = {}
+        with db._connect() as _ms_conn:
+            _ms_ld = _ms_conn.execute(
+                "SELECT MAX(snapshot_date) FROM village_snapshots WHERE server = ?",
+                (server,),
+            ).fetchone()[0]
+            if _ms_ld:
+                for _sr in _ms_conn.execute(
+                    "SELECT village_id, x, y, tribe_id, village_name, player_id, player_name, "
+                    "alliance_id, alliance_name, population "
+                    "FROM village_snapshots WHERE server = ? AND snapshot_date = ?",
+                    (server, _ms_ld),
+                ):
+                    _ms_snaps[(int(_sr["x"]), int(_sr["y"]))] = dict(_sr)
+
+        _ms_enrolled = 0
+        for _fl in (live_farm_lists or []):
+            if _fl.get("id") is None:
+                continue
+            _lid = int(_fl["id"])
+            _lrows = _ms_rows_by_lid.get(_lid, [])
+            if not _m_is_opt(_fl, _lrows):
+                continue
+            _lname = str(_fl.get("name") or "").strip()
+            for _sl in _lrows:
+                if _sl.get("x") is None or _sl.get("y") is None:
+                    continue
+                if _m_icon_code(_sl) not in ("2", "3"):
+                    continue
+                _xy = (int(_sl["x"]), int(_sl["y"]))
+                _snap = _ms_snaps.get(_xy)
+                if not _snap:
+                    continue
+                _aid = _snap.get("alliance_id")
+                _pid = _snap.get("player_id")
+                _aname = str(_snap.get("alliance_name") or "").strip().upper()
+                if (
+                    (_aid is not None and int(_aid) in own_alliance_ids)
+                    or (_pid is not None and int(_pid) in own_player_ids)
+                    or _aname == "ASI"
+                ):
+                    continue
+                if (_pid is not None and int(_pid) in _scout_locked_pids) or _xy in _scout_locked_xy:
+                    continue
+                if _manual_is_excl(_snap, excl_alliances, excl_players):
+                    continue
+                _tvid = int(_snap["village_id"])
+                manual_sword_coords.add(_xy)
+                _existing = db.get_target(server, _tvid)
+                _slot_raid_at = _m_raid_unix(_sl)
+                if _existing is None:
+                    _cand = _ManualCand(
+                        village_id=_tvid,
+                        x=_xy[0],
+                        y=_xy[1],
+                        tribe_id=int(_snap.get("tribe_id") or 1),
+                        village_name=str(_snap.get("village_name") or ""),
+                        player_id=int(_pid) if _pid is not None else None,
+                        player_name=str(_snap.get("player_name") or ""),
+                        alliance_id=int(_aid) if _aid is not None else None,
+                        alliance_name=str(_snap.get("alliance_name") or ""),
+                        population=int(_snap.get("population") or 0),
+                        inactive_days=inactive_days,
+                        distance=float(_sl.get("distance") or 0.0),
+                    )
+                    db.upsert_candidate(server, _cand, pending_list_name=f"manual:{_lname}", now=ts)
+                    db.update_target(
+                        server,
+                        _tvid,
+                        state=_STATE_DEF_Q,
+                        fail_reason="",
+                        next_scout_after=None,
+                        updated_at=ts,
+                    )
+                    _ms_enrolled += 1
+                else:
+                    # Re-queue defense scout if never defense-scouted or scout is older than the red/yellow raid
+                    _last_sc = float(_existing.get("last_scout_at") or 0.0)
+                    _pending_until = _existing.get("next_scout_after")
+                    _in_flight = _pending_until is not None and ts < float(_pending_until)
+                    _needs_rescout = (
+                        _existing.get("wall_level") is None
+                        or (_slot_raid_at > 0.0 and _last_sc < _slot_raid_at)
+                    )
+                    if (
+                        _needs_rescout
+                        and not _in_flight
+                        and _existing.get("has_defenders") != 1
+                        and str(_existing.get("state") or "") != _STATE_DEF_Q
+                    ):
+                        db.update_target(
+                            server,
+                            _tvid,
+                            state=_STATE_DEF_Q,
+                            fail_reason="",
+                            next_scout_after=None,
+                            updated_at=ts,
+                        )
+                        _ms_enrolled += 1
+        if _ms_enrolled:
+            print(
+                f"dead_farm: enrolled {_ms_enrolled} manual red/yellow sword targets for defense scout/catapult "
+                f"(total_manual_sword={len(manual_sword_coords)})",
+                flush=True,
+            )
+    except Exception as _ms_exc:
+        print(f"dead_farm: manual sword enrollment skipped {type(_ms_exc).__name__}: {_ms_exc}", flush=True)
+
     scout_actions = plan_next_scouts(
         db,
         server,
         now=ts,
         limit=40,
-        excluded_coords=all_existing_coords,
+        excluded_coords=all_existing_coords - manual_sword_coords,
         excluded_alliances=excl_alliances,
         excluded_players=excl_players,
         locked_player_ids=_scout_locked_pids,
@@ -3488,6 +3627,7 @@ def run_dead_farm_cycle(
         from travian.modules.dead_farm_sync import apply_surplus_activation
         from travian.modules.farm_send import oasis_surplus_budget as _oasis_surplus_budget
 
+        _surplus_budgets: dict[int, dict[str, int]] = {}
         _vill = {int(v.village_id): v for v in villages_list}
         _lists_by_id = {str(fl.get("id")): fl for fl in (live_farm_lists or [])}
         _rows_by_list2: dict[str, list] = {}
@@ -3550,6 +3690,7 @@ def run_dead_farm_cycle(
                 waiting_list_name=pending_list_name,
                 existing_list_names=lists_by_vid.get(int(_vid), set()),
             )
+            _surplus_budgets[int(_vid)] = dict(_budget)
             sync_plans[_vid] = _new_plan
             _inactive = [t for t, _l, a, _r in _log if not a]
             print(
@@ -3700,11 +3841,118 @@ def run_dead_farm_cycle(
                 except (TypeError, ValueError):
                     pass
 
+            v_coords = {int(v.village_id): (int(v.x), int(v.y)) for v in villages_list}
+            # Supplement village coords from latest map snapshot for any non-raid_villages village (e.g. 00-1C, 21-2C)
+            for _xy_s, _sr in snap_by_coord.items():
+                try:
+                    _sv_id = int(_sr["village_id"])
+                    if _sv_id not in v_coords:
+                        v_coords[_sv_id] = _xy_s
+                except (TypeError, ValueError, KeyError):
+                    pass
+
+            # Build surplus troop budgets for ALL villages owning an optimizable manual list
+            m_surplus_budgets: dict[int, dict[str, int]] = {
+                int(_k): dict(_v) for _k, _v in (locals().get("_surplus_budgets") or {}).items()
+            }
+            # Supplement any village in villages_list that wasn't in sync_plans
+            for _v in villages_list:
+                if int(_v.village_id) not in m_surplus_budgets and _v.available_troops:
+                    m_surplus_budgets[int(_v.village_id)] = {
+                        str(u): max(0, int(c or 0)) for u, c in (_v.available_troops or {}).items()
+                    }
+            # Lazily read home troops for any extra village owning a manual list with disabled rows (e.g. 00-1C, 21-2C)
+            _m_rows_by_lid: dict[int, list[dict]] = {}
+            for _sl in m_slots:
+                if _sl.get("list_id") is not None:
+                    _m_rows_by_lid.setdefault(int(_sl["list_id"]), []).append(_sl)
+            from travian.modules.manual_farm_optimizer import is_optimizable_manual_list as _m_is_opt2
+            _extra_vids: set[int] = set()
+            for _fl in m_lists:
+                if _fl.get("id") is None or _fl.get("village_id") is None:
+                    continue
+                _lrows = _m_rows_by_lid.get(int(_fl["id"]), [])
+                if _m_is_opt2(_fl, _lrows) and any(not r.get("active") for r in _lrows):
+                    _svid = int(_fl["village_id"])
+                    if _svid not in m_surplus_budgets:
+                        _extra_vids.add(_svid)
+            if _extra_vids and page is not None:
+                try:
+                    from travian.modules.patrol import _home_troops as _m_home_troops, _open_send_form as _m_open_form
+                    from travian.modules.farm_rules import (
+                        dead_farm_surplus_budget as _m_surplus_fn,
+                        speed_inputs as _m_speed_inputs,
+                    )
+                    from travian.modules.farm_send import _list_kind_for_priority as _m_list_kind
+                    _m_fl_rules = ((config.get("automations") or {}).get("farm_list") or {}).get("rules") or {}
+                    for _evid in sorted(_extra_vids):
+                        try:
+                            _eform = _m_open_form(page, _evid) or {}
+                            _ehome = {str(u): int(c or 0) for u, c in (_m_home_troops(page) or {}).items() if int(c or 0) > 0}
+                            if _eform.get("tribe") is not None and _evid not in v_tribes:
+                                v_tribes[_evid] = int(_eform["tribe"])
+                            _eoasis = [
+                                _sl
+                                for _fl in m_lists
+                                if _fl.get("id") is not None
+                                and _fl.get("village_id") is not None
+                                and int(_fl["village_id"]) == _evid
+                                and _m_list_kind(_fl, _m_rows_by_lid.get(int(_fl["id"]), [])) == "oasis"
+                                for _sl in _m_rows_by_lid.get(int(_fl["id"]), [])
+                            ]
+                            if _eoasis and _ehome:
+                                _eart, _ets = _m_speed_inputs(_m_fl_rules, str(_evid), ts)
+                                _epend = int((_m_fl_rules.get("open_pending") or {}).get(str(_evid)) or 0)
+                                _etot = (_m_fl_rules.get("plan_total") or {}).get(str(_evid))
+                                m_surplus_budgets[_evid] = _m_surplus_fn(
+                                    _ehome,
+                                    _eoasis,
+                                    tribe=int(v_tribes.get(_evid) or 1),
+                                    total_owned=_etot,
+                                    world_speed=float(get_param(config, "dead_farm.world_speed") or 1.0),
+                                    artifact=_eart,
+                                    ts_level=_ets,
+                                    open_pending=_epend,
+                                )
+                            else:
+                                m_surplus_budgets[_evid] = _ehome
+                        except Exception as _eexc:
+                            print(f"dead_farm: manual_opt extra village {_evid} troop read skipped: {_eexc}", flush=True)
+                except Exception as _eexc2:
+                    print(f"dead_farm: manual_opt extra villages skipped: {_eexc2}", flush=True)
+
+            # Query latest completed catapult timestamp per target_village_id for cleared-sword reopen check
+            m_cata_done: dict[int, float] = {}
+            try:
+                with db._connect() as _cconn:
+                    for _cr in _cconn.execute(
+                        "SELECT target_village_id, MAX(updated_at) AS done_at "
+                        "FROM catapult_missions "
+                        "WHERE server = ? AND (status IN ('destroyed', 'damaged', 'completed', 'done') OR result_level = 0) "
+                        "GROUP BY target_village_id",
+                        (server,),
+                    ):
+                        if _cr["target_village_id"] is not None and _cr["done_at"] is not None:
+                            m_cata_done[int(_cr["target_village_id"])] = float(_cr["done_at"])
+            except Exception:
+                pass
+
+            # Active troop-locked players & coords
+            m_locked_pids: set[int] = set()
+            m_locked_xy: set[tuple[int, int]] = set(player_locked_coords)
+            try:
+                from travian.modules.dead_farm_player_pause import active_player_locks as _m_locks
+                m_locked_pids = {int(p) for p in _m_locks(db, server)} - {int(p) for p in own_player_ids}
+            except Exception:
+                pass
+
             m_plan = build_manual_optimization_plan(
                 m_lists,
                 m_slots,
                 village_tribes=v_tribes,
                 village_pops=v_pops,
+                village_coords=v_coords,
+                village_surplus_budgets=m_surplus_budgets,
                 snapshot_by_coord=snap_by_coord,
                 target_by_coord=tgt_by_coord,
                 raid_metrics_by_vid=m_metrics,
@@ -3712,6 +3960,12 @@ def run_dead_farm_cycle(
                 server=server,
                 own_alliance_ids=own_alliance_ids,
                 own_player_ids=own_player_ids,
+                locked_player_ids=m_locked_pids,
+                locked_coords=m_locked_xy,
+                excluded_alliances=excl_alliances,
+                excluded_players=excl_players,
+                catapult_completed_at_by_vid=m_cata_done,
+                map_radius=map_radius,
             )
             m_max_acts = int(get_param(config, "dead_farm.manual_max_actions_per_cycle") or 150)
             manual_opt_summary = apply_manual_optimization_plan(
@@ -3720,10 +3974,8 @@ def run_dead_farm_cycle(
                 farm_lists=m_lists,
                 slots=m_slots,
                 dry_run=effective_dry_run,
-                # Upsize actions sort last; the old 40-action / 60 s cap stopped after ~10 edits,
-                # so proven full-haul rows queued behind deactivations/downsizes never got their turn.
-                max_actions=min(m_max_acts, 90),
-                max_seconds=240.0,
+                max_actions=m_max_acts,
+                max_seconds=300.0,
             )
             manual_opt_summary["ingested_raids"] = m_ingested
             print(
@@ -3731,6 +3983,8 @@ def run_dead_farm_cycle(
                 f"active={manual_opt_summary.get('active_rows_inspected', 0)} "
                 f"planned={manual_opt_summary.get('planned', 0)} "
                 f"deactivated={manual_opt_summary.get('deactivated', 0)} "
+                f"deleted={manual_opt_summary.get('deleted', 0)} "
+                f"activated={manual_opt_summary.get('activated', 0)} "
                 f"downsized={manual_opt_summary.get('downsized', 0)} "
                 f"upsized={manual_opt_summary.get('upsized', 0)} "
                 f"troops_saved={manual_opt_summary.get('troops_saved', 0)} "
@@ -3755,6 +4009,8 @@ def run_dead_farm_cycle(
     if page is not None and not effective_dry_run and (
         int(player_pause_summary.get("paused") or 0) > 0
         or int(manual_opt_summary.get("deactivated") or 0) > 0
+        or int(manual_opt_summary.get("deleted") or 0) > 0
+        or int(manual_opt_summary.get("activated") or 0) > 0
     ):
         try:
             _post_safety = load_live_dead_farm_context(page, config, db, server)
