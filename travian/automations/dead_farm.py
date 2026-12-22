@@ -1362,6 +1362,9 @@ def _slot_has_running_attacks(slot: dict | None) -> bool:
         return False
     if slot.get("is_running") or slot.get("isRunning"):
         return True
+    if slot.get("running_known") is False:
+        # Row read from the drawn list (viewData had no slots): in-flight waves are unknown.
+        return True
     try:
         return int(slot.get("running") or 0) > 0
     except (TypeError, ValueError):

@@ -823,6 +823,46 @@ def outgoing_marks(page, village_id, wanted: list[tuple[int, int]] | None = None
     return found
 
 
+def outgoing_raid_to(page, village_id, x: int, y: int) -> bool | None:
+    """True when this village has a raid still going out to (x|y).
+
+    A clearing wave is a rally-point raid, shown as "<village> 掠奪未被佔領的綠洲 (x|y)".
+    Returning waves ("由 ... 歸來") do not count. None means the movements could not be read.
+    """
+    label = f"({int(x)}|{int(y)})"
+    try:
+        _goto(page, f"{SERVER}/building?id=16&tt=1&newdid={int(village_id)}")
+        try:
+            page.locator("#movements, table.movements, .troopMovements").first.wait_for(timeout=8_000)
+        except Exception:
+            page.wait_for_timeout(1_000)
+        raw = page.evaluate(
+            """() => {
+                const root = document.querySelector("#movements")
+                    || document.querySelector("table.movements")
+                    || document.querySelector(".troopMovements");
+                if (!root) return null;
+                return [...root.querySelectorAll("tbody")].map((el) => el.innerText.replace(/\\s+/g, " ").trim());
+            }"""
+        )
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    for row in raw:
+        text = str(row)
+        for mark in ("‎", "‏", "‪", "‫", "‬", "‭", "‮", " "):
+            text = text.replace(mark, "")
+        text = text.replace("−", "-").replace("–", "-")
+        if label not in text:
+            continue
+        if "歸來" in text or "归来" in text:
+            continue
+        if any(word in text for word in ("掠奪", "掠夺", "搶奪", "抢夺", "攻擊", "攻击")):
+            return True
+    return False
+
+
 def send_clear(page, *, village_id, x: int, y: int, patrol: dict, need: dict | None = None, committed: dict | None = None) -> dict:
     """Send one attack from this village. The unit is chosen after the form shows that village's troops."""
     if not village_id:
@@ -1063,7 +1103,23 @@ def send_clear_wave(page, *, village_id, x: int, y: int, decide, dry_run: bool =
     if dry_run:
         return {"ok": True, "dry": True, "duration": duration, "tribe": tribe, "units": units, "player": village["player"]}
     if not _click_locator(confirm.first):
-        return {"ok": False, "reason": "confirm click missed", "tribe": tribe}
+        # The click can raise after the confirm went through (slow navigation, detached
+        # button). Live 2026-12-22: 74|-67 logged "confirm click missed" at ~07:42, the wave
+        # landed 09:47, and the next check sent a second 67 t4 + 1 t6 wave (landed 09:52).
+        # Trust the rally-point movements before calling it a miss.
+        sent = outgoing_raid_to(page, village_id, x, y)
+        if sent:
+            print(f"farm clear confirm click missed but raid to {int(x)}|{int(y)} is on the way; counted as sent", flush=True)
+            return {
+                "ok": True,
+                "tribe": tribe,
+                "units": units,
+                "decision": decision,
+                "player": village["player"],
+                "duration": duration,
+                "verified_movements": True,
+            }
+        return {"ok": False, "reason": "confirm click missed", "tribe": tribe, "movements_read": sent is not None}
     for _ in range(8):
         page.wait_for_timeout(500)
         try:

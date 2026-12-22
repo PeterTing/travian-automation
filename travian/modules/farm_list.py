@@ -70,6 +70,7 @@ from travian.modules.oasis_combat import (
     solve_oasis_clear,
 )
 from travian.modules.patrol import (
+    outgoing_raid_to,
     UNITS,
     _goto,
     _home_troops,
@@ -575,6 +576,8 @@ def merge_visible_rows(slots: list, visible: list) -> list:
                 "active": state == "on",
                 "active_state": state,
                 "troops": {},
+                # Drawn rows do not show in-flight waves; unknown must not count as "none running".
+                "running_known": False,
                 "target_name": "oasis" if row.get("oasis") else str(row.get("target_name") or ""),
             }
             if row.get("natar") and "natars" not in slot["target_name"].lower():
@@ -1271,6 +1274,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     pending_clear: dict[str, dict] = {}
     clear_legs: dict[str, tuple[float, float | None]] = {}
     reused_clear: set[str] = set()
+    unrecorded_clear_attempts = state.setdefault("clear_unconfirmed", {})
     skipped = []
     closed_now: set[str] = set()
     stats = {"closed": 0, "cleared": 0, "opened": 0, "single": 0}
@@ -1757,6 +1761,37 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             # Out of the send lane from the clearing wave until its own single send is stamped.
             hold([key])
             earlier = outbound_clearing_wave(state, key, time.time())
+            if earlier is None and key in unrecorded_clear_attempts:
+                # An earlier attempt on this row reported "confirm click missed" but the rally point
+                # could not confirm whether the wave left. Check the movements before sending again.
+                on_way = outgoing_raid_to(page, village_id, int(slot["x"]), int(slot["y"]))
+                left_page = True
+                if on_way is not False:
+                    # Outgoing, or unreadable: do not risk a second clearing wave on this row.
+                    print(
+                        f"farm clear hold {farm_list.get('name')} {slot['x']}|{slot['y']} "
+                        f"after unconfirmed send (outgoing={'yes' if on_way else 'unreadable'})",
+                        flush=True,
+                    )
+                    if on_way is None:
+                        continue
+                    attempted = float(unrecorded_clear_attempts.get(key) or time.time())
+                    factor_, level_ = speed_inputs(state, village_key, time.time())
+                    leg_ = one_way_seconds(
+                        slot.get("distance"),
+                        clear_wave_speed(tribe or tribe_of(village_key), slot.get("troops") or {}),
+                        world_speed, factor_, level_,
+                    )
+                    if leg_ is not None and float(leg_) > 0:
+                        wave_units = {"t4": 1}
+                        record_clearing_wave(
+                            state, village_key, key, wave_units,
+                            attempted, 2.0 * float(leg_), reopened=not slot.get("active"),
+                        )
+                    unrecorded_clear_attempts.pop(key, None)
+                    earlier = outbound_clearing_wave(state, key, time.time())
+                else:
+                    unrecorded_clear_attempts.pop(key, None)
             if earlier is not None:
                 # Its earlier clearing wave is still on the way to this oasis. Do not send another
                 # one; a closed row is switched on again and its follow-up waits for that wave.
@@ -1939,7 +1974,12 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 if result.get("player"):
                     remember_villages(patrol_state, result["player"])
                 reason = "" if result.get("ok") else str(result.get("reason") or "failed")
+            if reason == "confirm click missed" and not result.get("movements_read", True):
+                # Could not read the rally point: remember the attempt so the next check looks
+                # for an outgoing wave to this oasis before sending another clearing wave.
+                unrecorded_clear_attempts[key] = time.time()
             if not reason:
+                unrecorded_clear_attempts.pop(key, None)
                 for unit, value in (slot.get("troops") or {}).items():
                     bag[unit] = bag.get(unit, 0) + int(value or 0)
                 opened.append(slot)
