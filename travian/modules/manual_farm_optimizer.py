@@ -1617,6 +1617,7 @@ def apply_manual_optimization_plan(
         "upsized": 0,
         "troops_saved": 0,
         "by_reason": {},
+        "cleared_sword_reopened": [],
         "errors": [],
         "diag": [],
     }
@@ -1697,6 +1698,22 @@ def apply_manual_optimization_plan(
                 if res:
                     summary["activated"] += 1
                     summary["by_reason"][act.reason] = summary["by_reason"].get(act.reason, 0) + 1
+                    if act.reason == "cleared_sword_reopen":
+                        live_match = next(
+                            (
+                                s for s in rows_by_lid.get(int(act.list_id), [])
+                                if str(s.get("slot_id")) == str(act.slot_id)
+                            ),
+                            None,
+                        )
+                        summary["cleared_sword_reopened"].append({
+                            "list_id": int(act.list_id),
+                            "x": int(act.x),
+                            "y": int(act.y),
+                            "icon": live_match.get("icon") if isinstance(live_match, dict) else None,
+                            "color": live_match.get("color") if isinstance(live_match, dict) else None,
+                            "raid_at": live_match.get("raid_at") if isinstance(live_match, dict) else None,
+                        })
                     applied += 1
                 else:
                     summary["errors"].append(f"activate:{act.list_name}:{act.x}|{act.y}:failed")

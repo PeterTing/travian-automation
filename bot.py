@@ -329,12 +329,49 @@ def consume(page, tasks, results, stopped: threading.Event) -> None:
         results.put({"task": task, "result": result})
 
 
+def _retry_due_player_pause_alerts() -> None:
+    import os
+    from pathlib import Path
+    from travian.modules.dead_farm_map import DEFAULT_DB_PATH, DeadFarmStore
+    from travian.modules.dead_farm_player_pause import retry_failed_player_pause_alerts
+
+    if not Path(DEFAULT_DB_PATH).exists():
+        return
+    from travian.config import SERVER
+
+    server = str(os.environ.get("TRAVIAN_SERVER") or SERVER).rstrip("/")
+    store = DeadFarmStore(DEFAULT_DB_PATH)
+    # Fast path: skip loading owner index when table is absent or nothing failed.
+    with store._connect() as conn:
+        tbl = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='player_troop_lockouts'"
+        ).fetchone()
+        if not tbl:
+            return
+        has_failed = conn.execute(
+            "SELECT 1 FROM player_troop_lockouts WHERE server = ? AND cleared_at IS NULL "
+            "AND notified_at IS NULL AND notify_status LIKE 'error:%' LIMIT 1",
+            (server,),
+        ).fetchone()
+    if not has_failed:
+        return
+    retry_failed_player_pause_alerts(store, server)
+
+
 def scheduler_loop(tasks, inflight: Inflight, stopped: threading.Event) -> None:
+    last_alert_retry = 0.0
     while not stopped.is_set():
         try:
             enqueue_due(tasks, inflight)
         except Exception as error:
             print(f"scheduler failed: {error}")
+        now = time.monotonic()
+        if now - last_alert_retry >= 60.0:
+            last_alert_retry = now
+            try:
+                _retry_due_player_pause_alerts()
+            except Exception as error:
+                print(f"player_pause alert retry failed: {error}")
         stopped.wait(1)
 
 

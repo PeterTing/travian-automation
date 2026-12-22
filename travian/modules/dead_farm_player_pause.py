@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS player_troop_lockouts (
     locked_at REAL NOT NULL,
     notified_at REAL,
     notify_status TEXT,
+    notify_attempts INTEGER NOT NULL DEFAULT 0,
+    notify_next_retry_at REAL,
     paused_json TEXT NOT NULL DEFAULT '[]',
     cleared_at REAL,
     cleared_by TEXT,
@@ -42,6 +44,9 @@ CREATE TABLE IF NOT EXISTS player_troop_lockouts (
 CREATE INDEX IF NOT EXISTS idx_player_troop_lockouts_player
     ON player_troop_lockouts (server, player_id, cleared_at);
 """
+
+MAX_NOTIFY_ATTEMPTS = 5
+NOTIFY_RETRY_BACKOFF_SECONDS = (60.0, 180.0, 600.0, 1800.0)
 
 # Nature / Natar villages are NPC villages that all belong to the single "Natars" player.
 # One Natar village losing a raid does not mean the other Natar villages have troops, and a
@@ -75,6 +80,166 @@ REASON_LABELS = {
 def ensure_player_lock_schema(store) -> None:
     with store._connect() as conn:
         conn.executescript(PLAYER_LOCK_SCHEMA)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(player_troop_lockouts)").fetchall()}
+        if "notify_attempts" not in cols:
+            conn.execute("ALTER TABLE player_troop_lockouts ADD COLUMN notify_attempts INTEGER NOT NULL DEFAULT 0")
+        if "notify_next_retry_at" not in cols:
+            conn.execute("ALTER TABLE player_troop_lockouts ADD COLUMN notify_next_retry_at REAL")
+
+
+def _notify_backoff(attempts: int) -> float:
+    idx = max(0, min(int(attempts) - 1, len(NOTIFY_RETRY_BACKOFF_SECONDS) - 1))
+    return NOTIFY_RETRY_BACKOFF_SECONDS[idx]
+
+
+def _is_retryable_error(row: dict[str, Any], ts: float) -> bool:
+    status = str(row.get("notify_status") or "")
+    if not status.startswith("error:"):
+        return False
+    attempts = int(row.get("notify_attempts") or 0)
+    if attempts >= MAX_NOTIFY_ATTEMPTS:
+        return False
+    next_retry = row.get("notify_next_retry_at")
+    if next_retry is not None and ts < float(next_retry):
+        return False
+    return True
+
+
+def _record_notify_result(
+    store,
+    pending: list[dict[str, Any]],
+    *,
+    ts: float,
+    error_type: str | None,
+) -> str:
+    """Persist send result with bounded retry count and backoff. Returns final status string."""
+    with store._connect() as conn:
+        if error_type is None:
+            for i in pending:
+                attempts = int(i.get("notify_attempts") or 0) + 1
+                conn.execute(
+                    "UPDATE player_troop_lockouts "
+                    "SET notified_at = ?, notify_status = 'sent', notify_attempts = ?, notify_next_retry_at = NULL "
+                    "WHERE id = ?",
+                    (ts, attempts, int(i["id"])),
+                )
+            return "sent"
+        last_status = f"error:{error_type}"
+        for i in pending:
+            attempts = int(i.get("notify_attempts") or 0) + 1
+            if attempts >= MAX_NOTIFY_ATTEMPTS:
+                st = f"error_exhausted:{error_type}"
+                next_at = None
+            else:
+                st = f"error:{error_type}"
+                next_at = ts + _notify_backoff(attempts)
+            conn.execute(
+                "UPDATE player_troop_lockouts "
+                "SET notify_status = ?, notify_attempts = ?, notify_next_retry_at = ? "
+                "WHERE id = ?",
+                (st, attempts, next_at, int(i["id"])),
+            )
+            last_status = st
+        return last_status
+
+
+def retry_failed_player_pause_alerts(
+    store,
+    server: str,
+    *,
+    now: float | None = None,
+    sender: Callable[[str], Any] | None = None,
+    owners: OwnerIndex | None = None,
+) -> dict[str, Any]:
+    """Retry due failed player_pause Telegram alerts (bounded, backoff, no duplicates)."""
+    ts = time.time() if now is None else float(now)
+    summary: dict[str, Any] = {"due": 0, "alerts_sent": 0, "alert_errors": 0, "alerts_deduped": 0}
+    ensure_player_lock_schema(store)
+    with store._connect() as conn:
+        failed_pids = [
+            int(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT player_id FROM player_troop_lockouts "
+                "WHERE server = ? AND cleared_at IS NULL AND notified_at IS NULL AND notify_status LIKE 'error:%' "
+                "ORDER BY player_id",
+                (server,),
+            )
+        ]
+        if not failed_pids:
+            return summary
+        incidents = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM player_troop_lockouts WHERE server = ? AND cleared_at IS NULL ORDER BY id",
+                (server,),
+            )
+        ]
+    send = sender or _default_sender
+    owner_idx = owners if owners is not None else load_owner_index(store, server)
+    for pid in failed_pids:
+        p_incs = [i for i in incidents if int(i["player_id"]) == pid]
+        pending = [i for i in p_incs if i.get("notified_at") is None and _is_retryable_error(i, ts)]
+        if not pending:
+            continue
+        pending_ids = {int(i["id"]) for i in pending}
+        already_notified = any(
+            int(i["id"]) not in pending_ids and str(i.get("notify_status") or "") in HANDLED_NOTIFY_STATUSES
+            for i in p_incs
+        )
+        if already_notified:
+            with store._connect() as conn:
+                conn.executemany(
+                    "UPDATE player_troop_lockouts SET notify_status = 'already_notified_player', notify_next_retry_at = NULL "
+                    "WHERE id = ?",
+                    [(int(i["id"]),) for i in pending],
+                )
+            summary["alerts_deduped"] += 1
+            print(
+                f"dead_farm: player_pause alert retry suppressed (already notified) player="
+                f"{p_incs[0].get('player_name') or ''}({pid}) incidents={len(pending)}",
+                flush=True,
+            )
+            continue
+        summary["due"] += 1
+        name = str(p_incs[0].get("player_name") or "")
+        # Include any rows paused across the pending incidents so the retry text matches reality.
+        paused_rows: list[dict[str, Any]] = []
+        seen_paused: set[tuple[Any, Any, Any, Any]] = set()
+        for inc in pending:
+            try:
+                raw_paused = json.loads(inc.get("paused_json") or "[]")
+            except Exception:
+                raw_paused = []
+            for r in raw_paused if isinstance(raw_paused, list) else []:
+                if not isinstance(r, dict):
+                    continue
+                pk = (r.get("list"), r.get("village"), r.get("x"), r.get("y"))
+                if pk in seen_paused:
+                    continue
+                seen_paused.add(pk)
+                paused_rows.append({
+                    "list_name": r.get("list") or r.get("list_name") or "",
+                    "owner_village_id": r.get("village") if r.get("village") is not None else r.get("owner_village_id"),
+                    "x": r.get("x"),
+                    "y": r.get("y"),
+                })
+        text = format_player_pause_alert(
+            pid, name, pending, paused_rows, villages_total=len(owner_idx.villages_of(pid)) or None
+        )
+        try:
+            send(text)
+            err_type = None
+            summary["alerts_sent"] += 1
+        except Exception as exc:
+            err_type = type(exc).__name__
+            summary["alert_errors"] += 1
+        status = _record_notify_result(store, pending, ts=ts, error_type=err_type)
+        print(
+            f"dead_farm: player_pause alert retry player={name}({pid}) incidents={len(pending)} "
+            f"paused={len(paused_rows)} status={status}",
+            flush=True,
+        )
+    return summary
 
 
 def is_oasis_farm_list(farm_list: dict[str, Any], slots: list[dict[str, Any]]) -> bool:
@@ -806,8 +971,10 @@ def run_player_troop_pause(
         if not pending or dry_run:
             continue
         unnotified_fresh = any(i.get("notify_status") is None for i in pending)
-        retry_failed = any(str(i.get("notify_status") or "").startswith("error:") for i in pending)
+        retry_failed = any(_is_retryable_error(i, ts) for i in pending)
         should_send = bool(p_paused) or (unnotified_fresh and not first_backfill) or retry_failed
+        if retry_failed and not unnotified_fresh and not p_paused:
+            pending = [i for i in pending if _is_retryable_error(i, ts)]
         # The player was already alerted for this active lock and no new farm-list row had to be
         # paused now: a later incident on another of the player's villages is recorded silently
         # instead of sending a duplicate "玩家全村暫停" alert.
@@ -854,12 +1021,14 @@ def run_player_troop_pause(
             )
             continue
         if not should_send:
-            with store._connect() as conn:
-                conn.executemany(
-                    "UPDATE player_troop_lockouts SET notify_status = 'silent_backfill_no_active_rows' "
-                    "WHERE id = ?",
-                    [(int(i["id"]),) for i in pending],
-                )
+            fresh_only = [i for i in pending if i.get("notify_status") is None]
+            if fresh_only:
+                with store._connect() as conn:
+                    conn.executemany(
+                        "UPDATE player_troop_lockouts SET notify_status = 'silent_backfill_no_active_rows' "
+                        "WHERE id = ?",
+                        [(int(i["id"]),) for i in fresh_only],
+                    )
             continue
         name = str(p_incs[0].get("player_name") or locks.get(pid, {}).get("player_name") or "")
         text = format_player_pause_alert(
@@ -867,22 +1036,12 @@ def run_player_troop_pause(
         )
         try:
             send(text)
-            status = "sent"
+            err_type = None
             summary["alerts_sent"] += 1
         except Exception as exc:
-            status = f"error:{type(exc).__name__}"
+            err_type = type(exc).__name__
             summary["alert_errors"] += 1
-        with store._connect() as conn:
-            if status == "sent":
-                conn.executemany(
-                    "UPDATE player_troop_lockouts SET notified_at = ?, notify_status = 'sent' WHERE id = ?",
-                    [(ts, int(i["id"])) for i in pending],
-                )
-            else:
-                conn.executemany(
-                    "UPDATE player_troop_lockouts SET notify_status = ? WHERE id = ?",
-                    [(status, int(i["id"])) for i in pending],
-                )
+        status = _record_notify_result(store, pending, ts=ts, error_type=err_type)
         print(
             f"dead_farm: player_pause alert player={name}({pid}) incidents={len(pending)} paused={len(p_paused)} "
             f"status={status}",

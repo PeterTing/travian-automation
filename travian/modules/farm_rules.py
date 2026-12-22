@@ -301,8 +301,40 @@ def note_manual_reopens(rows: list, state: dict, now: float) -> list[str]:
         closed.pop(key, None)
         colour = record.get("color")
         current = slot_color(slot)
-        raid_at = record.get("raid_at", slot.get("raid_at"))
+        # Prefer the report currently displayed on the reopened slot so an older close record
+        # (superseded by an in-flight raid while the row was off) never triggers an immediate
+        # re-close on the very same report the user or bot just reopened over.
+        slot_raid = slot.get("raid_at")
+        raid_at = slot_raid if _stamp_text(slot_raid) else record.get("raid_at")
         if colour == "yellow" or (not colour and current == "yellow") or (colour != "red" and current == "yellow"):
+            state.setdefault("allow_yellow", {})[key] = {"at": now, "raid_at": raid_at}
+            state.setdefault("reopened_red", {}).pop(key, None)
+        else:
+            state.setdefault("reopened_red", {})[key] = {"at": now, "raid_at": raid_at}
+        noted.append(key)
+    return noted
+
+
+def record_bot_sword_reopens(state: dict, rows: list, now: float) -> list[str]:
+    """Record bot-initiated cleared-sword reopens so farm_list waits for a new report.
+
+    Unlike note_manual_reopens, this does not require a prior closed[key] record with
+    seen_off=True; the caller explicitly confirms each slot was activated after being
+    verified defender-free / cleared.
+    """
+    noted = []
+    closed = state.setdefault("closed", {})
+    for slot in rows:
+        if slot.get("list_id") is None or slot.get("x") is None or slot.get("y") is None:
+            continue
+        key = row_key(slot)
+        prior = closed.pop(key, None)
+        colour = slot_color(slot)
+        if not colour and isinstance(prior, dict):
+            colour = str(prior.get("color") or "")
+        slot_raid = slot.get("raid_at")
+        raid_at = slot_raid if _stamp_text(slot_raid) else (prior.get("raid_at") if isinstance(prior, dict) else None)
+        if colour == "yellow":
             state.setdefault("allow_yellow", {})[key] = {"at": now, "raid_at": raid_at}
             state.setdefault("reopened_red", {}).pop(key, None)
         else:

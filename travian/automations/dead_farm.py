@@ -3977,6 +3977,25 @@ def run_dead_farm_cycle(
                 max_actions=m_max_acts,
                 max_seconds=300.0,
             )
+            _cleared_reopened = list(manual_opt_summary.get("cleared_sword_reopened") or [])
+            if _cleared_reopened and not effective_dry_run:
+                try:
+                    from travian.modules.farm_rules import normalize_rules as _norm_rules, record_bot_sword_reopens as _rec_reopens
+                    from travian.store import update as _store_update
+
+                    def _persist_cleared_reopens(data):
+                        _fl = data.setdefault("automations", {}).setdefault("farm_list", {})
+                        _rules = _norm_rules(_fl.get("rules"))
+                        _rec_reopens(_rules, _cleared_reopened, ts)
+                        _fl["rules"] = _rules
+
+                    _store_update(_persist_cleared_reopens)
+                    print(
+                        f"dead_farm: recorded {len(_cleared_reopened)} cleared_sword_reopen hold(s) in farm_list rules",
+                        flush=True,
+                    )
+                except Exception as _re_exc:
+                    print(f"dead_farm: failed to record cleared_sword_reopen holds: {_re_exc}", flush=True)
             manual_opt_summary["ingested_raids"] = m_ingested
             print(
                 f"dead_farm: manual_opt lists={manual_opt_summary.get('lists_inspected', 0)} "
