@@ -498,6 +498,60 @@ def _select_catapult_target_option(page, building_type: str, building_gid: int) 
     return selected_any
 
 
+def _map_tile_id(x: int, y: int, map_radius: int = 200) -> int:
+    """Travian map tile id (the /map?d=<id> links) for coordinates on a (2R+1) wide map."""
+    width = 2 * int(map_radius) + 1
+    return (int(map_radius) - int(y)) * width + (int(x) + int(map_radius)) + 1
+
+
+def outgoing_catapult_attack_to(
+    page,
+    village_id: int,
+    x: int,
+    y: int,
+    *,
+    server: str | None = None,
+    map_radius: int = 200,
+) -> bool | None:
+    """True when this village has a normal attack still going out to (x|y).
+
+    Reads the rally-point overview filtered to outgoing troops, newest sent first, so a
+    wave launched seconds ago is on the first page. Only outAttack rows count (farm-list
+    raids are outRaid); the destination is matched by its map tile id. None means the
+    movements could not be read.
+    """
+    from travian.modules.patrol import SERVER as _PATROL_SERVER, _goto
+
+    base = (server or _PATROL_SERVER).rstrip("/")
+    want = str(_map_tile_id(x, y, map_radius))
+    try:
+        _goto(page, f"{base}/building?id=16&tt=1&newdid={int(village_id)}&filter=2&sortOrder=latestSentFirst")
+        try:
+            page.locator("table.troop_details").first.wait_for(timeout=8_000)
+        except Exception:
+            page.wait_for_timeout(1_000)
+        rows = page.evaluate(
+            r"""() => {
+                const tables = [...document.querySelectorAll("table.troop_details")];
+                if (!tables.length) return null;
+                return tables
+                    .filter((t) => /\boutAttack\b/.test(String(t.className || "")))
+                    .map((t) => [...t.querySelectorAll('a[href*="/map?d="]')]
+                        .map((a) => ((a.getAttribute("href") || "").match(/[?&]d=(\d+)/) || [])[1] || ""));
+            }"""
+        )
+    except Exception:
+        return None
+    if rows is None:
+        return None
+    for ids in rows:
+        ids = [str(i) for i in (ids or []) if i]
+        # First map link is the source village, the headline link is the destination.
+        if len(ids) >= 2 and ids[1] == want:
+            return True
+    return False
+
+
 def send_catapult_attack(
     page,
     plan: CatapultPlan,
@@ -651,8 +705,14 @@ def send_catapult_attack(
     result["duration"] = duration
 
     if not _click_locator(confirm.first):
-        result["error"] = "confirm_click_failed"
-        return result
+        # The click can raise after the confirm went through. Live 2026-12-21: -107|-17 and
+        # -6|-24 logged confirm_click_failed, the waves landed, and the next cycle re-sent
+        # them; the duplicate arrived after the first wave had destroyed the Palace /
+        # Residence and hit a random building. Trust the rally-point movements instead.
+        return _resolve_unconfirmed_catapult_send(
+            page, plan, result, "confirm_click_failed",
+            store=store, server=server, ts=ts, duration=duration,
+        )
     for _ in range(8):
         page.wait_for_timeout(500)
         try:
@@ -662,8 +722,10 @@ def send_catapult_attack(
             break
     try:
         if confirm.count() and confirm.first.is_visible():
-            result["error"] = "still_on_confirm"
-            return result
+            return _resolve_unconfirmed_catapult_send(
+                page, plan, result, "still_on_confirm",
+                store=store, server=server, ts=ts, duration=duration,
+            )
     except Exception:
         pass
     err_loc = page.locator(".error, .errorMessage")
@@ -702,13 +764,94 @@ def send_catapult_attack(
     return result
 
 
+def _record_catapult_mission_sent(store, server, plan: CatapultPlan, ts: float, duration) -> float:
+    launch_ts = max(ts, time.time())
+    eta_at = (launch_ts + float(duration)) if duration else (launch_ts + 3600.0)
+    if store is not None and server:
+        store.record_catapult_mission(
+            server,
+            target_village_id=plan.target_village_id,
+            source_village_id=plan.source_village_id,
+            target_x=plan.target_x,
+            target_y=plan.target_y,
+            building_type=plan.building_type,
+            building_gid=plan.building_gid,
+            initial_level=plan.building_level,
+            catapults_sent=plan.catapults,
+            escort_unit=plan.escort_unit,
+            escort_count=plan.escort_count,
+            sent_at=ts,
+            eta_at=eta_at,
+            status="in_flight",
+        )
+    return eta_at
+
+
+def _resolve_unconfirmed_catapult_send(
+    page,
+    plan: CatapultPlan,
+    result: dict[str, Any],
+    reason: str,
+    *,
+    store,
+    server: str | None,
+    ts: float,
+    duration,
+) -> dict[str, Any]:
+    """Decide an unconfirmed catapult confirm click from the rally-point movements.
+
+    Sent -> record the mission so the target is busy and never re-sent. Not sent -> report
+    the error so a later cycle may retry. Unreadable -> hold the target with an in-flight
+    mission rather than risk a duplicate wave.
+    """
+    sent = outgoing_catapult_attack_to(
+        page, plan.source_village_id, plan.target_x, plan.target_y, server=server
+    )
+    if sent is False:
+        result["error"] = reason
+        result["movements_read"] = True
+        return result
+    result["ok"] = True
+    result["sent"] = True
+    result["verified_movements"] = bool(sent)
+    if sent is None:
+        result["movement_check"] = "unreadable_hold"
+    result["eta_at"] = _record_catapult_mission_sent(store, server, plan, ts, duration)
+    print(
+        f"dead_farm: catapult {reason} but "
+        + (
+            f"attack to {plan.target_x}|{plan.target_y} is on the way; counted as sent"
+            if sent
+            else f"movements unreadable for {plan.target_x}|{plan.target_y}; held as sent to avoid a duplicate"
+        ),
+        flush=True,
+    )
+    return result
+
+
 def parse_catapult_report_html(html: str) -> list[CatapultReportOutcome]:
     """Parse catapult damage/destruction lines from a Travian battle report HTML/text."""
     text = re.sub(r"<[^>]+>", " ", html or "")
     text = re.sub(r"\s+", " ", text).strip()
     outcomes: list[CatapultReportOutcome] = []
     seen_types: set[str] = set()
+    # "Palace was the selected target, but there is no such building in the target village.
+    # Random target selected." (ZH: "皇宮爲選定目標，但目標村莊目前沒有這種建築物。已選擇隨機目標。")
+    # means the chosen building is already gone: record it as level 0 so it is not re-targeted.
+    for btype, bre in _BLDG_RE.items():
+        if re.search(
+            rf"{bre}\s*(?:為|为|爲|was)?\s*(?:選定目標|选定目标|the\s+selected\s+target)[^。.]{{0,12}}[，,]?\s*"
+            rf"(?:但|but)[^。.]{{0,40}}(?:沒有這種建築|没有这种建筑|沒有這個建築|没有这个建筑|no\s+such\s+building)",
+            text,
+            re.IGNORECASE,
+        ):
+            outcomes.append(
+                CatapultReportOutcome(building_type=btype, old_level=None, new_level=0, destroyed=True)
+            )
+            seen_types.add(btype)
     for btype in ("residence", "palace", "command_center"):
+        if btype in seen_types:
+            continue
         matched = False
         for pat in _CATA_DAMAGED_PATTERNS[btype]:
             m = pat.search(text)
