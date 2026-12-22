@@ -3878,7 +3878,7 @@ def run_dead_farm_cycle(
                         _extra_vids.add(_svid)
             if _extra_vids and page is not None:
                 try:
-                    from travian.modules.patrol import _home_troops as _m_home_troops, _open_send_form as _m_open_form
+                    from travian.modules.patrol import _home_troops as _m_home_troops, learn_village as _m_open_form
                     from travian.modules.farm_rules import (
                         dead_farm_surplus_budget as _m_surplus_fn,
                         speed_inputs as _m_speed_inputs,

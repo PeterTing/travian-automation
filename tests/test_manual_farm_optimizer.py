@@ -77,7 +77,7 @@ class GuardTests(unittest.TestCase):
     def test_asi_by_alliance_id_is_deactivated(self):
         p = plan([flist(1, "next target")], [slot(1, 1, 126, -92, "t1", 3)],
                  snapshot_by_coord={(126, -92): {"alliance_id": 19, "player_id": 5}})
-        self.assertEqual([(a.action, a.reason) for a in p.actions], [("deactivate", "own_alliance_asi")])
+        self.assertEqual([(a.action, a.reason) for a in p.actions], [("delete", "own_alliance_asi")])
 
     def test_asi_by_name_and_own_player_are_deactivated(self):
         p = plan([flist(1, "dead")],
@@ -89,7 +89,7 @@ class GuardTests(unittest.TestCase):
         p = plan([flist(1, "dead")], [slot(1, 1, 1, 1, "t1", 50, haul=5, bmax=2500)],
                  snapshot_by_coord={(1, 1): {"alliance_id": 19}})
         self.assertEqual(len(p.actions), 1)
-        self.assertEqual(p.actions[0].action, "deactivate")
+        self.assertEqual(p.actions[0].action, "delete")
 
     def test_koala_is_not_treated_as_own_alliance(self):
         p = plan([flist(1, "dead")], [slot(1, 1, 108, 90, "t5", 5, haul=300, bmax=500)],
@@ -167,16 +167,19 @@ class DedupeTests(unittest.TestCase):
         dups = [a for a in p.actions if a.reason == "cross_list_duplicate"]
         self.assertEqual(len(dups), 1)
         self.assertEqual(dups[0].list_id, 1181)
-        self.assertEqual(dups[0].action, "deactivate")
+        self.assertEqual(dups[0].action, "delete")
 
-    def test_same_list_or_inactive_copy_is_not_duplicate(self):
+    def test_inactive_duplicate_keeps_higher_efficiency_and_deletes_loser(self):
         lists = [flist(1181, "dead", vid=18268), flist(1743, "dead", vid=16572)]
         slots = [
-            slot(1181, 1, 118, 103, "t4", 2, dist=30.0, haul=20, bmax=150),
-            slot(1743, 2, 118, 103, "t5", 1, dist=12.0, active=False, haul=20, bmax=100),
+            slot(1181, 1, 118, 103, "t4", 2, dist=30.0, vid=18268, haul=20, bmax=150),
+            slot(1743, 2, 118, 103, "t5", 1, dist=12.0, vid=16572, active=False, haul=20, bmax=100),
         ]
         p = plan(lists, slots)
-        self.assertFalse(any(a.reason == "cross_list_duplicate" for a in p.actions))
+        dups = [a for a in p.actions if a.reason == "cross_list_duplicate"]
+        self.assertEqual(len(dups), 1)
+        self.assertEqual(dups[0].list_id, 1181)
+        self.assertEqual(dups[0].action, "delete")
 
     def test_oasis_rows_do_not_create_duplicates(self):
         lists = [flist(1, "oasis-1"), flist(2, "dead")]
