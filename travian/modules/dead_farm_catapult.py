@@ -14,6 +14,7 @@ Hard safety invariants:
 
 from __future__ import annotations
 
+import html
 import math
 import re
 import time
@@ -72,29 +73,28 @@ _BLDG_RE: dict[str, str] = {
     "palace": r"(?:皇[宮宫]|Palace)",
     "command_center": r"(?:指[揮挥]中心|Command\s*Center)",
 }
-_CATA_DESTROYED_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
-    btype: (
-        re.compile(
-            rf"{bre}[^。\n]{{0,30}}(?:(?:已(?:經|经)?)?(?:被)?(?:完全)?(?:摧[毀毁]|破[壞坏]|拆[除毀毁])|(?:was\s+)?(?:completely\s+)?destroyed)",
-            re.IGNORECASE,
-        ),
-    )
-    for btype, bre in _BLDG_RE.items()
-}
-_CATA_DAMAGED_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
-    btype: (
-        re.compile(
-            rf"{bre}[^0-9\n]{{0,30}}(?:[從从]|from)\s*(?:[等][級级]|level|lv\.?)?\s*(\d+)\s*[級级]?\s*(?:降[到至為为]|[損损][毀毁][到至]|to)\s*(?:[等][級级]|level|lv\.?)?\s*(\d+)",
-            re.IGNORECASE,
-        ),
-        re.compile(
-            rf"{bre}\s*(?:[等][級级]|level|lv\.?)?\s*(\d+)\s*[級级]?\s*(?:降[到至為为]|->|→|to)\s*(?:[等][級级]|level|lv\.?)?\s*(\d+)",
-            re.IGNORECASE,
-        ),
-    )
-    for btype, bre in _BLDG_RE.items()
-}
-
+# Building outcome lines are parsed per building from the report's "資訊" (info) lines, so every
+# hit on the same building in one report is seen and collapsed to the final level.
+_CATA_LEVEL = r"(?:[等][級级]|level|lv\.?)?"
+_CATA_DAMAGED_RE = re.compile(
+    rf"(?:遭(?:到|受)?[損损][壞坏]|[損损][毀毁]|[Dd]amaged)[^0-9]{{0,20}}?"
+    rf"(?:[由從从]|from)\s*{_CATA_LEVEL}\s*(\d+)\s*[級级]?\s*"
+    rf"(?:降\s*[到至為为]|[到至為为]|to|->|→)\s*{_CATA_LEVEL}\s*(\d+)",
+    re.IGNORECASE,
+)
+_CATA_LEVEL_CHANGE_RE = re.compile(
+    rf"(?:[從从]|from)\s*{_CATA_LEVEL}\s*(\d+)\s*[級级]?\s*"
+    rf"(?:降\s*[到至為为]|[到至為为]|to|->|→)\s*{_CATA_LEVEL}\s*(\d+)"
+    rf"|{_CATA_LEVEL}\s*(\d+)\s*[級级]?\s*(?:降\s*[到至為为]|->|→)\s*{_CATA_LEVEL}\s*(\d+)",
+    re.IGNORECASE,
+)
+_CATA_DESTROYED_RE = re.compile(
+    r"(?:摧[毀毁]|破[壞坏]|拆[除毀毁]|destroyed|demolished)", re.IGNORECASE
+)
+_CATA_NEGATED_RE = re.compile(
+    r"(?:未[被受]?|沒有?被?|没有?被?|不(?:會|会)?被|not|no)\s*$", re.IGNORECASE
+)
+_CATA_LEVEL_BEFORE_RE = re.compile(rf"{_CATA_LEVEL}\s*(\d+)\s*[級级]?\s*$", re.IGNORECASE)
 
 @dataclass(frozen=True)
 class CatapultPlan:
@@ -829,12 +829,67 @@ def _resolve_unconfirmed_catapult_send(
     return result
 
 
+def _catapult_report_info_lines(report_html: str) -> list[str]:
+    """Return the report's info lines (one per building outcome); fall back to the whole text."""
+    raw = report_html or ""
+    cell = re.search(r"<th>\s*(?:資訊|资讯|Information|Info)\s*</th>\s*<td[^>]*>(.*?)</td>", raw, re.S | re.I)
+    chunks: list[str] = []
+    if cell:
+        chunks = re.findall(r"<div[^>]*>(.*?)</div>", cell.group(1), re.S | re.I) or [cell.group(1)]
+    if not chunks:
+        # Plain text / snippet: split into one segment per building mention so that each
+        # outcome ("... 由等級 5 至 3 行宮等级 3被摧毁") is classified on its own.
+        chunks = [raw]
+    lines: list[str] = []
+    for c in chunks:
+        t = html.unescape(re.sub(r"<[^>]+>", " ", c))
+        t = re.sub(r"\s+", " ", t).strip()
+        if not t:
+            continue
+        if cell:
+            lines.append(t)
+            continue
+        starts = sorted(
+            m.start()
+            for bre in _BLDG_RE.values()
+            for m in re.finditer(bre, t, re.IGNORECASE)
+        )
+        if len(starts) <= 1:
+            lines.append(t)
+            continue
+        bounds = [0] + starts[1:] + [len(t)]
+        lines.extend(seg.strip() for seg in (t[a:b] for a, b in zip(bounds, bounds[1:])) if seg.strip())
+    return lines
+
+
+def _catapult_line_building(line: str) -> str | None:
+    for btype, bre in _BLDG_RE.items():
+        if re.search(bre, line, re.IGNORECASE):
+            return btype
+    return None
+
+
+def _catapult_line_destroyed(line: str) -> tuple[bool, int | None]:
+    """(destroyed, level_before) for a line; negated phrases like "未被破壞" are not destruction."""
+    for m in _CATA_DESTROYED_RE.finditer(line):
+        before = line[: m.start()]
+        if _CATA_NEGATED_RE.search(before):
+            continue
+        lvl = _CATA_LEVEL_BEFORE_RE.search(before)
+        return True, (int(lvl.group(1)) if lvl else None)
+    return False, None
+
+
 def parse_catapult_report_html(html: str) -> list[CatapultReportOutcome]:
-    """Parse catapult damage/destruction lines from a Travian battle report HTML/text."""
-    text = re.sub(r"<[^>]+>", " ", html or "")
-    text = re.sub(r"\s+", " ", text).strip()
-    outcomes: list[CatapultReportOutcome] = []
-    seen_types: set[str] = set()
+    """Parse catapult damage/destruction outcomes from a Travian battle report HTML/text.
+
+    Every info line is classified per building, and all hits on the same building in one report
+    are collapsed to the final result: old_level = highest level seen before a hit,
+    new_level = lowest level after a hit (0 when the building was destroyed).
+    """
+    lines = _catapult_report_info_lines(html)
+    text = " ".join(lines)
+    absent: set[str] = set()
     # "Palace was the selected target, but there is no such building in the target village.
     # Random target selected." (ZH: "皇宮爲選定目標，但目標村莊目前沒有這種建築物。已選擇隨機目標。")
     # means the chosen building is already gone: record it as level 0 so it is not re-targeted.
@@ -845,44 +900,49 @@ def parse_catapult_report_html(html: str) -> list[CatapultReportOutcome]:
             text,
             re.IGNORECASE,
         ):
-            outcomes.append(
-                CatapultReportOutcome(building_type=btype, old_level=None, new_level=0, destroyed=True)
-            )
-            seen_types.add(btype)
+            absent.add(btype)
+
+    olds: dict[str, list[int]] = {}
+    news: dict[str, list[int]] = {}
+    destroyed: set[str] = set()
+    for line in lines:
+        btype = _catapult_line_building(line)
+        if not btype:
+            continue
+        dmg = _CATA_DAMAGED_RE.search(line) or _CATA_LEVEL_CHANGE_RE.search(line)
+        if dmg:
+            g = [x for x in dmg.groups() if x is not None]
+            if len(g) >= 2:
+                olds.setdefault(btype, []).append(int(g[0]))
+                news.setdefault(btype, []).append(int(g[1]))
+                if int(g[1]) == 0:
+                    destroyed.add(btype)
+        is_destroyed, lvl = _catapult_line_destroyed(line)
+        if is_destroyed:
+            destroyed.add(btype)
+            if lvl is not None and not dmg:
+                olds.setdefault(btype, []).append(lvl)
+
+    outcomes: list[CatapultReportOutcome] = []
     for btype in ("residence", "palace", "command_center"):
-        if btype in seen_types:
-            continue
-        matched = False
-        for pat in _CATA_DAMAGED_PATTERNS[btype]:
-            m = pat.search(text)
-            if m:
-                old_lvl = int(m.group(1))
-                new_lvl = int(m.group(2))
-                outcomes.append(
-                    CatapultReportOutcome(
-                        building_type=btype,
-                        old_level=old_lvl,
-                        new_level=new_lvl,
-                        destroyed=(new_lvl == 0),
-                    )
+        if btype in absent or btype in destroyed:
+            outcomes.append(
+                CatapultReportOutcome(
+                    building_type=btype,
+                    old_level=max(olds[btype]) if olds.get(btype) else None,
+                    new_level=0,
+                    destroyed=True,
                 )
-                seen_types.add(btype)
-                matched = True
-                break
-        if matched:
-            continue
-        for pat in _CATA_DESTROYED_PATTERNS[btype]:
-            if pat.search(text):
-                outcomes.append(
-                    CatapultReportOutcome(
-                        building_type=btype,
-                        old_level=None,
-                        new_level=0,
-                        destroyed=True,
-                    )
+            )
+        elif news.get(btype):
+            outcomes.append(
+                CatapultReportOutcome(
+                    building_type=btype,
+                    old_level=max(olds[btype]),
+                    new_level=min(news[btype]),
+                    destroyed=False,
                 )
-                seen_types.add(btype)
-                break
+            )
     return outcomes
 
 
