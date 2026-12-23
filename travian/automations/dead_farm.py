@@ -2670,12 +2670,33 @@ def run_dead_farm_cycle(
     except Exception as _ms_exc:
         print(f"dead_farm: manual sword enrollment skipped {type(_ms_exc).__name__}: {_ms_exc}", flush=True)
 
+    # Peter 2026-12-23: observation lists are scouted periodically (defense + resources) through the
+    # same scout queue; the decision after the reports is made here too. Observation rows are still
+    # never raided by the observation list.
+    observation_coords: set[tuple[int, int]] = set()
+    try:
+        from travian.modules.observation_scout import run_observation_scouts
+        _obs = run_observation_scouts(
+            db, server, live_farm_lists or [], live_slots or [], now=ts,
+            own_alliance_ids=own_alliance_ids, own_player_ids=own_player_ids,
+            locked_player_ids=_scout_locked_pids,
+        )
+        observation_coords = set(_obs.get("coords") or set())
+        if _obs.get("enrolled") or _obs.get("queued") or _obs.get("decisions"):
+            print(
+                f"dead_farm: observation scout enrolled={_obs.get('enrolled')} queued={_obs.get('queued')} "
+                f"decisions={_obs.get('decisions')} skipped={_obs.get('skipped', [])[:6]}",
+                flush=True,
+            )
+    except Exception as _obs_exc:
+        print(f"dead_farm: observation scout skipped {type(_obs_exc).__name__}: {_obs_exc}", flush=True)
+
     scout_actions = plan_next_scouts(
         db,
         server,
         now=ts,
         limit=40,
-        excluded_coords=all_existing_coords - manual_sword_coords,
+        excluded_coords=all_existing_coords - manual_sword_coords - observation_coords,
         excluded_alliances=excl_alliances,
         excluded_players=excl_players,
         locked_player_ids=_scout_locked_pids,
@@ -4188,6 +4209,17 @@ def run_dead_farm_cycle(
         for vid, splan in sync_plans.items():
             rest_actions = [a for a in splan.actions if a.action not in ("deactivate", "delete")]
             rest_actions.sort(key=lambda a: (_action_prio.get(str(a.action), 5), int(a.village_id)))
+            try:
+                _here = (effective_slots_by_village or {}).get(vid, {}) or {}
+                _off = [
+                    f"{a.action}:{a.from_list}->{a.to_list} {a.x}|{a.y} {a.unit}{a.troops} active={a.active} {a.reason}"
+                    for a in rest_actions
+                    if (_here.get(int(a.village_id)) or {}).get("active") is False
+                ]
+                if _off:
+                    print(f"dead_farm: sync plan for inactive rows village={vid}: " + "; ".join(_off[:30]), flush=True)
+            except Exception as _off_exc:
+                print(f"dead_farm: inactive plan log failed {_off_exc}", flush=True)
             if player_locked_coords:
                 from travian.modules.dead_farm_player_pause import filter_locked_sync_actions
 

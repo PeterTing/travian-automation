@@ -1242,7 +1242,54 @@ def build_manual_optimization_plan(
             x, y = int(sl["x"]), int(sl["y"])
             vbud = rem_budget.get(svid) or {}
             if not all(int(vbud.get(u, 0)) >= cnt for u, cnt in req_map.items()):
-                continue
+                # An inactive green row can keep an oversized wave from an earlier loss
+                # (live dead-h@07-1C 16|101 t6=90, latest haul 29). Downsizing only touches
+                # active rows, so the oversized count never shrinks and the row stays off
+                # while the village surplus could staff a correctly sized wave.
+                if reason != "surplus_reopen" or len(req_map) != 1:
+                    continue
+                u_only, cur_cnt = next(iter(req_map.items()))
+                avail = int(vbud.get(u_only, 0))
+                tribe_r = int(tribes.get(svid) or 0)
+                stats_r = get_unit_stats(tribe_r, u_only) if tribe_r else None
+                carry_r = int((stats_r or {}).get("carry") or 0)
+                if avail <= 0 or carry_r <= 0:
+                    continue
+                snap_r = snaps.get((x, y)) or {}
+                tgt_r = targets.get((x, y)) or {}
+                n_min_r = _zero_loss_floor(
+                    attacker_tribe=tribe_r,
+                    unit=u_only,
+                    defender_tribe=int(tgt_r.get("tribe_id") or snap_r.get("tribe_id") or 1),
+                    wall_level=int(tgt_r.get("wall_level") or 0),
+                    residence_level=max(
+                        int(tgt_r.get("residence_level") or 0),
+                        int(tgt_r.get("palace_level") or 0),
+                        int(tgt_r.get("command_center_level") or 0),
+                    ),
+                    attacker_pop=float(sum(float(v or 0.0) for v in vpops.values()) or 500.0),
+                    defender_pop=float(tgt_r.get("population") or snap_r.get("population") or 50.0),
+                )
+                haul_r = _extract_last_raid_haul(sl)
+                sized = max(n_min_r, int(math.ceil(max(1.0, float(haul_r or 0)) / carry_r * 1.25)))
+                sized = min(sized, cur_cnt, avail)
+                if sized < n_min_r or sized >= cur_cnt:
+                    continue
+                actions.append(ManualSlotAction(
+                    action="update_troops",
+                    list_id=lid,
+                    list_name=lname,
+                    village_id=svid,
+                    slot_id=sid,
+                    x=x,
+                    y=y,
+                    unit=u_only,
+                    from_troops=cur_cnt,
+                    to_troops=sized,
+                    reason="surplus_reopen_downsize",
+                    detail=f"cur={cur_cnt} sized={sized} n_min={n_min_r} budget={avail} last_haul={haul_r}",
+                ))
+                req_map = {u_only: sized}
             for u, cnt in req_map.items():
                 vbud[u] = max(0, int(vbud.get(u, 0)) - cnt)
             single = len(req_map) == 1
@@ -1294,7 +1341,7 @@ def build_manual_optimization_plan(
             return (p, -a.from_troops, a.list_id, f"{a.x}|{a.y}")
         if a.action == "delete":
             return (3, 0, a.list_id, f"{a.x}|{a.y}")
-        if a.action == "update_troops" and a.reason in ("restore_inactive_below_n_min", "post_clear_upsize_nmin"):
+        if a.action == "update_troops" and a.reason in ("restore_inactive_below_n_min", "post_clear_upsize_nmin", "surplus_reopen_downsize"):
             return (4, 0, a.list_id, f"{a.x}|{a.y}")
         if a.action == "activate":
             p = 0 if a.reason == "cleared_sword_reopen" else 1

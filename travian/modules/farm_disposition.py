@@ -173,6 +173,8 @@ def load_context(db_path: Path | str, server: str, own_village_ids=()) -> dict[s
                 (server,),
             ):
                 ctx["targets"][int(r["village_id"])] = dict(r)
+            ctx["targets_by_xy"] = {(int(r["x"]), int(r["y"])): ctx["targets"].get(int(r["village_id"]))
+                                    for r in conn.execute("SELECT village_id, x, y FROM dead_farm_targets WHERE server = ?", (server,))}
         except sqlite3.Error:
             pass
         try:
@@ -347,6 +349,15 @@ def classify_rows(
 
         # --- inactive rows ---------------------------------------------------
         if lid in obs_lists:
+            _tg = ctx["targets"].get(tvid) if tvid else None
+            if _tg is None:
+                _tg = ctx.get("targets_by_xy", {}).get((int(sl["x"]), int(sl["y"])))
+            if _tg is not None and str(_tg.get("fail_reason") or "").startswith("observation_restart_ready"):
+                # Periodic observation scout: cranny is not above the warehouse and residence/palace/CC
+                # are gone (none, or demolished), so put the target back on a normal dead-farm list.
+                decisions.append({**d, "disposition": "restore", "reason": "observation_scout_restart",
+                                  "detail": f"scout decision {str(_tg.get('fail_reason'))[:60]}"})
+                continue
             haul_now = _latest_haul(sl)
             if haul_now is not None and haul_now > 0 and _sword(sl) not in ("red", "yellow"):
                 # Latest wave brought loot: the target is productive again, so it must not sit in
@@ -718,11 +729,22 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
             if running_attacks(obs_row):
                 continue
             if _delete(page, d["list_id"], d["slot_id"]):
-                summary["moved"].append(f"{_label(d)} 觀察#{d['list_id']} -> {originals[0].get('list_id')} (latest haul>0)")
+                summary["moved"].append(f"{_label(d)} 觀察#{d['list_id']} -> {originals[0].get('list_id')} ({'scout restart' if d.get('reason') == 'observation_scout_restart' else 'latest haul>0'})")
                 actions += 1
                 mutated = True
-                print(f"farm disposition restored {_label(d)} from 觀察#{d['list_id']} reason=observation_restored_haul "
+                print(f"farm disposition restored {_label(d)} from 觀察#{d['list_id']} reason={d.get('reason')} "
                       f"{d.get('detail') or ''}", flush=True)
+                if d.get("reason") == "observation_scout_restart":
+                    # Consume the scout decision so a later return to observation needs a fresh scout.
+                    try:
+                        with _conn(db_path) as conn:
+                            conn.execute(
+                                "UPDATE dead_farm_targets SET fail_reason = ? WHERE server = ? AND x = ? AND y = ? "
+                                "AND fail_reason LIKE 'observation_restart_ready%'",
+                                (f"observation_restarted:{time.time():.0f}", server, int(d["x"]), int(d["y"])),
+                            )
+                    except sqlite3.Error as exc:
+                        summary["errors"].append(f"restore_clear_marker:{_label(d)}:{exc}"[:200])
                 cur_lists, cur_slots = _read_lists(page)
             else:
                 summary["errors"].append(f"restore_delete_observation:{_label(d)}")

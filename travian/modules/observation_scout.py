@@ -1,0 +1,243 @@
+"""Periodic scouting and restart decisions for targets parked on 「觀察」 lists.
+
+Peter 2026-12-23: observation lists are scouted periodically; after the scout report the bot
+decides whether to demolish residence/palace/command center and restart the target on a normal
+dead-farm list. If the cranny capacity is greater than the warehouse capacity, the target is
+left on observation.
+
+This module reuses the dead-farm scout state machine (scout_def_queued -> scout_res_queued) and
+the catapult planner. It never sends raids itself; the observation list never sends.
+"""
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+from travian.presets.roi import CAP
+
+OBSERVATION_SCOUT_INTERVAL_HOURS = 24.0
+OBS_RESTART = "observation_restart_ready"
+OBS_CRANNY = "observation_cranny_gt_warehouse"
+OBS_PREFIX = "observation_"
+
+QUEUED = {"scout_def_queued", "scout_res_queued"}
+
+
+def warehouse_lower_bound(res: dict[str, Any]) -> int:
+    """Smallest warehouse capacity consistent with the scouted stock (min warehouse level 0 = 800)."""
+    stock = max(int(res.get("wood") or 0), int(res.get("clay") or 0), int(res.get("iron") or 0), 800)
+    for cap in CAP:
+        if cap >= stock:
+            return int(cap)
+    return int(stock)
+
+
+def cranny_exceeds_warehouse(res: dict[str, Any] | None, *, ever_hauled: bool) -> tuple[bool, str]:
+    """(skip, detail). Cranny capacity comes from the resource scout; warehouse capacity is not
+    reported, so it is bounded below by max(800, largest scouted wood/clay/iron stock)."""
+    if not res or res.get("cranny") is None:
+        return False, "cranny_unknown"
+    cranny = int(res["cranny"])
+    lb = warehouse_lower_bound(res)
+    if cranny <= lb:
+        return False, f"cranny={cranny}<=warehouse_lb={lb}"
+    if ever_hauled:
+        return False, f"cranny={cranny}>warehouse_lb={lb} but past raid hauled>0"
+    return True, f"cranny={cranny}>warehouse_lb={lb} no past haul"
+
+
+def _resources(t: dict) -> dict[str, Any] | None:
+    raw = t.get("resources_json")
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _defense_left(t: dict) -> int:
+    return max(int(t.get("residence_level") or 0), int(t.get("palace_level") or 0),
+               int(t.get("command_center_level") or 0))
+
+
+def _is_protected_alliance(t: dict) -> str | None:
+    name = str(t.get("alliance_name") or "").strip().upper()
+    aid = t.get("alliance_id")
+    if name == "ASI" or (aid is not None and int(aid) == 19):
+        return "ASI"
+    if name == "KOALA" or (aid is not None and int(aid) == 29):
+        return "KOALA"
+    return None
+
+
+def _ever_hauled(conn, server: str, vid: int) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM raid_history WHERE server = ? AND village_id = ? AND haul_total > 0 LIMIT 1",
+        (server, vid),
+    ).fetchone()
+    return row is not None
+
+
+def _latest_resource_scout_at(conn, server: str, vid: int) -> float:
+    row = conn.execute(
+        "SELECT MAX(created_at) FROM scout_reports WHERE server = ? AND village_id = ? AND scout_type = 'resources'",
+        (server, vid),
+    ).fetchone()
+    return float(row[0] or 0.0) if row else 0.0
+
+
+def observation_rows(lists: list[dict], slots: list[dict]) -> list[dict]:
+    obs = {int(fl["id"]) for fl in lists or []
+           if fl.get("id") is not None and str(fl.get("name") or "").strip() == "觀察"}
+    return [sl for sl in slots or [] if sl.get("list_id") is not None and int(sl["list_id"]) in obs
+            and sl.get("x") is not None and sl.get("y") is not None]
+
+
+def run_observation_scouts(db, server: str, lists: list[dict], slots: list[dict], *,
+                           now: float | None = None,
+                           interval_hours: float = OBSERVATION_SCOUT_INTERVAL_HOURS,
+                           own_alliance_ids: set[int] | None = None,
+                           own_player_ids: set[int] | None = None,
+                           locked_player_ids: set[int] | None = None) -> dict[str, Any]:
+    """Enroll observation targets into the scout queue when due, and decide after fresh intel."""
+    from travian.modules.dead_farm_map import DeadFarmCandidate
+
+    ts = time.time() if now is None else float(now)
+    own_aids = {int(a) for a in (own_alliance_ids or ())}
+    own_pids = {int(p) for p in (own_player_ids or ())}
+    locked = {int(p) for p in (locked_player_ids or ())}
+    out: dict[str, Any] = {"coords": set(), "enrolled": [], "queued": [], "decisions": {}, "skipped": []}
+    rows = observation_rows(lists, slots)
+    if not rows:
+        return out
+
+    with db._connect() as conn:
+        latest = conn.execute("SELECT MAX(snapshot_date) FROM village_snapshots WHERE server = ?",
+                              (server,)).fetchone()[0]
+        snaps = {}
+        if latest:
+            for r in conn.execute(
+                "SELECT village_id, x, y, tribe_id, village_name, player_id, player_name, alliance_id, "
+                "alliance_name, population FROM village_snapshots WHERE server = ? AND snapshot_date = ?",
+                (server, latest),
+            ):
+                snaps[(int(r["x"]), int(r["y"]))] = dict(r)
+
+    seen: set[tuple[int, int]] = set()
+    for sl in rows:
+        xy = (int(sl["x"]), int(sl["y"]))
+        if xy in seen:
+            continue
+        seen.add(xy)
+        snap = snaps.get(xy)
+        if not snap:
+            out["skipped"].append(f"{xy[0]}|{xy[1]}:no_snapshot")
+            continue
+        vid = int(snap["village_id"])
+        aid = snap.get("alliance_id")
+        pid = snap.get("player_id")
+        aname = str(snap.get("alliance_name") or "").strip().upper()
+        if (aid is not None and int(aid) in own_aids) or aname == "ASI" or (pid is not None and int(pid) in own_pids):
+            out["skipped"].append(f"{xy[0]}|{xy[1]}:own_alliance_ASI")
+            continue
+        if pid is not None and int(pid) in locked:
+            out["skipped"].append(f"{xy[0]}|{xy[1]}:player_locked")
+            continue
+        out["coords"].add(xy)
+        t = db.get_target(server, vid)
+        if t is None:
+            db.upsert_candidate(server, DeadFarmCandidate(
+                village_id=vid, x=xy[0], y=xy[1], tribe_id=int(snap.get("tribe_id") or 5),
+                village_name=str(snap.get("village_name") or ""),
+                player_id=int(pid) if pid is not None else None,
+                player_name=str(snap.get("player_name") or ""),
+                alliance_id=int(aid) if aid is not None else None,
+                alliance_name=str(snap.get("alliance_name") or ""),
+                population=int(snap.get("population") or 0), inactive_days=0, distance=0.0,
+            ), pending_list_name="manual:觀察", now=ts)
+            db.update_target(server, vid, state="scout_def_queued", fail_reason="", next_scout_after=None,
+                             slot_active=0, updated_at=ts)
+            out["enrolled"].append(f"{xy[0]}|{xy[1]}")
+            continue
+        state = str(t.get("state") or "")
+        reason = str(t.get("fail_reason") or "")
+        if state in QUEUED:
+            continue
+        if state == "excluded":
+            continue
+        with db._connect() as conn:
+            res_at = _latest_resource_scout_at(conn, server, vid)
+            hauled = _ever_hauled(conn, server, vid)
+            if res_at <= 0 and _resources(t) and (_resources(t) or {}).get("cranny") is not None:
+                res_at = float(t.get("last_scout_at") or 0.0)
+
+        # Decide once a resource scout newer than the last decision exists.
+        decided_at = 0.0
+        if reason.startswith(OBS_PREFIX) and ":" in reason:
+            try:
+                decided_at = float(reason.rsplit(":", 1)[1])
+            except ValueError:
+                decided_at = 0.0
+        if res_at > 0 and res_at > decided_at:
+            res = _resources(t)
+            protected = _is_protected_alliance(t) or _is_protected_alliance(snap)
+            skip, detail = cranny_exceeds_warehouse(res, ever_hauled=hauled)
+            if skip:
+                db.update_target(server, vid, state="scout_failed_inactive",
+                                 fail_reason=f"{OBS_CRANNY}:{res_at:.0f}",
+                                 next_scout_after=ts + interval_hours * 3600.0, slot_active=0, updated_at=ts)
+                out["decisions"][f"{xy[0]}|{xy[1]}"] = f"leave:{detail}"
+                continue
+            if t.get("has_defenders") == 1:
+                db.update_target(server, vid, state="scout_failed_inactive",
+                                 fail_reason=f"observation_defenders:{res_at:.0f}",
+                                 next_scout_after=ts + interval_hours * 3600.0, slot_active=0, updated_at=ts)
+                out["decisions"][f"{xy[0]}|{xy[1]}"] = "leave:defenders"
+                continue
+            if _defense_left(t) > 0 and protected == "KOALA":
+                db.update_target(server, vid, state="scout_failed_inactive",
+                                 fail_reason=f"observation_koala_defense:{res_at:.0f}",
+                                 next_scout_after=ts + interval_hours * 3600.0, slot_active=0, updated_at=ts)
+                out["decisions"][f"{xy[0]}|{xy[1]}"] = "leave:koala_never_catapult"
+                continue
+            if _defense_left(t) > 0:
+                # Existing catapult planner demolishes residence/palace/command center; it skips any
+                # non-empty fail_reason and states outside scouted_ready/scout_res_queued/active.
+                db.update_target(server, vid, state="scouted_ready", fail_reason="", next_scout_after=None,
+                                 slot_active=0, updated_at=ts)
+                out["decisions"][f"{xy[0]}|{xy[1]}"] = f"catapult:defense={_defense_left(t)} {detail}"
+                continue
+            if all(t.get(c) is None for c in ("residence_level", "palace_level", "command_center_level")):
+                # No defense intel yet: get a defense scout before deciding.
+                db.update_target(server, vid, state="scout_def_queued", next_scout_after=None, updated_at=ts)
+                out["queued"].append(f"{xy[0]}|{xy[1]}:need_defense_intel")
+                continue
+            db.update_target(server, vid, fail_reason=f"{OBS_RESTART}:{res_at:.0f}", slot_active=0, updated_at=ts)
+            out["decisions"][f"{xy[0]}|{xy[1]}"] = f"restart:no_defense {detail}"
+            continue
+
+        # Waiting for catapult to finish: when the defense is gone, mark for restart.
+        if state == "scouted_ready" and not reason and _defense_left(t) == 0 and res_at > 0 \
+                and t.get("residence_level") is not None:
+            db.update_target(server, vid, fail_reason=f"{OBS_RESTART}:{res_at:.0f}", updated_at=ts)
+            out["decisions"][f"{xy[0]}|{xy[1]}"] = "restart:defense_cleared"
+            continue
+        if state == "scouted_ready" and not reason and _defense_left(t) > 0:
+            continue  # catapult pending
+
+        # Periodic rescout.
+        last = float(t.get("last_scout_at") or 0.0)
+        pending = t.get("next_scout_after")
+        if pending is not None and ts < float(pending) and not reason.startswith(OBS_RESTART):
+            continue
+        if reason.startswith(OBS_RESTART):
+            continue
+        if ts - last >= interval_hours * 3600.0 or (reason.startswith(OBS_PREFIX) and pending is not None
+                                                    and ts >= float(pending)):
+            db.update_target(server, vid, state="scout_def_queued",
+                             fail_reason=reason if reason.startswith("zero_haul_cranny") else "",
+                             next_scout_after=None, slot_active=0, updated_at=ts)
+            out["queued"].append(f"{xy[0]}|{xy[1]}")
+    return out
