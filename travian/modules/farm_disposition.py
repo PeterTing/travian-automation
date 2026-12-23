@@ -508,11 +508,20 @@ def _delete(page, lid: int, sid) -> bool:
     from travian.automations.dead_farm import _delete_slot_ui
     from travian.modules.farm_list import open_farm_lists
 
+    def still_present() -> bool:
+        # The UI helper reports success when the row leaves the DOM, but long lists only draw
+        # rows scrolled into view, so confirm against the page data of a freshly loaded page.
+        _, slots_now = _read_lists(page)
+        return any(_int(s.get("list_id")) == int(lid) and str(s.get("slot_id")) == str(sid) for s in slots_now)
+
     ok = _delete_slot_ui(page, int(lid), sid)
-    if not ok:
-        open_farm_lists(page, fresh=True)
-        ok = _delete_slot_ui(page, int(lid), sid)
-    return bool(ok)
+    if ok and not still_present():
+        return True
+    open_farm_lists(page, fresh=True)
+    if not still_present():
+        return True
+    ok = _delete_slot_ui(page, int(lid), sid)
+    return bool(ok) and not still_present()
 
 
 def _label(d: dict) -> str:
