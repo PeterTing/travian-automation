@@ -1198,6 +1198,71 @@ def start_due_farm_lists(
     return result
 
 
+
+def oasis_rows_with_unavailable_units(oasis_rows: list, owned: dict) -> list[tuple[dict, dict]]:
+    """Off oasis rows whose troops use a unit the village owns fewer of than the row needs.
+
+    Such a row can never fit the troop plan, so it stays off forever (live 00-1C: rows of
+    t1=3 / t3=2 while the village owns no t1 and one t3). Returns (slot, new_troops) where
+    new_troops moves the row onto the unit other oasis rows of this village use most and the
+    village owns enough of. Rows already using available units are not returned.
+    """
+    owned = {str(k): int(v or 0) for k, v in (owned or {}).items()}
+    usage: dict[str, int] = {}
+    for sl in oasis_rows:
+        for u, v in (sl.get("troops") or {}).items():
+            if int(v or 0) > 0 and str(u) not in ("t7", "t8", "t9", "t10"):
+                usage[str(u)] = usage.get(str(u), 0) + 1
+    out = []
+    for sl in oasis_rows:
+        if sl.get("active"):
+            continue
+        troops = {str(u): int(v or 0) for u, v in (sl.get("troops") or {}).items() if int(v or 0) > 0}
+        if not troops:
+            continue
+        if all(owned.get(u, 0) >= v for u, v in troops.items()):
+            continue
+        need = sum(troops.values())
+        own_ok = [u for u in troops if owned.get(u, 0) >= need]
+        cands = [u for u, n in usage.items() if owned.get(u, 0) >= need and u not in troops]
+        if not cands:
+            cands = [u for u in ("t6", "t5", "t3", "t2", "t1") if owned.get(u, 0) >= need and u not in troops]
+        if not cands:
+            continue
+        pick = max(cands, key=lambda u: (usage.get(u, 0), owned.get(u, 0), u))
+        out.append((sl, {pick: need}))
+    return out
+
+
+def _rewrite_unavailable_oasis_units(page, village_key, oasis_rows, owned) -> int:
+    todo = oasis_rows_with_unavailable_units(oasis_rows, owned)
+    if not todo:
+        return 0
+    from travian.modules.manual_farm_optimizer import _edit_manual_slot_troops_ui
+
+    changed = 0
+    for sl, new_troops in todo[:6]:
+        unit = next(iter(new_troops))
+        try:
+            ok, why = _edit_manual_slot_troops_ui(
+                page, int(sl["list_id"]), sl["slot_id"], unit=unit, troops=int(new_troops[unit]), troops_map=dict(new_troops)
+            )
+        except Exception as exc:
+            ok, why = False, type(exc).__name__
+        print(
+            f"farm oasis unit rewrite village={village_key} {sl.get('x')}|{sl.get('y')} "
+            f"{sl.get('troops')} -> {new_troops} ok={ok}{'' if ok else ' why=' + str(why)}",
+            flush=True,
+        )
+        if ok:
+            sl["troops"] = dict(new_troops)
+            changed += 1
+    if changed:
+        open_farm_lists(page, fresh=True)
+    return changed
+
+
+
 def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held) -> dict:
     last_sent = {str(key): float(value) for key, value in (last_sent or {}).items()}
 
@@ -1444,6 +1509,17 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             artifact=factor,
             ts_level=level,
         )
+        owned_now = {str(k): int(v or 0) for k, v in (home or {}).items()}
+        for slot in all_oasis_rows:
+            if slot.get("active"):
+                for unit, value in (slot.get("troops") or {}).items():
+                    owned_now[str(unit)] = owned_now.get(str(unit), 0) + int(value or 0) * max(1, int(slot.get("running") or 0))
+        for unit, value in (inflight or {}).items():
+            owned_now[str(unit)] = owned_now.get(str(unit), 0) + int(value or 0)
+        for unit, value in ((state.get("plan_total") or {}).get(village_key) or {}).items():
+            owned_now[str(unit)] = max(owned_now.get(str(unit), 0), int(value or 0))
+        if _rewrite_unavailable_oasis_units(page, village_key, all_oasis_rows, owned_now):
+            lane.yield_to_send()
         plan = plan_village(
             rows,
             tribe,

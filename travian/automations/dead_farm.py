@@ -1426,6 +1426,24 @@ def _slot_has_running_attacks(slot: dict | None) -> bool:
         return False
 
 
+def _latest_green_with_haul(sl: dict) -> bool:
+    from travian.modules.manual_farm_optimizer import _extract_last_raid_haul
+
+    icon = str(sl.get("icon") or sl.get("raid_class") or "").strip().lower()
+    if icon in ("2", "3", "yellow", "red"):
+        return False
+    if icon not in ("1", "green"):
+        return False
+    try:
+        haul = _extract_last_raid_haul(sl)
+    except Exception:
+        haul = sl.get("last_raid_haul")
+    try:
+        return haul is not None and float(haul) > 0
+    except (TypeError, ValueError):
+        return False
+
+
 def cleanup_managed_inactive_clutter(
     page,
     slots: list[dict],
@@ -1471,6 +1489,11 @@ def cleanup_managed_inactive_clutter(
             continue
         if _slot_has_running_attacks(sl):
             summary["skipped_running"] += 1
+            continue
+        if lname.lower() != waiting_low and _latest_green_with_haul(sl):
+            # Latest report green with loot: the row is productive and the sync re-opens it (or moves
+            # it to waiting if it does not fit). Never delete it as inactive clutter.
+            summary["skipped_green_haul"] = int(summary.get("skipped_green_haul", 0)) + 1
             continue
         x = int(sl["x"]) if sl.get("x") is not None else 0
         y = int(sl["y"]) if sl.get("y") is not None else 0
