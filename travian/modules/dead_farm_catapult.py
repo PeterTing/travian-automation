@@ -126,6 +126,11 @@ class CatapultReportOutcome:
     old_level: int | None
     new_level: int
     destroyed: bool
+    # The report says this building was the selected target but no longer existed, and the
+    # same report has no hit line on it: it was already gone before this wave (not demolished by it).
+    target_missing: bool = False
+    # Buildings hit by the random shot(s) after the selected target was missing, e.g. "山洞 2被摧毁".
+    random_hits: tuple[str, ...] = ()
 
 
 def _norm_alliance_id(target: dict) -> int | None:
@@ -465,7 +470,16 @@ def plan_catapult_demolitions(
 
 
 def _select_catapult_target_option(page, building_type: str, building_gid: int) -> bool:
-    """Select target building in Travian T4.6 confirm-page catapult dropdown(s)."""
+    """Select target building in Travian T4.6 confirm-page catapult dropdown(s).
+
+    Rally Point 20 shows two target dropdowns when >= 20 catapults are sent, and the
+    catapult strength is split evenly between them. Live 2026-12-23: every dropdown was set
+    to the Residence, so 23 catapults hit it as two half-strength shots; once the first shot
+    destroyed the Residence (lv10), the second shot found "no such building" and hit a random
+    building (65|116 山洞 lv2, 16|101 農場 lv7). Only the first dropdown gets the building;
+    every further dropdown (catapultTarget2, default empty) is left empty so all catapults
+    hit the one chosen building.
+    """
     selects = page.locator(
         'select[name*="catapultTarget"], select[name="kata"], select[name$="[kata]"]'
     )
@@ -477,6 +491,19 @@ def _select_catapult_target_option(page, building_type: str, building_gid: int) 
     selected_any = False
     for idx in range(count):
         sel = selects.nth(idx)
+        name = str(sel.get_attribute("name") or "")
+        is_extra = idx > 0 or bool(re.search(r"catapultTarget(?:[2-9]|\d{2,})(?!\d)", name))
+        if is_extra:
+            sel.evaluate(
+                """(el) => {
+                    const opts = Array.from(el.options || []);
+                    const empty = opts.find(o => String(o.value).trim() === "");
+                    el.value = empty ? empty.value : "";
+                    if (empty) el.selectedIndex = opts.indexOf(empty);
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                }"""
+            )
+            continue
         chosen = sel.evaluate(
             """(el, args) => {
                 const { gid, labels } = args;
@@ -926,6 +953,18 @@ def parse_catapult_report_html(html: str) -> list[CatapultReportOutcome]:
             if lvl is not None and not dmg:
                 olds.setdefault(btype, []).append(lvl)
 
+    # Random-shot results: info lines after a "selected target ... no such building" line that
+    # are not themselves "no such building" lines (e.g. "山洞等级 2被摧毁", "農場等级 7被摧毁").
+    _absent_line_re = re.compile(
+        r"(?:沒有這種建築|没有这种建筑|沒有這個建築|没有这个建筑|no\s+such\s+building)", re.IGNORECASE
+    )
+    random_hits: list[str] = []
+    absent_idx = [i for i, line in enumerate(lines) if _absent_line_re.search(line)]
+    if absent_idx:
+        for line in lines[absent_idx[0] + 1:]:
+            if not _absent_line_re.search(line):
+                random_hits.append(line)
+
     outcomes: list[CatapultReportOutcome] = []
     for btype in ("residence", "palace", "command_center"):
         if btype in absent or btype in destroyed:
@@ -935,6 +974,8 @@ def parse_catapult_report_html(html: str) -> list[CatapultReportOutcome]:
                     old_level=max(olds[btype]) if olds.get(btype) else None,
                     new_level=0,
                     destroyed=True,
+                    target_missing=btype in absent and btype not in destroyed,
+                    random_hits=tuple(random_hits) if btype in absent else (),
                 )
             )
         elif news.get(btype):
@@ -966,6 +1007,8 @@ def apply_catapult_report(
         if not col:
             continue
         store.update_target(server, target_village_id, **{col: int(oc.new_level)})
+        # Level 0 closes the mission as completed whether this wave demolished the building or it
+        # was already gone (T-48 behaviour); the note records which, plus any random-shot hits.
         status = "completed" if oc.new_level == 0 else "partial"
         store.complete_catapult_mission(
             server,
@@ -976,6 +1019,19 @@ def apply_catapult_report(
             report_id=report_id,
             now=ts,
         )
+        if oc.random_hits or oc.target_missing:
+            note = (
+                "target_missing_before_arrival" if oc.target_missing else "selected_target_destroyed_then_missing"
+            )
+            if oc.random_hits:
+                note += "; random_hit: " + " | ".join(oc.random_hits)
+            store.set_catapult_mission_note(
+                server,
+                target_village_id=target_village_id,
+                building_type=oc.building_type,
+                report_id=report_id,
+                note=note,
+            )
         updated[oc.building_type] = int(oc.new_level)
     return updated
 

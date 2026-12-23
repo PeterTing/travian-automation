@@ -1588,6 +1588,36 @@ class DeadFarmStore:
                 )
             return int(cur.rowcount)
 
+    def set_catapult_mission_note(
+        self,
+        server: str,
+        *,
+        target_village_id: int,
+        building_type: str,
+        report_id: str | None,
+        note: str,
+    ) -> int:
+        """Attach a note to the mission(s) of this target/building closed by this report."""
+        with self._connect() as conn:
+            if report_id:
+                cur = conn.execute(
+                    """
+                    UPDATE catapult_missions SET note = ?
+                    WHERE server = ? AND target_village_id = ? AND building_type = ? AND report_id = ?
+                    """,
+                    (str(note), server, int(target_village_id), str(building_type), str(report_id)),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE catapult_missions SET note = ?
+                    WHERE server = ? AND target_village_id = ? AND building_type = ?
+                      AND status IN ('completed', 'partial')
+                    """,
+                    (str(note), server, int(target_village_id), str(building_type)),
+                )
+            return int(cur.rowcount)
+
     def expire_past_eta_catapult_missions(
         self,
         server: str,
