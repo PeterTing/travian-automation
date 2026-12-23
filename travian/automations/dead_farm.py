@@ -1859,8 +1859,18 @@ def apply_tiered_sync_plan(
                     if upd_ok:
                         summary["updated"] = int(summary.get("updated", 0)) + 1
                         applied += 1
+                        # Editing troops never flips the row switch: an inactive row whose plan says
+                        # active must still be switched on after its troop count changed.
+                        if act.active and not meta.get("active"):
+                            if activate_slot(page, lid, sid):
+                                summary["activated"] = int(summary.get("activated", 0)) + 1
+                                meta["active"] = True
                     else:
                         summary["errors"].append(f"update:{act.to_list}:{act.x}|{act.y}:ui_returned_false")
+                        if act.active and not meta.get("active"):
+                            if activate_slot(page, lid, sid):
+                                summary["activated"] = int(summary.get("activated", 0)) + 1
+                                meta["active"] = True
                 elif not meta.get("active"):
                     if activate_slot(page, lid, sid):
                         summary["activated"] = int(summary.get("activated", 0)) + 1
@@ -3663,6 +3673,10 @@ def run_dead_farm_cycle(
             | (failed_by_raider.get(vid, set()) - excluded_vids)
             | (live_vids_here & excluded_vids)
             | live_active_vids
+            # Inactive rows already sitting on this village's auto-dead-* lists must be reconciled
+            # too: otherwise a row deactivated while its waves were in flight (deferred delete/move)
+            # and not re-allocated stays off on a tier list forever.
+            | live_vids_here
         )
         other_managed: set[tuple[int, int]] = set()
         for ovid, ocoords in managed_by_vid.items():
