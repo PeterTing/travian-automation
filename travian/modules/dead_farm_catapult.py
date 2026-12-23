@@ -45,16 +45,20 @@ BUILDING_GIDS: dict[str, int] = {
     "residence": 25,
     "palace": 26,
     "command_center": 44,
+    # Wall gid depends on tribe (31..33, 42, 43, ...); the dropdown is matched by label.
+    "wall": 31,
 }
 BUILDING_COLUMN: dict[str, str] = {
     "residence": "residence_level",
     "palace": "palace_level",
     "command_center": "command_center_level",
+    "wall": "wall_level",
 }
 BUILDING_LABELS: dict[str, tuple[str, ...]] = {
     "residence": ("行宮", "行宫", "Residence"),
     "palace": ("皇宮", "皇宫", "Palace"),
     "command_center": ("指揮中心", "指挥中心", "Command Center"),
+    "wall": ("城牆", "城墙", "Wall", "Palisade", "Earth Wall", "Makeshift Wall", "Stone Wall"),
 }
 
 ELIGIBLE_CATAPULT_STATES: frozenset[str] = frozenset({
@@ -72,6 +76,7 @@ _BLDG_RE: dict[str, str] = {
     "residence": r"(?:行[宮宫]|Residence)",
     "palace": r"(?:皇[宮宫]|Palace)",
     "command_center": r"(?:指[揮挥]中心|Command\s*Center)",
+    "wall": r"(?:城[牆墙]|Palisade|Earth\s*Wall|Makeshift\s*Wall|Stone\s*Wall|\bWall\b)",
 }
 # Building outcome lines are parsed per building from the report's "資訊" (info) lines, so every
 # hit on the same building in one report is seen and collapsed to the final level.
@@ -252,7 +257,8 @@ def is_alliance_catapult_allowed(
 def select_target_building(target: dict) -> tuple[str, int, int] | None:
     """Pick the highest-level Residence / Palace / Command Center (> 0) to demolish."""
     candidates: list[tuple[int, str, int]] = []
-    for btype in ("palace", "command_center", "residence"):
+    for btype in (("palace", "command_center", "residence", "wall") if target.get("_allow_wall")
+                  else ("palace", "command_center", "residence")):
         col = BUILDING_COLUMN[btype]
         raw = target.get(col)
         if raw is None:
@@ -265,6 +271,9 @@ def select_target_building(target: dict) -> tuple[str, int, int] | None:
             candidates.append((lvl, btype, BUILDING_GIDS[btype]))
     if not candidates:
         return None
+    # Residence / palace / command center first; the wall only once those are gone.
+    non_wall = [c for c in candidates if c[1] != "wall"]
+    candidates = non_wall or candidates
     candidates.sort(key=lambda item: item[0], reverse=True)
     lvl, btype, gid = candidates[0]
     return btype, gid, lvl
@@ -392,7 +401,8 @@ def plan_catapult_demolitions(
             continue
         if str(t.get("state") or "") not in ELIGIBLE_CATAPULT_STATES:
             continue
-        if str(t.get("fail_reason") or "").strip():
+        _fr = str(t.get("fail_reason") or "").strip()
+        if _fr and not (_fr == "observation_wall_target" and t.get("_allow_wall")):
             continue
         if not is_alliance_catapult_allowed(
             t,
@@ -506,10 +516,19 @@ def _select_catapult_target_option(page, building_type: str, building_gid: int) 
             continue
         chosen = sel.evaluate(
             """(el, args) => {
-                const { gid, labels } = args;
+                const { gid, labels, byLabelFirst } = args;
                 const opts = Array.from(el.options || []);
-                let match = opts.find(o => String(o.value).trim() === gid);
-                if (!match) {
+                const findByLabel = () => {
+                    for (const lbl of labels) {
+                        const low = lbl.toLowerCase();
+                        const m = opts.find(o => (o.textContent || '').toLowerCase().includes(low));
+                        if (m) return m;
+                    }
+                    return undefined;
+                };
+                // Wall gid differs per tribe, so a wall is matched by its label first.
+                let match = byLabelFirst ? findByLabel() : opts.find(o => String(o.value).trim() === gid);
+                if (!match && !byLabelFirst) {
                     for (const lbl of labels) {
                         const low = lbl.toLowerCase();
                         match = opts.find(o => (o.textContent || '').toLowerCase().includes(low));
@@ -521,7 +540,7 @@ def _select_catapult_target_option(page, building_type: str, building_gid: int) 
                 el.dispatchEvent(new Event('change', { bubbles: true }));
                 return match.value;
             }""",
-            {"gid": gid_str, "labels": list(labels)},
+            {"gid": gid_str, "labels": list(labels), "byLabelFirst": building_type == "wall"},
         )
         if chosen:
             selected_any = True
@@ -966,7 +985,7 @@ def parse_catapult_report_html(html: str) -> list[CatapultReportOutcome]:
                 random_hits.append(line)
 
     outcomes: list[CatapultReportOutcome] = []
-    for btype in ("residence", "palace", "command_center"):
+    for btype in ("residence", "palace", "command_center", "wall"):
         if btype in absent or btype in destroyed:
             outcomes.append(
                 CatapultReportOutcome(

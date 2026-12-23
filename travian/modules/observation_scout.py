@@ -62,6 +62,13 @@ def _defense_left(t: dict) -> int:
                int(t.get("command_center_level") or 0))
 
 
+def _wall_left(t: dict) -> int:
+    return int(t.get("wall_level") or 0)
+
+
+OBS_WALL = "observation_wall_target"
+
+
 def _is_protected_alliance(t: dict) -> str | None:
     name = str(t.get("alliance_name") or "").strip().upper()
     aid = t.get("alliance_id")
@@ -74,7 +81,8 @@ def _is_protected_alliance(t: dict) -> str | None:
 
 def _ever_hauled(conn, server: str, vid: int) -> bool:
     row = conn.execute(
-        "SELECT 1 FROM raid_history WHERE server = ? AND village_id = ? AND haul_total > 0 LIMIT 1",
+        "SELECT 1 FROM raid_history WHERE server = ? AND village_id = ? "
+        "AND (haul_wood + haul_clay + haul_iron) > 0 LIMIT 1",
         (server, vid),
     ).fetchone()
     return row is not None
@@ -196,7 +204,7 @@ def run_observation_scouts(db, server: str, lists: list[dict], slots: list[dict]
                                  next_scout_after=ts + interval_hours * 3600.0, slot_active=0, updated_at=ts)
                 out["decisions"][f"{xy[0]}|{xy[1]}"] = "leave:defenders"
                 continue
-            if _defense_left(t) > 0 and protected == "KOALA":
+            if (_defense_left(t) > 0 or _wall_left(t) > 0) and protected == "KOALA":
                 db.update_target(server, vid, state="scout_failed_inactive",
                                  fail_reason=f"observation_koala_defense:{res_at:.0f}",
                                  next_scout_after=ts + interval_hours * 3600.0, slot_active=0, updated_at=ts)
@@ -214,13 +222,37 @@ def run_observation_scouts(db, server: str, lists: list[dict], slots: list[dict]
                 db.update_target(server, vid, state="scout_def_queued", next_scout_after=None, updated_at=ts)
                 out["queued"].append(f"{xy[0]}|{xy[1]}:need_defense_intel")
                 continue
+            if t.get("wall_level") is None:
+                db.update_target(server, vid, state="scout_def_queued", next_scout_after=None, updated_at=ts)
+                out["queued"].append(f"{xy[0]}|{xy[1]}:need_wall_intel")
+                continue
+            if _wall_left(t) > 0:
+                # Residence/palace/CC gone but wall remains: demolish the wall before restart.
+                db.update_target(server, vid, state="scouted_ready", fail_reason=OBS_WALL, next_scout_after=None,
+                                 slot_active=0, updated_at=ts)
+                out["decisions"][f"{xy[0]}|{xy[1]}"] = f"catapult:wall={_wall_left(t)} {detail}"
+                continue
             db.update_target(server, vid, fail_reason=f"{OBS_RESTART}:{res_at:.0f}", slot_active=0, updated_at=ts)
             out["decisions"][f"{xy[0]}|{xy[1]}"] = f"restart:no_defense {detail}"
             continue
 
         # Waiting for catapult to finish: when the defense is gone, mark for restart.
-        if state == "scouted_ready" and not reason and _defense_left(t) == 0 and res_at > 0 \
+        if state == "scouted_ready" and reason in ("", OBS_WALL) and _defense_left(t) == 0 and res_at > 0 \
                 and t.get("residence_level") is not None:
+            if t.get("wall_level") is None:
+                db.update_target(server, vid, state="scout_def_queued", fail_reason="", next_scout_after=None, updated_at=ts)
+                out["queued"].append(f"{xy[0]}|{xy[1]}:need_wall_intel")
+                continue
+            if _wall_left(t) > 0:
+                if _is_protected_alliance(t) == "KOALA":
+                    db.update_target(server, vid, state="scout_failed_inactive",
+                                     fail_reason=f"observation_koala_defense:{res_at:.0f}",
+                                     next_scout_after=ts + interval_hours * 3600.0, updated_at=ts)
+                    out["decisions"][f"{xy[0]}|{xy[1]}"] = "leave:koala_never_catapult"
+                elif reason != OBS_WALL:
+                    db.update_target(server, vid, fail_reason=OBS_WALL, next_scout_after=None, updated_at=ts)
+                    out["decisions"][f"{xy[0]}|{xy[1]}"] = f"catapult:wall={_wall_left(t)}"
+                continue  # wall catapult pending
             db.update_target(server, vid, fail_reason=f"{OBS_RESTART}:{res_at:.0f}", updated_at=ts)
             out["decisions"][f"{xy[0]}|{xy[1]}"] = "restart:defense_cleared"
             continue

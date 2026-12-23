@@ -2682,10 +2682,11 @@ def run_dead_farm_cycle(
             locked_player_ids=_scout_locked_pids,
         )
         observation_coords = set(_obs.get("coords") or set())
-        if _obs.get("enrolled") or _obs.get("queued") or _obs.get("decisions"):
+        if True:
             print(
                 f"dead_farm: observation scout enrolled={_obs.get('enrolled')} queued={_obs.get('queued')} "
-                f"decisions={_obs.get('decisions')} skipped={_obs.get('skipped', [])[:6]}",
+                f"decisions={_obs.get('decisions')} skipped={_obs.get('skipped', [])[:6]} "
+                f"observation_targets={len(observation_coords)}",
                 flush=True,
             )
     except Exception as _obs_exc:
@@ -4621,6 +4622,12 @@ def run_dead_farm_cycle(
                     cata_village_supplies.append(_v)
 
             _cata_targets = db.list_targets(server)
+            # Observation targets whose residence/palace/CC are gone may have their wall demolished
+            # (Peter 2026-12-23: 判斷是不是要拆行宮/城牆). Only rows marked observation_wall_target.
+            _cata_targets = [
+                dict(_t, _allow_wall=True) if str(_t.get("fail_reason") or "") == "observation_wall_target" else _t
+                for _t in _cata_targets
+            ]
             _cata_locked_pids: set[int] = set()
             _cata_locked_xy: set[tuple[int, int]] = set()
             try:
