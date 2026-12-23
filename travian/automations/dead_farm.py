@@ -214,6 +214,50 @@ def send_scout_wave(
     return payload
 
 
+_OUTGOING_SCOUT_CACHE: dict[int, set[tuple[int, int]] | None] = {}
+
+
+def parse_outgoing_scout_targets(html: str) -> set[tuple[int, int]]:
+    """Coordinates of scout waves currently on their way, from the rally point overview."""
+    import html as _html
+    import re as _re
+
+    out: set[tuple[int, int]] = set()
+    parts = _re.split(r'(<table[^>]*class="troop_details[^"]*")', html or "")
+    for i in range(1, len(parts), 2):
+        if "outSpy" not in parts[i]:
+            continue
+        body = parts[i + 1].split("</table>")[0]
+        m = _re.search(r'troopHeadline">(.*?)</td>', body, _re.S)
+        if not m:
+            continue
+        text = _html.unescape(_re.sub(r"<[^>]+>", " ", m.group(1)))
+        text = _re.sub(r"[\u202d\u202c\u200e\u200f]", "", text).replace("\u2212", "-")
+        c = _re.search(r"(-?\d+)\s*\|\s*(-?\d+)", text)
+        if c:
+            out.add((int(c.group(1)), int(c.group(2))))
+    return out
+
+
+def outgoing_scout_targets(page, source_village_id: int, *, refresh: bool = False) -> set[tuple[int, int]] | None:
+    """Read outgoing scouts of the scout village. None means the overview could not be read."""
+    key = int(source_village_id)
+    if not refresh and key in _OUTGOING_SCOUT_CACHE:
+        return _OUTGOING_SCOUT_CACHE[key]
+    result: set[tuple[int, int]] | None
+    try:
+        from travian.modules.patrol import _goto
+
+        _goto(page, f"{SERVER}/building?id=16&tt=1&newdid={key}")
+        result = parse_outgoing_scout_targets(page.content())
+    except Exception as exc:
+        print(f"dead_farm: could not read outgoing scouts village={key}: {type(exc).__name__}", flush=True)
+        result = None
+    _OUTGOING_SCOUT_CACHE[key] = result
+    return result
+
+
+
 def ingest_scout_reports_html(
     store: DeadFarmStore,
     server: str,
@@ -2710,6 +2754,7 @@ def run_dead_farm_cycle(
             flush=True,
         )
     scout_dispatches: list[dict[str, Any]] = []
+    _OUTGOING_SCOUT_CACHE.clear()
     for act in scout_actions:
         if villages_list:
             nearest_raider = min(
@@ -2736,6 +2781,36 @@ def run_dead_farm_cycle(
             })
             continue
         sv, scout_unit = chosen
+        outgoing = None if effective_dry_run else outgoing_scout_targets(page, sv.village_id)
+        if outgoing is not None and (int(act.x), int(act.y)) in outgoing:
+            # A scout to this target is already on its way (e.g. an earlier send whose confirm
+            # page was misread as "confirm button missing"). Do not send a duplicate.
+            print(
+                f"dead_farm: scout already outgoing vid={act.village_id} ({act.x}|{act.y}) mode={act.mode}; "
+                f"not sending again",
+                flush=True,
+            )
+            scout_dispatches.append({
+                "target_village_id": act.village_id,
+                "source_village_id": sv.village_id,
+                "target_x": act.x,
+                "target_y": act.y,
+                "mode": act.mode,
+                "sent": True,
+                "already_outgoing": True,
+            })
+            last = scout_dispatches[-1]
+            if not effective_dry_run:
+                from travian.modules.dead_farm_scout import SCOUT_INFLIGHT_HOURS
+                try:
+                    db.update_target(
+                        server,
+                        int(act.village_id),
+                        next_scout_after=float(ts) + SCOUT_INFLIGHT_HOURS * 3600.0,
+                    )
+                except Exception as exc:
+                    print(f"dead_farm: failed marking scout in-flight vid={act.village_id}: {exc}", flush=True)
+            continue
         try:
             scout_dispatches.append(
                 send_scout_wave(
@@ -2763,6 +2838,25 @@ def run_dead_farm_cycle(
         last = scout_dispatches[-1] if scout_dispatches else {}
         last["target_village_id"] = int(act.village_id)
         last["target_x"], last["target_y"] = int(act.x), int(act.y)
+        if (
+            not last.get("sent")
+            and not last.get("skipped")
+            and not effective_dry_run
+            and str(last.get("error") or "") == "confirm button missing"
+        ):
+            # The confirm page can be misread while the wave actually left. Trust the rally point
+            # overview: if a scout to this target is now outgoing, the send succeeded.
+            now_outgoing = outgoing_scout_targets(page, sv.village_id, refresh=True)
+            if now_outgoing is not None and (int(act.x), int(act.y)) in now_outgoing:
+                print(
+                    f"dead_farm: scout confirmed by rally overview vid={act.village_id} ({act.x}|{act.y}) "
+                    f"mode={act.mode} after confirm button missing",
+                    flush=True,
+                )
+                last["sent"] = True
+                last["confirmed_by_overview"] = True
+        elif last.get("sent") and not effective_dry_run and outgoing is not None:
+            outgoing.add((int(act.x), int(act.y)))
         if last.get("sent") and not effective_dry_run:
             from travian.modules.dead_farm_scout import SCOUT_INFLIGHT_HOURS
             try:
