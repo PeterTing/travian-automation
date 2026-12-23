@@ -915,13 +915,26 @@ class ZeroOpenOasisAutoOpenTests(DynamicOasisClearing):
     def test_red_sword_closed_row_in_zero_open_list_stays_protected(self):
         self.lists = [{"id": 707, "name": "oasis-2", "village_id": 500, "order": 0}]
         self.slots = [
-            row(707, 10, 0, active=False),
+            row(707, 10, 0, active=False, icon="3"),
             row(707, 11, 1, active=False),
         ]
         self.home = {"t4": 500, "t5": 500, "t6": 500}
         state = {"closed": {rules.row_key(self.slots[0]): {"reason": "sword", "at": NOW - 300, "color": "red"}}}
         self.run_round(state=state)
         self.assertEqual(self.calls["open"], ["s70711"])
+
+    def test_sword_closed_row_with_later_green_report_returns_to_plan(self):
+        # Peter 2026-12-23: oasis rows closed by a red sword whose latest report is green again
+        # (oasis-1 -138|164, -148|162) must not stay closed forever.
+        self.lists = [{"id": 707, "name": "oasis-2", "village_id": 500, "order": 0}]
+        self.slots = [
+            row(707, 10, 0, active=False, icon="1"),
+            row(707, 11, 1, active=False),
+        ]
+        self.home = {"t4": 500, "t5": 500, "t6": 500}
+        state = {"closed": {rules.row_key(self.slots[0]): {"reason": "sword", "at": NOW - 300, "color": "red"}}}
+        self.run_round(state=state)
+        self.assertEqual(self.calls["open"], ["s70710", "s70711"])
 
     def test_zero_open_non_oasis_farm_list_still_stays_parked(self):
         self.lists = [{"id": 99, "name": "villages", "village_id": 500, "order": 0}]

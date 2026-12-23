@@ -1,0 +1,743 @@
+"""Disposition of switched-off farm-list rows (Peter 2026-12-23).
+
+Rules for every farm list, oasis included:
+1. A row whose target became a living player (player locked in player_troop_lockouts),
+   our own alliance (ASI) or, for oasis lists, an occupied oasis / village is deleted.
+   Rows with waves in flight are switched off and deleted once running == 0.
+   KOALA (aid 29) and unlocked dead-farm candidates are never treated as living players.
+2. Rows kept for observation (Natars closed for zero-haul / cranny) move to the
+   observation list "觀察" of their own source village. The observation row is created
+   (switched off) before the original row is deleted.
+3. Every other switched-off row is a special case with an explicit reason stored in
+   farm_row_disposition, and the program manages it by that reason:
+   - dead_farm_candidate: unlocked player village on a standby list
+   - sword_pending_clear: red/yellow sword, waiting for scout / catapult / reopen
+   - duplicate_pending_delete: lower-efficiency duplicate, deleted once running == 0
+   - oasis_troop_plan: oasis closed by the troop plan, reopened from the front when troops allow
+   - oasis_red_sword: oasis closed by a red sword whose latest report is still red
+   - zero_haul_observation: a row on an observation list
+"""
+from __future__ import annotations
+
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+OBSERVATION_LIST_NAME = "觀察"
+KOALA_ALLIANCE_ID = 29
+KOALA_ALLIANCE_NAME = "KOALA"
+
+REASON_LABELS = {
+    "living_player_locked": "目標玩家已是活人（鎖定）→ 刪除",
+    "own_alliance_asi": "目標已屬自己聯盟 ASI → 刪除",
+    "oasis_occupied_or_village": "綠洲已被佔領或變成村莊 → 刪除",
+    "zero_haul_observation": "零收成／山洞保護，移至觀察列觀察",
+    "dead_farm_candidate": "死村候選（玩家村莊未鎖定），留在待命清單",
+    "sword_pending_clear": "紅／黃劍關閉，等待偵查／拆行宮後重開",
+    "duplicate_pending_delete": "跨清單重複列（效率較低），在途波落地後刪除",
+    "oasis_troop_plan": "綠洲兵力計畫暫時關閉，兵力足夠時由前面重開",
+    "oasis_red_sword": "綠洲紅劍關閉，最新戰報仍是紅劍",
+    "unclassified_inactive": "停用但無法判定原因",
+}
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS farm_row_disposition (
+    server TEXT NOT NULL,
+    list_id INTEGER NOT NULL,
+    slot_id INTEGER NOT NULL,
+    list_name TEXT,
+    source_village_id INTEGER,
+    source_village TEXT,
+    x INTEGER,
+    y INTEGER,
+    target_id INTEGER,
+    active INTEGER,
+    running INTEGER,
+    disposition TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    detail TEXT,
+    first_seen REAL,
+    updated_at REAL,
+    PRIMARY KEY (server, list_id, slot_id)
+)
+"""
+
+
+def is_observation_list(name: Any) -> bool:
+    return str(name or "").strip() == OBSERVATION_LIST_NAME
+
+
+def _conn(db_path: Path | str):
+    conn = sqlite3.connect(str(db_path), timeout=15)
+    conn.row_factory = sqlite3.Row
+    conn.execute(_SCHEMA)
+    return conn
+
+
+def _int(value, default=None):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def running_attacks(slot: dict) -> bool:
+    """True when waves are in flight or the in-flight state is unknown (never delete then)."""
+    if slot.get("running_known") is False:
+        return True
+    try:
+        if int(slot.get("running") or 0) > 0:
+            return True
+    except (TypeError, ValueError):
+        return True
+    rf = slot.get("raid_fields") or {}
+    if isinstance(rf, dict):
+        try:
+            if int(rf.get("runningAttacks") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return bool(slot.get("is_running"))
+
+
+def _is_koala(owner: dict | None) -> bool:
+    if not owner:
+        return False
+    if _int(owner.get("alliance_id")) == KOALA_ALLIANCE_ID:
+        return True
+    return str(owner.get("alliance_name") or "").strip().upper() == KOALA_ALLIANCE_NAME
+
+
+def _target_kind(slot: dict) -> str:
+    """"oasis" (free oasis), "occupied_oasis", "village" or "natars"."""
+    t = str(slot.get("target_type") or "").strip()
+    if t == "3":
+        return "oasis"
+    if t == "2":
+        return "occupied_oasis"
+    name = str(slot.get("target_name") or "").strip()
+    # target.type 0 covers both Natars villages and ordinary player villages on this server;
+    # only the name tells them apart.
+    if name.lower().startswith("natars") or "納塔" in name:
+        return "natars"
+    if t in ("0", "1"):
+        return "village"
+    if not name:
+        return "oasis"
+    return "village"
+
+
+def _sword(slot: dict) -> str | None:
+    from travian.modules.farm_rules import slot_color
+
+    return slot_color(slot)
+
+
+def load_context(db_path: Path | str, server: str, own_village_ids=()) -> dict[str, Any]:
+    from travian.modules.dead_farm_map import DeadFarmStore
+    from travian.modules.farm_owner_reports import effective_owners, owner_is_blocked
+
+    server = server.rstrip("/")
+    ctx: dict[str, Any] = {
+        "owners": {}, "locked": set(), "targets": {}, "koala_pids": set(),
+        "own_aids": set(), "own_pids": set(), "cata_inflight": set(), "zero_streak": {},
+    }
+    try:
+        ctx["owners"] = effective_owners(db_path, server)
+    except Exception as exc:
+        print(f"farm disposition owners lookup failed: {type(exc).__name__}", flush=True)
+    store = DeadFarmStore(db_path)
+    try:
+        info = store.own_alliance(server, own_village_ids=list(own_village_ids or ()))
+        ctx["own_aids"] = {int(a) for a in info.get("alliance_ids") or set()}
+        ctx["own_pids"] = {int(p) for p in info.get("player_ids") or set()}
+    except Exception:
+        pass
+    with _conn(db_path) as conn:
+        try:
+            for r in conn.execute(
+                "SELECT DISTINCT player_id FROM player_troop_lockouts WHERE server = ? AND cleared_at IS NULL",
+                (server,),
+            ):
+                ctx["locked"].add(int(r["player_id"]))
+        except sqlite3.Error:
+            pass
+        try:
+            for r in conn.execute(
+                "SELECT village_id, state, fail_reason, has_defenders, residence_level, palace_level, "
+                "command_center_level, last_scout_at FROM dead_farm_targets WHERE server = ?",
+                (server,),
+            ):
+                ctx["targets"][int(r["village_id"])] = dict(r)
+        except sqlite3.Error:
+            pass
+        try:
+            for r in conn.execute(
+                "SELECT DISTINCT target_village_id FROM catapult_missions WHERE server = ? AND status = 'in_flight'",
+                (server,),
+            ):
+                if r[0] is not None:
+                    ctx["cata_inflight"].add(int(r[0]))
+        except sqlite3.Error:
+            pass
+    for vid, o in ctx["owners"].items():
+        if _is_koala(o):
+            if o.get("player_id") is not None:
+                ctx["koala_pids"].add(int(o["player_id"]))
+    ctx["koala_locked"] = ctx["locked"] & ctx["koala_pids"]
+    ctx["locked"] -= ctx["koala_pids"]
+    ctx["_owner_is_blocked"] = owner_is_blocked
+    return ctx
+
+
+def _zero_haul(slot: dict, ctx: dict, db_path, server: str) -> bool:
+    haul = slot.get("last_raid_haul")
+    tvid = _int(slot.get("target_id"), 0) or 0
+    tgt = ctx["targets"].get(tvid) or {}
+    if haul is None:
+        return False
+    try:
+        if int(haul) > 0:
+            return False
+    except (TypeError, ValueError):
+        return False
+    if str(tgt.get("fail_reason") or "").startswith("zero_haul_cranny"):
+        return True
+    streak = ctx["zero_streak"].get(tvid)
+    if streak is None:
+        streak = 0
+        count = 0
+        total = 0
+        try:
+            with _conn(db_path) as conn:
+                rows = conn.execute(
+                    "SELECT haul_total FROM raid_history WHERE server = ? AND village_id = ? "
+                    "ORDER BY raided_at DESC, id DESC LIMIT 40",
+                    (server.rstrip("/"), tvid),
+                ).fetchall()
+            broke = False
+            for r in rows:
+                count += 1
+                h = int(r["haul_total"] or 0)
+                total += h
+                if not broke and h == 0:
+                    streak += 1
+                elif h != 0:
+                    broke = True
+            avg = (total / count) if count else 0.0
+            if count >= 5 and avg <= 5.0:
+                streak = max(streak, 3)
+        except sqlite3.Error:
+            pass
+        ctx["zero_streak"][tvid] = streak
+    return streak >= 3
+
+
+def classify_rows(
+    lists: list[dict],
+    slots: list[dict],
+    kinds: dict[str, str],
+    rules_state: dict,
+    ctx: dict,
+    db_path,
+    server: str,
+) -> list[dict]:
+    """Return one decision per row that needs managing (inactive rows and rows to delete)."""
+    info = {int(fl["id"]): fl for fl in lists or [] if fl.get("id") is not None}
+    names = {lid: str(fl.get("name") or "").strip() for lid, fl in info.items()}
+    obs_lists = {lid for lid, n in names.items() if is_observation_list(n)}
+    standby_names = {lid for lid, n in names.items() if n.lower().startswith("auto-dead-") and any(
+        m in n.lower() for m in ("waiting", "pending", "failed"))}
+
+    rows_by_lid: dict[int, list[dict]] = {}
+    for sl in slots or []:
+        if _int(sl.get("list_id")) is not None:
+            rows_by_lid.setdefault(int(sl["list_id"]), []).append(sl)
+    oasis_name_tokens = ("oasis", "wood-crop", "brick-iron", "brick-icon", "綠洲")
+
+    def is_oasis_list(lid: int) -> bool:
+        if kinds.get(str(lid)) == "oasis":
+            return True
+        low = names.get(lid, "").lower()
+        if any(tok in low for tok in oasis_name_tokens):
+            return True
+        rows = rows_by_lid.get(lid, [])
+        oasis_like = sum(1 for r in rows if _target_kind(r) in ("oasis", "occupied_oasis"))
+        return bool(rows) and oasis_like * 2 > len(rows)
+
+    # duplicates: same coordinate on several non-oasis, non-observation lists
+    by_xy: dict[tuple[int, int], list[dict]] = {}
+    for sl in slots or []:
+        lid = _int(sl.get("list_id"))
+        if lid is None or lid in obs_lists or is_oasis_list(lid) or sl.get("x") is None:
+            continue
+        by_xy.setdefault((int(sl["x"]), int(sl["y"])), []).append(sl)
+
+    decisions: list[dict] = []
+    closed = (rules_state or {}).get("closed") or {}
+    for sl in slots or []:
+        lid = _int(sl.get("list_id"))
+        sid = sl.get("slot_id")
+        if lid is None or sid is None or sl.get("x") is None or sl.get("y") is None:
+            continue
+        active = bool(sl.get("active"))
+        oasis_list = is_oasis_list(lid)
+        tvid = _int(sl.get("target_id"), 0) or 0
+        owner = ctx["owners"].get(tvid) if tvid else None
+        kind = _target_kind(sl)
+        d = {
+            "list_id": lid, "slot_id": sid, "list_name": names.get(lid, str(lid)),
+            "source_village_id": _int((info.get(lid) or {}).get("village_id")),
+            "source_village": str((info.get(lid) or {}).get("village") or ""),
+            "x": int(sl["x"]), "y": int(sl["y"]), "target_id": tvid,
+            "active": active, "running": _int(sl.get("running"), 0), "slot": sl,
+        }
+
+        # --- deletions -------------------------------------------------------
+        if oasis_list:
+            if kind in ("occupied_oasis", "village"):
+                decisions.append({**d, "disposition": "delete", "reason": "oasis_occupied_or_village",
+                                  "detail": f"target_type={sl.get('target_type')} {sl.get('target_name') or ''}".strip()})
+                continue
+        else:
+            if owner and ctx["_owner_is_blocked"](
+                owner, own_alliance_ids=ctx["own_aids"], own_player_ids=ctx["own_pids"]
+            ):
+                decisions.append({**d, "disposition": "delete", "reason": "own_alliance_asi",
+                                  "detail": f"[{owner.get('alliance_name') or '-'}] {owner.get('player_name') or ''}"})
+                continue
+            pid = _int((owner or {}).get("player_id"))
+            if pid is not None and pid in ctx["locked"] and not _is_koala(owner) and kind != "natars":
+                decisions.append({**d, "disposition": "delete", "reason": "living_player_locked",
+                                  "detail": f"{owner.get('player_name') or ''} (pid={pid})"})
+                continue
+
+        if active:
+            continue
+
+        # --- inactive rows ---------------------------------------------------
+        if lid in obs_lists:
+            decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation", "detail": ""})
+            continue
+        if not oasis_list:
+            entries = by_xy.get((int(sl["x"]), int(sl["y"])), [])
+            others = [o for o in entries if o is not sl]
+            if others:
+                def rank(o):
+                    return (0 if o.get("active") else 1, float(o.get("distance") or 9e9))
+                best = min(entries, key=rank)
+                if best is not sl and (best.get("active") or rank(best) <= rank(sl)):
+                    decisions.append({**d, "disposition": "delete", "reason": "duplicate_pending_delete",
+                                      "detail": f"kept list {best.get('list_id')}"})
+                    continue
+        if oasis_list:
+            key = f"{lid}:{int(sl['x'])}:{int(sl['y'])}"
+            rec = closed.get(key) or {}
+            colour = _sword(sl)
+            if rec.get("reason") == "sword" and colour != "green":
+                decisions.append({**d, "disposition": "special", "reason": "oasis_red_sword",
+                                  "detail": f"latest={colour or 'none'}"})
+            else:
+                decisions.append({**d, "disposition": "special", "reason": "oasis_troop_plan",
+                                  "detail": f"closed={rec.get('reason') or '-'} latest={colour or 'none'}"})
+            continue
+        if lid in standby_names:
+            decisions.append({**d, "disposition": "standby", "reason": "dead_farm_candidate", "detail": ""})
+            continue
+        colour = _sword(sl)
+        if kind == "natars":
+            tgt = ctx["targets"].get(tvid) or {}
+            if _zero_haul(slot=sl, ctx=ctx, db_path=db_path, server=server):
+                decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation",
+                                  "detail": f"last_haul={sl.get('last_raid_haul')} fail={tgt.get('fail_reason') or '-'}"})
+                continue
+            decisions.append({**d, "disposition": "special", "reason": "sword_pending_clear",
+                              "detail": f"latest={colour or 'none'} state={tgt.get('state') or '-'}"
+                                        + (" catapult_in_flight" if tvid in ctx["cata_inflight"] else "")})
+            continue
+        if kind == "village":
+            decisions.append({**d, "disposition": "standby", "reason": "dead_farm_candidate",
+                              "detail": f"{(owner or {}).get('player_name') or ''} latest={colour or 'none'}"})
+            continue
+        decisions.append({**d, "disposition": "special", "reason": "unclassified_inactive", "detail": f"kind={kind}"})
+    return decisions
+
+
+def save_reasons(db_path, server: str, decisions: list[dict], now: float) -> None:
+    server = server.rstrip("/")
+    with _conn(db_path) as conn:
+        keep = set()
+        for d in decisions:
+            keep.add((int(d["list_id"]), int(d["slot_id"])))
+            conn.execute(
+                """
+                INSERT INTO farm_row_disposition (server, list_id, slot_id, list_name, source_village_id, source_village,
+                    x, y, target_id, active, running, disposition, reason, detail, first_seen, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(server, list_id, slot_id) DO UPDATE SET
+                    list_name=excluded.list_name, source_village_id=excluded.source_village_id,
+                    source_village=excluded.source_village, x=excluded.x, y=excluded.y, target_id=excluded.target_id,
+                    active=excluded.active, running=excluded.running, disposition=excluded.disposition,
+                    reason=excluded.reason, detail=excluded.detail, updated_at=excluded.updated_at
+                """,
+                (server, int(d["list_id"]), int(d["slot_id"]), d["list_name"], d["source_village_id"], d["source_village"],
+                 d["x"], d["y"], d["target_id"], int(bool(d["active"])), d["running"], d["disposition"], d["reason"],
+                 d.get("detail") or "", now, now),
+            )
+        for r in conn.execute("SELECT list_id, slot_id FROM farm_row_disposition WHERE server = ?", (server,)).fetchall():
+            if (int(r[0]), int(r[1])) not in keep:
+                conn.execute(
+                    "DELETE FROM farm_row_disposition WHERE server = ? AND list_id = ? AND slot_id = ?",
+                    (server, int(r[0]), int(r[1])),
+                )
+
+
+# ------------------------------------------------------------------ UI helpers
+
+
+def _read_lists(page) -> tuple[list[dict], list[dict]]:
+    from travian.modules.farm_list import fill_missing_rows, list_farm_lists, open_farm_lists
+    from travian.modules.patrol import red_sword_slots
+
+    open_farm_lists(page, fresh=True)
+    lists = list_farm_lists(page)
+    slots = fill_missing_rows(page, lists, red_sword_slots(page))
+    return lists, slots
+
+
+def _create_observation_list(page, village_id: int) -> bool:
+    """Create a farm list named 觀察 for one source village, with onlyLosses enabled."""
+    from travian.automations.dead_farm import _dismiss_open_dialogs
+    from travian.modules.patrol import _click_locator, _set_input
+
+    _dismiss_open_dialogs(page)
+    btn = page.locator("button.createFarmList")
+    if btn.count() == 0 or not _click_locator(btn.first):
+        return False
+    page.wait_for_timeout(600)
+    dlg = page.locator(".dialogWrapper, .dialogV2, .dialog").first
+    name_inp = dlg.locator('input[name="listName"]')
+    vid_sel = dlg.locator('select[name="villageId"]')
+    save_btn = dlg.locator('button[type="submit"].save, button.save')
+    if name_inp.count() == 0 or vid_sel.count() == 0 or save_btn.count() == 0:
+        page.keyboard.press("Escape")
+        return False
+    _set_input(name_inp.first, OBSERVATION_LIST_NAME)
+    vid_sel.first.select_option(str(int(village_id)))
+    only_losses = dlg.locator('input[name="onlyLosses"]')
+    if only_losses.count() > 0:
+        try:
+            if not only_losses.first.is_checked():
+                only_losses.first.check(force=True)
+        except Exception:
+            pass
+    if not _click_locator(save_btn.first):
+        page.keyboard.press("Escape")
+        return False
+    page.wait_for_timeout(900)
+    return True
+
+
+def _add_row(page, list_id: int, x: int, y: int, troops: dict) -> bool:
+    """Add (x|y) to a list. The new row is switched off right away (Travian adds rows active)."""
+    from travian.automations.dead_farm import _dismiss_open_dialogs
+    from travian.modules.farm_list import _ensure_farm_list_expanded, _farm_list_wrapper, deactivate_slot
+    from travian.modules.patrol import _click_locator, _set_input
+
+    _dismiss_open_dialogs(page)
+    _ensure_farm_list_expanded(page, int(list_id))
+    wrapper = _farm_list_wrapper(page, int(list_id))
+    add_btn = wrapper.locator("td.addTarget")
+    if add_btn.count() == 0 or not _click_locator(add_btn.first):
+        return False
+    page.wait_for_timeout(600)
+    dlg = page.locator(".dialogWrapper, .dialogV2, .dialog").first
+    list_sel = dlg.locator('select[name="listId"]')
+    x_inp = dlg.locator('input[name="x"]')
+    y_inp = dlg.locator('input[name="y"]')
+    save_btn = dlg.locator('button[type="submit"].save, button.save')
+    if x_inp.count() == 0 or y_inp.count() == 0 or save_btn.count() == 0:
+        page.keyboard.press("Escape")
+        return False
+    if list_sel.count() > 0:
+        list_sel.first.select_option(str(int(list_id)))
+    _set_input(x_inp.first, str(int(x)))
+    _set_input(y_inp.first, str(int(y)))
+    units = {k: int(v) for k, v in (troops or {}).items() if _int(v, 0)}
+    if not units:
+        units = {"t1": 1}
+    for key, count in units.items():
+        inp = dlg.locator(f'input[name="{key}"]')
+        if inp.count() > 0:
+            _set_input(inp.first, str(max(1, int(count))))
+    if not _click_locator(save_btn.first):
+        page.keyboard.press("Escape")
+        return False
+    page.wait_for_timeout(800)
+    _dismiss_open_dialogs(page)
+    _, slots = _read_lists(page)
+    found = False
+    for sl in slots:
+        if _int(sl.get("list_id")) == int(list_id) and _int(sl.get("x")) == int(x) and _int(sl.get("y")) == int(y):
+            found = True
+            if sl.get("active") and sl.get("slot_id") is not None:
+                deactivate_slot(page, int(list_id), sl["slot_id"])
+            break
+    return found
+
+
+def _ensure_off(page, lid: int, sid) -> bool:
+    from travian.modules.farm_list import deactivate_slot, open_farm_lists
+
+    res = deactivate_slot(page, int(lid), sid)
+    if not res:
+        open_farm_lists(page, fresh=True)
+        res = deactivate_slot(page, int(lid), sid)
+    return bool(res)
+
+
+def _delete(page, lid: int, sid) -> bool:
+    from travian.automations.dead_farm import _delete_slot_ui
+    from travian.modules.farm_list import open_farm_lists
+
+    ok = _delete_slot_ui(page, int(lid), sid)
+    if not ok:
+        open_farm_lists(page, fresh=True)
+        ok = _delete_slot_ui(page, int(lid), sid)
+    return bool(ok)
+
+
+def _label(d: dict) -> str:
+    return f"{d['list_name']}@{d.get('source_village') or d.get('source_village_id')} {d['x']}|{d['y']}"
+
+
+# ------------------------------------------------------------------ main pass
+
+_LAST_RUN = {"at": 0.0}
+
+
+def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str, str], rules_state: dict,
+                    *, now: float | None = None, max_actions: int = 14, min_interval: float = 45.0,
+                    dry_run: bool = False) -> dict[str, Any]:
+    from travian.config import SERVER
+    from travian.modules.dead_farm_map import DEFAULT_DB_PATH
+    from travian.store import load as _store_load
+
+    now = time.time() if now is None else float(now)
+    summary: dict[str, Any] = {"deleted": [], "deactivated": [], "moved": [], "created_lists": [], "errors": [],
+                               "reasons": {}}
+    if now - _LAST_RUN["at"] < min_interval:
+        summary["skipped"] = "interval"
+        return summary
+    _LAST_RUN["at"] = now
+    server = str(SERVER).rstrip("/")
+    db_path = DEFAULT_DB_PATH
+    own_vids: set[int] = set()
+    try:
+        cfg = _store_load() or {}
+        patrol = (((cfg.get("automations") or {}).get("farm_list") or {}).get("patrol") or {})
+        own_vids = {int(k) for k in (patrol.get("villages") or {}) if str(k).isdigit()}
+    except Exception:
+        pass
+    own_vids |= {_int(fl.get("village_id")) for fl in lists or [] if fl.get("village_id") is not None}
+    ctx = load_context(db_path, server, own_vids)
+    decisions = classify_rows(lists, slots, kinds, rules_state, ctx, db_path, server)
+    for d in decisions:
+        summary["reasons"][d["reason"]] = summary["reasons"].get(d["reason"], 0) + 1
+    save_reasons(db_path, server, decisions, now)
+    if dry_run or page is None:
+        summary["decisions"] = decisions
+        return summary
+
+    actions = 0
+    mutated = False
+
+    def find_slot(cur_slots, lid, sid):
+        for s in cur_slots:
+            if _int(s.get("list_id")) == int(lid) and str(s.get("slot_id")) == str(sid):
+                return s
+        return None
+
+    # 1. deletions (living players, ASI, occupied oases, duplicates)
+    for d in [d for d in decisions if d["disposition"] == "delete"]:
+        if actions >= max_actions:
+            break
+        sl = d["slot"]
+        try:
+            if d["active"]:
+                if _ensure_off(page, d["list_id"], d["slot_id"]):
+                    summary["deactivated"].append(f"{_label(d)} ({d['reason']})")
+                    actions += 1
+                    mutated = True
+                    print(f"farm disposition deactivated {_label(d)} reason={d['reason']}", flush=True)
+                else:
+                    summary["errors"].append(f"deactivate:{_label(d)}")
+                continue
+            if running_attacks(sl):
+                continue
+            if _delete(page, d["list_id"], d["slot_id"]):
+                summary["deleted"].append(f"{_label(d)} ({d['reason']})")
+                actions += 1
+                mutated = True
+                print(f"farm disposition deleted {_label(d)} reason={d['reason']} {d.get('detail') or ''}", flush=True)
+            else:
+                summary["errors"].append(f"delete:{_label(d)}")
+        except Exception as exc:
+            summary["errors"].append(f"{_label(d)}:{type(exc).__name__}")
+
+    # 2. observation moves: Natars zero-haul rows -> 觀察 of the same source village
+    moves = [d for d in decisions if d["disposition"] == "observation" and not is_observation_list(d["list_name"])]
+    cur_lists, cur_slots = (lists, slots)
+    if moves and mutated:
+        cur_lists, cur_slots = _read_lists(page)
+    for d in moves:
+        if actions >= max_actions:
+            break
+        svid = d["source_village_id"]
+        if svid is None:
+            summary["errors"].append(f"no_source_village:{_label(d)}")
+            continue
+        try:
+            obs = next((fl for fl in cur_lists if is_observation_list(fl.get("name"))
+                        and _int(fl.get("village_id")) == int(svid)), None)
+            if obs is None:
+                if not _create_observation_list(page, int(svid)):
+                    summary["errors"].append(f"create_observation:{d.get('source_village')}")
+                    continue
+                actions += 1
+                cur_lists, cur_slots = _read_lists(page)
+                obs = next((fl for fl in cur_lists if is_observation_list(fl.get("name"))
+                            and _int(fl.get("village_id")) == int(svid)), None)
+                if obs is None:
+                    summary["errors"].append(f"observation_missing_after_create:{d.get('source_village')}")
+                    continue
+                summary["created_lists"].append(f"觀察@{d.get('source_village')} id={obs['id']}")
+                print(f"farm disposition created observation list 觀察@{d.get('source_village')} id={obs['id']}", flush=True)
+                if not obs.get("only_losses", True):
+                    pass
+            obs_id = int(obs["id"])
+            if obs.get("only_losses") is False:
+                from travian.automations.dead_farm import _enable_only_losses_on_managed_list_ui
+                _enable_only_losses_on_managed_list_ui(page, obs_id, OBSERVATION_LIST_NAME, managed_only=False)
+            present = [s for s in cur_slots if _int(s.get("list_id")) == obs_id
+                       and _int(s.get("x")) == d["x"] and _int(s.get("y")) == d["y"]]
+            if not present:
+                if not _add_row(page, obs_id, d["x"], d["y"], (d["slot"].get("troops") or {})):
+                    summary["errors"].append(f"add_observation:{_label(d)}")
+                    continue
+                actions += 1
+                cur_lists, cur_slots = _read_lists(page)
+                present = [s for s in cur_slots if _int(s.get("list_id")) == obs_id
+                           and _int(s.get("x")) == d["x"] and _int(s.get("y")) == d["y"]]
+            if not present:
+                summary["errors"].append(f"observation_row_unverified:{_label(d)}")
+                continue
+            if present[0].get("active"):
+                _ensure_off(page, obs_id, present[0]["slot_id"])
+                mutated = True
+            # observation row verified: now remove the original row once nothing is in flight
+            orig = find_slot(cur_slots, d["list_id"], d["slot_id"])
+            if orig is None:
+                continue
+            if orig.get("active"):
+                _ensure_off(page, d["list_id"], d["slot_id"])
+                continue
+            if running_attacks(orig):
+                continue
+            if _delete(page, d["list_id"], d["slot_id"]):
+                summary["moved"].append(f"{_label(d)} -> 觀察#{obs_id}")
+                actions += 1
+                mutated = True
+                print(f"farm disposition moved {_label(d)} -> 觀察#{obs_id} reason=zero_haul_observation", flush=True)
+                cur_slots = [s for s in cur_slots if not (_int(s.get("list_id")) == d["list_id"]
+                                                          and str(s.get("slot_id")) == str(d["slot_id"]))]
+            else:
+                summary["errors"].append(f"delete_original:{_label(d)}")
+        except Exception as exc:
+            summary["errors"].append(f"move:{_label(d)}:{type(exc).__name__}:{exc}"[:200])
+
+    # 3. dead-farm candidates sitting inactive in a raiding list -> standby list of the same village
+    cands = [d for d in decisions if d["disposition"] == "standby" and d["reason"] == "dead_farm_candidate"
+             and not (d["list_name"].lower().startswith("auto-dead-"))]
+    if cands and mutated:
+        cur_lists, cur_slots = _read_lists(page)
+    for d in cands:
+        if actions >= max_actions:
+            break
+        svid = d["source_village_id"]
+        try:
+            waiting = next((fl for fl in cur_lists if str(fl.get("name") or "").strip().lower() == "auto-dead-waiting"
+                            and _int(fl.get("village_id")) == int(svid)), None)
+            if waiting is None:
+                from travian.automations.dead_farm import _create_managed_farm_list_ui
+                if not _create_managed_farm_list_ui(page, int(svid), "auto-dead-waiting"):
+                    summary["errors"].append(f"create_waiting:{d.get('source_village')}")
+                    continue
+                actions += 1
+                cur_lists, cur_slots = _read_lists(page)
+                waiting = next((fl for fl in cur_lists if str(fl.get("name") or "").strip().lower() == "auto-dead-waiting"
+                                and _int(fl.get("village_id")) == int(svid)), None)
+                if waiting is None:
+                    continue
+                summary["created_lists"].append(f"auto-dead-waiting@{d.get('source_village')} id={waiting['id']}")
+            wid = int(waiting["id"])
+            present = [s for s in cur_slots if _int(s.get("list_id")) == wid
+                       and _int(s.get("x")) == d["x"] and _int(s.get("y")) == d["y"]]
+            if not present:
+                if not _add_row(page, wid, d["x"], d["y"], (d["slot"].get("troops") or {})):
+                    summary["errors"].append(f"add_waiting:{_label(d)}")
+                    continue
+                actions += 1
+                cur_lists, cur_slots = _read_lists(page)
+                present = [s for s in cur_slots if _int(s.get("list_id")) == wid
+                           and _int(s.get("x")) == d["x"] and _int(s.get("y")) == d["y"]]
+            if not present:
+                summary["errors"].append(f"waiting_row_unverified:{_label(d)}")
+                continue
+            if present[0].get("active"):
+                _ensure_off(page, wid, present[0]["slot_id"])
+            orig = find_slot(cur_slots, d["list_id"], d["slot_id"])
+            if orig is None or orig.get("active") or running_attacks(orig):
+                continue
+            if _delete(page, d["list_id"], d["slot_id"]):
+                summary["moved"].append(f"{_label(d)} -> auto-dead-waiting#{wid}")
+                actions += 1
+                mutated = True
+                print(f"farm disposition moved {_label(d)} -> auto-dead-waiting#{wid} reason=dead_farm_candidate", flush=True)
+            else:
+                summary["errors"].append(f"delete_original:{_label(d)}")
+        except Exception as exc:
+            summary["errors"].append(f"standby:{_label(d)}:{type(exc).__name__}")
+
+    # 4. observation / standby rows must never be active
+    if mutated:
+        cur_lists, cur_slots = _read_lists(page)
+    hold_ids = {int(fl["id"]) for fl in cur_lists if fl.get("id") is not None and (
+        is_observation_list(fl.get("name")))}
+    for s in cur_slots:
+        if _int(s.get("list_id")) in hold_ids and s.get("active") and s.get("slot_id") is not None:
+            if _ensure_off(page, int(s["list_id"]), s["slot_id"]):
+                summary["deactivated"].append(f"觀察 {s.get('x')}|{s.get('y')}")
+
+    if mutated:
+        # refresh stored reasons after changes
+        try:
+            cur_lists, cur_slots = _read_lists(page)
+            from travian.modules.farm_rules import classify_list
+            by_list: dict[str, list] = {}
+            for s in cur_slots:
+                by_list.setdefault(str(s.get("list_id")), []).append(s)
+            new_kinds = dict(kinds)
+            for fl in cur_lists:
+                k = str(fl["id"])
+                if k not in new_kinds or new_kinds.get(k) == "empty":
+                    new_kinds[k] = "farm" if is_observation_list(fl.get("name")) else classify_list(by_list.get(k, []))[0]
+            decisions = classify_rows(cur_lists, cur_slots, new_kinds, rules_state, ctx, db_path, server)
+            save_reasons(db_path, server, decisions, time.time())
+        except Exception as exc:
+            summary["errors"].append(f"refresh:{type(exc).__name__}")
+    summary["after_reasons"] = {}
+    for d in decisions:
+        summary["after_reasons"][d["reason"]] = summary["after_reasons"].get(d["reason"], 0) + 1
+    return summary

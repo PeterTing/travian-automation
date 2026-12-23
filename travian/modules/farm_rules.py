@@ -405,6 +405,11 @@ def oasis_row_action(slot: dict, state: dict, now: float) -> str:
     if not slot.get("active"):
         closed = state["closed"].get(key) or {}
         if closed.get("reason") == "sword":
+            # Peter 2026-12-23: a sword close is not permanent. Once a later report is
+            # green again the row returns to the normal oasis logic and the troop plan
+            # may reopen it from the front.
+            if color == "green":
+                return "candidate"
             return "closed"
         return "candidate"
     status = grace_status(slot, state["grace"].get(key), now)

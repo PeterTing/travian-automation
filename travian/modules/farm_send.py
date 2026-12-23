@@ -279,6 +279,9 @@ _STANDBY_MARKERS = ("waiting", "standby", "parked")
 
 def is_standby_farm_list(name) -> bool:
     low = str(name or "").strip().lower()
+    if str(name or "").strip() == "觀察":
+        # Observation lists hold rows kept for observation and are never sent.
+        return True
     if low in _STANDBY_EXACT:
         return True
     return low.startswith("auto-dead-") and any(m in low for m in _STANDBY_MARKERS)

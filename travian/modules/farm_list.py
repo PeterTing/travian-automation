@@ -2174,6 +2174,22 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     except Exception as error:
         print(f"farm owner guard failed: {type(error).__name__}: {error}", flush=True)
 
+    # Peter 2026-12-23: no lingering paused rows. Living-player / ASI / occupied-oasis rows are
+    # deleted, zero-haul Natars move to the source village's 觀察 list, every other switched-off
+    # row gets an explicit reason in farm_row_disposition.
+    try:
+        from travian.modules.farm_disposition import run_disposition
+        disposition = run_disposition(page, slots, lists, kinds, state, now=time.time())
+        if disposition.get("deleted") or disposition.get("moved") or disposition.get("deactivated") or disposition.get("errors"):
+            print(
+                f"farm disposition deleted={disposition.get('deleted')} moved={disposition.get('moved')} "
+                f"deactivated={disposition.get('deactivated')} created={disposition.get('created_lists')} "
+                f"errors={disposition.get('errors', [])[:4]} reasons={disposition.get('after_reasons') or disposition.get('reasons')}",
+                flush=True,
+            )
+    except Exception as error:
+        print(f"farm disposition failed: {type(error).__name__}: {error}", flush=True)
+
     _save_patrol(patrol_state)
     print(
         f"farm check startup={startup} closed={stats['closed']} cleared={stats['cleared']} "
