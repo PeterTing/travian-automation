@@ -275,6 +275,18 @@ def classify_rows(
             continue
         by_xy.setdefault((int(sl["x"]), int(sl["y"])), []).append(sl)
 
+    # Coordinates already placed on the observation list of the same source village. A move keeps
+    # the original row (switched off) until its in-flight waves land; if a later wave brings a haul,
+    # the zero-haul test no longer matches, so finish the move by the observation copy instead.
+    obs_coords: set[tuple[int, int, int]] = set()
+    for sl in slots or []:
+        lid = _int(sl.get("list_id"))
+        if lid is None or lid not in obs_lists or sl.get("x") is None or sl.get("y") is None:
+            continue
+        svid = _int((info.get(lid) or {}).get("village_id"))
+        if svid is not None:
+            obs_coords.add((svid, int(sl["x"]), int(sl["y"])))
+
     decisions: list[dict] = []
     closed = (rules_state or {}).get("closed") or {}
     for sl in slots or []:
@@ -320,6 +332,14 @@ def classify_rows(
         # --- inactive rows ---------------------------------------------------
         if lid in obs_lists:
             decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation", "detail": ""})
+            continue
+        if (
+            not oasis_list
+            and d["source_village_id"] is not None
+            and (int(d["source_village_id"]), int(sl["x"]), int(sl["y"])) in obs_coords
+        ):
+            decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation",
+                              "detail": "observation copy exists; remove original once running == 0"})
             continue
         if not oasis_list:
             entries = by_xy.get((int(sl["x"]), int(sl["y"])), [])

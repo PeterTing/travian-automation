@@ -78,6 +78,21 @@ class DispositionClassifyTests(unittest.TestCase):
         self.assertEqual(got[2], ("observation", "zero_haul_observation"))
         self.assertEqual(got[3], ("special", "settler_placeholder"))
 
+    def test_original_row_with_observation_copy_is_still_moved_after_later_haul(self):
+        lists = [
+            {"id": 1, "name": "dead-h", "village_id": 10, "village": "02"},
+            {"id": 2, "name": "觀察", "village_id": 10, "village": "02"},
+            {"id": 3, "name": "觀察", "village_id": 11, "village": "08"},
+        ]
+        original = slot(1, 1, 47, 108, haul=39)
+        original["running"] = 14
+        slots = [original, slot(2, 2, 47, 108, haul=39), slot(1, 3, 60, 60, haul=50)]
+        got = {d["slot_id"]: (d["disposition"], d["reason"]) for d in self.classify(lists, slots, {"1": "farm"}, ctx())}
+        self.assertEqual(got[1], ("observation", "zero_haul_observation"))
+        self.assertEqual(got[2], ("observation", "zero_haul_observation"))
+        # A copy on another village's observation list does not count.
+        self.assertNotEqual(got[3][0], "observation")
+
     def test_every_inactive_row_gets_a_reason_and_reasons_are_saved(self):
         lists = [
             {"id": 1, "name": "dead", "village_id": 10, "village": "08"},
