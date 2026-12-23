@@ -1288,12 +1288,24 @@ def plan_village(
             over = True
             close.append(slot)
     # Then off rows, in order, with a margin, as many as fit. Stop at the first that does not fit.
+    skipped_unsendable: list = []
     if not close:
         for slot, plan in plans:
             if slot.get("active") or (open_limit is not None and len(opened) >= open_limit):
                 continue
             trial = steady_troop_need(kept_plans + [(slot, plan)], gap=gap)
             if not all(value <= total.get(key, 0) * (1.0 - REOPEN_HEADROOM) for key, value in trial.items()):
+                # A row that cannot be sustained even on its own (the village owns none of a unit
+                # this row needs, e.g. 00-1C oasis rows set to t1/t3 while the village has no t1
+                # and one t3) can never open. It must not block later rows that use units the
+                # village does have. A row that fails only because earlier rows used the troops
+                # still stops the front-to-back opening.
+                alone = steady_troop_need([(slot, plan)], gap=gap)
+                if not slot.get("active") and not all(
+                    value <= total.get(key, 0) * (1.0 - REOPEN_HEADROOM) for key, value in alone.items()
+                ):
+                    skipped_unsendable.append(slot)
+                    continue
                 break
             used = trial
             kept_plans.append((slot, plan))
@@ -1308,6 +1320,7 @@ def plan_village(
         "open": opened,
         "total": total,
         "used": used,
+        "skipped_unsendable": skipped_unsendable,
         "last": None if last is None else {"list_id": last["list_id"], "order": last.get("order")},
     }
 

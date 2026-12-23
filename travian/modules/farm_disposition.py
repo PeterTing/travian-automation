@@ -38,6 +38,7 @@ REASON_LABELS = {
     "duplicate_pending_delete": "跨清單重複列（效率較低），在途波落地後刪除",
     "oasis_troop_plan": "綠洲兵力計畫暫時關閉，兵力足夠時由前面重開",
     "oasis_red_sword": "綠洲紅劍關閉，最新戰報仍是紅劍",
+    "settler_placeholder": "拓荒者佔位列（t10），刻意保持關閉",
     "unclassified_inactive": "停用但無法判定原因",
 }
 
@@ -355,6 +356,12 @@ def classify_rows(
             decisions.append({**d, "disposition": "special", "reason": "sword_pending_clear",
                               "detail": f"latest={colour or 'none'} state={tgt.get('state') or '-'}"
                                         + (" catapult_in_flight" if tvid in ctx["cata_inflight"] else "")})
+            continue
+        troops = {k: _int(v, 0) or 0 for k, v in (sl.get("troops") or {}).items() if (_int(v, 0) or 0) > 0}
+        if troops and set(troops) == {"t10"}:
+            # Settler-only placeholder row (e.g. "next target" t10=1): intentionally kept off.
+            decisions.append({**d, "disposition": "special", "reason": "settler_placeholder",
+                              "detail": "t10 settler-only row"})
             continue
         if kind == "village":
             decisions.append({**d, "disposition": "standby", "reason": "dead_farm_candidate",
