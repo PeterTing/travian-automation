@@ -78,18 +78,24 @@ class DispositionClassifyTests(unittest.TestCase):
         self.assertEqual(got[2], ("observation", "zero_haul_observation"))
         self.assertEqual(got[3], ("special", "settler_placeholder"))
 
-    def test_original_row_with_observation_copy_is_still_moved_after_later_haul(self):
+    def test_observation_copy_with_later_haul_is_restored_to_original_list(self):
         lists = [
             {"id": 1, "name": "dead-h", "village_id": 10, "village": "02"},
             {"id": 2, "name": "觀察", "village_id": 10, "village": "02"},
             {"id": 3, "name": "觀察", "village_id": 11, "village": "08"},
         ]
-        original = slot(1, 1, 47, 108, haul=39)
-        original["running"] = 14
-        slots = [original, slot(2, 2, 47, 108, haul=39), slot(1, 3, 60, 60, haul=50)]
+        original = slot(1, 1, 47, 108, haul=195)
+        original["running"] = 12
+        zero = slot(1, 4, 23, 106, haul=0)
+        slots = [original, slot(2, 2, 47, 108, haul=195), slot(1, 3, 60, 60, haul=50),
+                 zero, slot(2, 5, 23, 106, haul=0)]
         got = {d["slot_id"]: (d["disposition"], d["reason"]) for d in self.classify(lists, slots, {"1": "farm"}, ctx())}
-        self.assertEqual(got[1], ("observation", "zero_haul_observation"))
-        self.assertEqual(got[2], ("observation", "zero_haul_observation"))
+        # Latest wave brought loot: observation copy leaves observation, original back to normal logic.
+        self.assertEqual(got[2], ("restore", "observation_restored_haul"))
+        self.assertEqual(got[1], ("special", "green_awaiting_surplus_reopen"))
+        # Still zero haul: the pending observation move continues.
+        self.assertEqual(got[4], ("observation", "zero_haul_observation"))
+        self.assertEqual(got[5], ("observation", "zero_haul_observation"))
         # A copy on another village's observation list does not count.
         self.assertNotEqual(got[3][0], "observation")
 

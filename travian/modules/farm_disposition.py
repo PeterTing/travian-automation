@@ -33,6 +33,7 @@ REASON_LABELS = {
     "own_alliance_asi": "目標已屬自己聯盟 ASI → 刪除",
     "oasis_occupied_or_village": "綠洲已被佔領或變成村莊 → 刪除",
     "zero_haul_observation": "零收成／山洞保護，移至觀察列觀察",
+    "observation_restored_haul": "最新一波有收成，離開觀察列回到原羊單",
     "dead_farm_candidate": "死村候選（玩家村莊未鎖定），留在待命清單",
     "sword_pending_clear": "紅／黃劍關閉，等待偵查／拆行宮後重開",
     "duplicate_pending_delete": "跨清單重複列（效率較低），在途波落地後刪除",
@@ -193,6 +194,20 @@ def load_context(db_path: Path | str, server: str, own_village_ids=()) -> dict[s
     return ctx
 
 
+def _latest_haul(slot: dict) -> int | None:
+    try:
+        from travian.modules.manual_farm_optimizer import _extract_last_raid_haul
+
+        v = _extract_last_raid_haul(slot)
+        return None if v is None else int(v)
+    except Exception:
+        v = slot.get("last_raid_haul")
+        try:
+            return None if v is None else int(v)
+        except (TypeError, ValueError):
+            return None
+
+
 def _zero_haul(slot: dict, ctx: dict, db_path, server: str) -> bool:
     haul = slot.get("last_raid_haul")
     tvid = _int(slot.get("target_id"), 0) or 0
@@ -332,6 +347,13 @@ def classify_rows(
 
         # --- inactive rows ---------------------------------------------------
         if lid in obs_lists:
+            haul_now = _latest_haul(sl)
+            if haul_now is not None and haul_now > 0 and _sword(sl) not in ("red", "yellow"):
+                # Latest wave brought loot: the target is productive again, so it must not sit in
+                # observation. Keep the original row (or put it back) and drop the observation copy.
+                decisions.append({**d, "disposition": "restore", "reason": "observation_restored_haul",
+                                  "detail": f"latest haul={haul_now}; leave observation"})
+                continue
             decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation", "detail": ""})
             continue
         if (
@@ -339,9 +361,13 @@ def classify_rows(
             and d["source_village_id"] is not None
             and (int(d["source_village_id"]), int(sl["x"]), int(sl["y"])) in obs_coords
         ):
-            decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation",
-                              "detail": "observation copy exists; remove original once running == 0"})
-            continue
+            haul_now = _latest_haul(sl)
+            if not (haul_now is not None and haul_now > 0 and _sword(sl) not in ("red", "yellow")):
+                decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation",
+                                  "detail": "observation copy exists; remove original once running == 0"})
+                continue
+            # Latest wave brought loot: the observation copy is removed by the restore step and this
+            # original row goes back to the normal classification below (surplus reopen / sword logic).
         if not oasis_list:
             entries = by_xy.get((int(sl["x"]), int(sl["y"])), [])
             others = [o for o in entries if o is not sl]
@@ -631,6 +657,77 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
                 summary["errors"].append(f"delete:{_label(d)}")
         except Exception as exc:
             summary["errors"].append(f"{_label(d)}:{type(exc).__name__}")
+
+    # 1b. observation rows whose latest wave brought loot leave observation: keep the original row
+    # (back under normal reopen logic) or, if the original is already gone, put it back on a raiding
+    # list of the same source village; then delete the observation copy. Result: exactly one row.
+    restores = [d for d in decisions if d["disposition"] == "restore"]
+    if restores:
+        cur_lists, cur_slots = _read_lists(page)
+    for d in restores:
+        if actions >= max_actions:
+            break
+        svid = d["source_village_id"]
+        try:
+            obs_row = find_slot(cur_slots, d["list_id"], d["slot_id"])
+            if obs_row is None:
+                continue
+            names_now = {int(fl["id"]): str(fl.get("name") or "").strip() for fl in cur_lists if fl.get("id") is not None}
+            vid_now = {int(fl["id"]): _int(fl.get("village_id")) for fl in cur_lists if fl.get("id") is not None}
+
+            def _same_target(sl):
+                return _int(sl.get("x")) == d["x"] and _int(sl.get("y")) == d["y"]
+
+            originals = [sl for sl in cur_slots
+                         if _same_target(sl) and _int(sl.get("list_id")) in vid_now
+                         and not is_observation_list(names_now.get(_int(sl.get("list_id")), ""))
+                         and vid_now.get(_int(sl.get("list_id"))) == svid
+                         and not names_now.get(_int(sl.get("list_id")), "").lower().startswith("auto-dead-")]
+            if not originals:
+                cands = [sl for sl in cur_slots
+                         if _same_target(sl) and _int(sl.get("list_id")) in vid_now
+                         and not is_observation_list(names_now.get(_int(sl.get("list_id")), ""))
+                         and vid_now.get(_int(sl.get("list_id"))) == svid]
+                originals = cands
+            if not originals:
+                dest = [lid for lid, n in names_now.items()
+                        if vid_now.get(lid) == svid and not is_observation_list(n)
+                        and n.lower().startswith("dead")]
+                if not dest:
+                    dest = [lid for lid, n in names_now.items()
+                            if vid_now.get(lid) == svid and not is_observation_list(n)
+                            and not n.lower().startswith("auto-dead-")
+                            and not any(tok in n.lower() for tok in ("oasis", "wood-crop", "brick", "scout"))]
+                if not dest:
+                    summary["errors"].append(f"restore_no_list:{_label(d)}")
+                    continue
+                dest_id = max(dest, key=lambda lid: sum(1 for sl in cur_slots if _int(sl.get("list_id")) == lid))
+                if not _add_row(page, dest_id, d["x"], d["y"], (d["slot"].get("troops") or {})):
+                    summary["errors"].append(f"restore_add:{_label(d)}")
+                    continue
+                actions += 1
+                cur_lists, cur_slots = _read_lists(page)
+                originals = [sl for sl in cur_slots if _same_target(sl) and _int(sl.get("list_id")) == dest_id]
+                if not originals:
+                    summary["errors"].append(f"restore_unverified:{_label(d)}")
+                    continue
+                mutated = True
+            obs_row = find_slot(cur_slots, d["list_id"], d["slot_id"])
+            if obs_row is None:
+                continue
+            if running_attacks(obs_row):
+                continue
+            if _delete(page, d["list_id"], d["slot_id"]):
+                summary["moved"].append(f"{_label(d)} 觀察#{d['list_id']} -> {originals[0].get('list_id')} (latest haul>0)")
+                actions += 1
+                mutated = True
+                print(f"farm disposition restored {_label(d)} from 觀察#{d['list_id']} reason=observation_restored_haul "
+                      f"{d.get('detail') or ''}", flush=True)
+                cur_lists, cur_slots = _read_lists(page)
+            else:
+                summary["errors"].append(f"restore_delete_observation:{_label(d)}")
+        except Exception as exc:
+            summary["errors"].append(f"restore:{_label(d)}:{type(exc).__name__}:{exc}"[:200])
 
     # 2. observation moves: Natars zero-haul rows -> 觀察 of the same source village
     moves = [d for d in decisions if d["disposition"] == "observation" and not is_observation_list(d["list_name"])]

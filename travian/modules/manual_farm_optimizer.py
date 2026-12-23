@@ -1108,6 +1108,7 @@ def build_manual_optimization_plan(
         # Rows already copied to the observation list of the same source village are waiting to be
         # removed by farm disposition once their in-flight waves land; never reopen the original.
         obs_coords: set[tuple[int, int, int]] = set()
+        obs_haul_back: set[tuple[int, int, int]] = set()
         for _fl in farm_lists or []:
             if _fl.get("id") is None or "觀察" not in str(_fl.get("name") or ""):
                 continue
@@ -1117,6 +1118,11 @@ def build_manual_optimization_plan(
             for _sl in rows_by_lid.get(int(_fl["id"]), []):
                 if _sl.get("x") is not None and _sl.get("y") is not None:
                     obs_coords.add((int(_svid), int(_sl["x"]), int(_sl["y"])))
+                    _h = _extract_last_raid_haul(_sl)
+                    if _h is not None and _h > 0 and _slot_icon_code(_sl) not in ("2", "3"):
+                        # Latest wave brought loot: the observation copy is being removed, the
+                        # original row returns to the normal surplus reopen logic.
+                        obs_haul_back.add((int(_svid), int(_sl["x"]), int(_sl["y"])))
 
         for fl, lrows in opt_lists:
             lid = int(fl["id"])
@@ -1133,7 +1139,7 @@ def build_manual_optimization_plan(
                 if (lid, sid) in deleted_keys or (lid, sid) in deactivated_keys or (lid, sid) in dedupe_losers:
                     continue
                 xy = (int(sl["x"]), int(sl["y"]))
-                if (svid, xy[0], xy[1]) in obs_coords:
+                if (svid, xy[0], xy[1]) in obs_coords and (svid, xy[0], xy[1]) not in obs_haul_back:
                     continue
                 snap = snaps.get(xy)
                 # If snapshot_by_coord was provided and this coord is missing, target village is gone
