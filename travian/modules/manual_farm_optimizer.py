@@ -353,6 +353,23 @@ def ingest_manual_slot_raids(
     return recorded
 
 
+def _held_by_sword_reopen(holds: dict[str, Any] | None, lid: int, sl: dict, icon: str) -> bool:
+    if not holds:
+        return False
+    key = f"{int(lid)}:{int(sl['x'])}:{int(sl['y'])}"
+    raid_at = str(sl.get("raid_at") or "").strip()
+    held = (holds.get("reopened_red") or {}).get(key)
+    if isinstance(held, dict) and raid_at and str(held.get("raid_at") or "").strip() == raid_at:
+        return True
+    allowed = (holds.get("allow_yellow") or {}).get(key)
+    if isinstance(allowed, dict) and icon == "2":
+        return True
+    if isinstance(allowed, dict) and icon == "3" and raid_at and str(allowed.get("raid_at") or "").strip() == raid_at:
+        return True
+    return False
+
+
+
 def build_manual_optimization_plan(
     farm_lists: list[dict[str, Any]],
     slots: list[dict[str, Any]],
@@ -373,6 +390,7 @@ def build_manual_optimization_plan(
     excluded_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
     excluded_players: str | list[str] | tuple[str, ...] | set[str] | None = None,
     catapult_completed_at_by_vid: dict[int, float] | None = None,
+    sword_reopen_holds: dict[str, Any] | None = None,
     downsize_avg_fill: float = 0.35,
     downsize_last_fill: float = 0.50,
     upsize_avg_fill: float = 0.90,
@@ -571,6 +589,10 @@ def build_manual_optimization_plan(
 
             # 1c. Red / yellow sword lockout
             icon = _slot_icon_code(sl)
+            if icon in ("2", "3") and _held_by_sword_reopen(sword_reopen_holds, lid, sl, icon):
+                # Reopened after a red sword: the displayed report is the same old one, so wait
+                # for the new report before judging (same rule as farm_rules.farm_row_action).
+                icon = "1"
             if icon in ("2", "3"):
                 actions.append(ManualSlotAction(
                     action="deactivate",
@@ -1083,6 +1105,19 @@ def build_manual_optimization_plan(
         # Collect candidates: (sort_key, fl, sl, req_units_map, activate_reason, detail, need_upsize_to)
         reopen_candidates: list[tuple[tuple[float, float, int], dict, dict, dict[str, int], str, str, int | None]] = []
 
+        # Rows already copied to the observation list of the same source village are waiting to be
+        # removed by farm disposition once their in-flight waves land; never reopen the original.
+        obs_coords: set[tuple[int, int, int]] = set()
+        for _fl in farm_lists or []:
+            if _fl.get("id") is None or "觀察" not in str(_fl.get("name") or ""):
+                continue
+            _svid = _fl.get("village_id")
+            if _svid is None:
+                continue
+            for _sl in rows_by_lid.get(int(_fl["id"]), []):
+                if _sl.get("x") is not None and _sl.get("y") is not None:
+                    obs_coords.add((int(_svid), int(_sl["x"]), int(_sl["y"])))
+
         for fl, lrows in opt_lists:
             lid = int(fl["id"])
             svid = int(fl.get("village_id") or 0)
@@ -1098,6 +1133,8 @@ def build_manual_optimization_plan(
                 if (lid, sid) in deleted_keys or (lid, sid) in deactivated_keys or (lid, sid) in dedupe_losers:
                     continue
                 xy = (int(sl["x"]), int(sl["y"]))
+                if (svid, xy[0], xy[1]) in obs_coords:
+                    continue
                 snap = snaps.get(xy)
                 # If snapshot_by_coord was provided and this coord is missing, target village is gone
                 if snaps and snap is None:

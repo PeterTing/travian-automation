@@ -3990,6 +3990,7 @@ def run_dead_farm_cycle(
                 excluded_alliances=excl_alliances,
                 excluded_players=excl_players,
                 catapult_completed_at_by_vid=m_cata_done,
+                sword_reopen_holds=((config.get("automations") or {}).get("farm_list") or {}).get("rules") or {},
                 map_radius=map_radius,
             )
             m_max_acts = int(get_param(config, "dead_farm.manual_max_actions_per_cycle") or 150)

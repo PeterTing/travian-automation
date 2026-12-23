@@ -39,6 +39,7 @@ REASON_LABELS = {
     "oasis_troop_plan": "綠洲兵力計畫暫時關閉，兵力足夠時由前面重開",
     "oasis_red_sword": "綠洲紅劍關閉，最新戰報仍是紅劍",
     "settler_placeholder": "拓荒者佔位列（t10），刻意保持關閉",
+    "green_awaiting_surplus_reopen": "最新戰報已非紅／黃劍，回到正常剩餘兵力重開邏輯，等待來源村剩餘兵力足夠時重開",
     "unclassified_inactive": "停用但無法判定原因",
 }
 
@@ -356,9 +357,11 @@ def classify_rows(
             key = f"{lid}:{int(sl['x'])}:{int(sl['y'])}"
             rec = closed.get(key) or {}
             colour = _sword(sl)
-            if rec.get("reason") == "sword" and colour != "green":
+            if colour in ("red", "yellow"):
+                # Latest report is still a loss: the row stays off until it turns green again,
+                # whatever closed it (sword record or troop plan).
                 decisions.append({**d, "disposition": "special", "reason": "oasis_red_sword",
-                                  "detail": f"latest={colour or 'none'}"})
+                                  "detail": f"latest={colour} closed={rec.get('reason') or '-'}"})
             else:
                 decisions.append({**d, "disposition": "special", "reason": "oasis_troop_plan",
                                   "detail": f"closed={rec.get('reason') or '-'} latest={colour or 'none'}"})
@@ -373,9 +376,16 @@ def classify_rows(
                 decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation",
                                   "detail": f"last_haul={sl.get('last_raid_haul')} fail={tgt.get('fail_reason') or '-'}"})
                 continue
-            decisions.append({**d, "disposition": "special", "reason": "sword_pending_clear",
-                              "detail": f"latest={colour or 'none'} state={tgt.get('state') or '-'}"
-                                        + (" catapult_in_flight" if tvid in ctx["cata_inflight"] else "")})
+            if colour in ("red", "yellow"):
+                decisions.append({**d, "disposition": "special", "reason": "sword_pending_clear",
+                                  "detail": f"latest={colour} state={tgt.get('state') or '-'}"
+                                            + (" catapult_in_flight" if tvid in ctx["cata_inflight"] else "")})
+            else:
+                # Latest report is green (or none): the old sword no longer describes the target, so the
+                # row is back under the normal surplus reopen logic of manual_farm_optimizer.
+                decisions.append({**d, "disposition": "special", "reason": "green_awaiting_surplus_reopen",
+                                  "detail": f"latest={colour or 'none'} last_haul={sl.get('last_raid_haul')} "
+                                            f"troops={{{', '.join(f'{k}:{v}' for k, v in sorted((sl.get('troops') or {}).items()) if v)}}}"})
             continue
         troops = {k: _int(v, 0) or 0 for k, v in (sl.get("troops") or {}).items() if (_int(v, 0) or 0) > 0}
         if troops and set(troops) == {"t10"}:
