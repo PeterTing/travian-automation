@@ -129,7 +129,8 @@ class OasisRows(unittest.TestCase):
         self.assertEqual(rules.oasis_row_action(slot(active=False, icon="1"), state, 100), "candidate")
         row = slot(active=False, icon="3")
         state["closed"][rules.row_key(row)] = {"reason": "sword"}
-        self.assertEqual(rules.oasis_row_action(row, state, 100), "closed")
+        # Still red, but a closed row never gets a new report: it is a candidate for clearing again.
+        self.assertEqual(rules.oasis_row_action(row, state, 100), "candidate")
         state["closed"][rules.row_key(row)] = {"reason": "plan"}
         self.assertEqual(rules.oasis_row_action(row, state, 100), "candidate")
 

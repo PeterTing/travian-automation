@@ -912,7 +912,9 @@ class ZeroOpenOasisAutoOpenTests(DynamicOasisClearing):
         # Opens 483:11 first, then 707:12, stops before 707:13
         self.assertEqual(self.calls["open"], ["s48311", "s70712"])
 
-    def test_red_sword_closed_row_in_zero_open_list_stays_protected(self):
+    def test_red_sword_closed_row_in_zero_open_list_is_cleared_and_reopened(self):
+        # A closed row never raids again, so a still-red sword close must not stay closed forever:
+        # it becomes a candidate and is reopened only after its own clearing wave.
         self.lists = [{"id": 707, "name": "oasis-2", "village_id": 500, "order": 0}]
         self.slots = [
             row(707, 10, 0, active=False, icon="3"),
@@ -921,7 +923,8 @@ class ZeroOpenOasisAutoOpenTests(DynamicOasisClearing):
         self.home = {"t4": 500, "t5": 500, "t6": 500}
         state = {"closed": {rules.row_key(self.slots[0]): {"reason": "sword", "at": NOW - 300, "color": "red"}}}
         self.run_round(state=state)
-        self.assertEqual(self.calls["open"], ["s70711"])
+        self.assertEqual(self.calls["open"], ["s70710", "s70711"])
+        self.assertIn(10, [x for x, _ in self.calls["clear"]])
 
     def test_sword_closed_row_with_later_green_report_returns_to_plan(self):
         # Peter 2026-12-23: oasis rows closed by a red sword whose latest report is green again

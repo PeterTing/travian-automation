@@ -408,9 +408,11 @@ def oasis_row_action(slot: dict, state: dict, now: float) -> str:
             # Peter 2026-12-23: a sword close is not permanent. Once a later report is
             # green again the row returns to the normal oasis logic and the troop plan
             # may reopen it from the front.
-            if color == "green":
-                return "candidate"
-            return "closed"
+            # A closed row never raids, so its report never changes: treating a still red/yellow
+            # sword close as permanently "closed" left it stuck forever (live 180|147, 63|47, 73|41).
+            # It is a candidate again; the troop plan clears it with a clearing wave before reopening
+            # from the front, like any other inactive oasis row.
+            return "candidate"
         return "candidate"
     status = grace_status(slot, state["grace"].get(key), now)
     if status == "waiting":

@@ -555,6 +555,24 @@ def _overlay_report_owners(db, server: str, snaps: dict) -> int:
 
 
 
+def _is_raid_history_list(list_name: str | None) -> bool:
+    """auto-dead-* lists plus the manual non-oasis raid lists (dead, dead-h, fat, ...).
+
+    Manual lists are auto-managed too (manual_farm_optimizer), so their lastRaid is raid
+    evidence for the same targets. Oasis, scout, waiting and observation lists are excluded.
+    """
+    if is_managed_dead_farm_list(list_name):
+        return True
+    low = str(list_name or "").strip().lower()
+    if not low or low.startswith("auto-dead"):
+        return False
+    if "觀察" in low or "scout" in low or low in {"auto-dead-waiting"}:
+        return False
+    if any(tok in low for tok in ("oasis", "wood-crop", "brick-iron", "brick-icon", "spawn", "timer")):
+        return False
+    return True
+
+
 def ingest_managed_slot_last_raids(
     store: DeadFarmStore,
     server: str,
@@ -600,7 +618,7 @@ def ingest_managed_slot_last_raids(
             continue
         lid = sl.get("list_id")
         lname = str(sl.get("list_name") or (lname_by_lid.get(int(lid), "") if lid is not None else "")).strip()
-        if not is_managed_dead_farm_list(lname) or lname.lower() in skip:
+        if not _is_raid_history_list(lname) or lname.lower() in skip:
             continue
         xy = (int(sl["x"]), int(sl["y"]))
         tvid = sl.get("target_id") or target_vid_by_coord.get(xy)
@@ -2838,6 +2856,8 @@ def run_dead_farm_cycle(
         raid_summary = db.raid_sword_summary(server)
         live_sword_by_tvid: dict[int, str] = {}
         live_sword_active: dict[int, bool] = {}
+        live_sword_at: dict[int, float] = {}
+        from travian.modules.patrol import _unix_time as _sw_unix
         for sl in live_slots or []:
             if sl.get("x") is None or sl.get("y") is None:
                 continue
@@ -2848,7 +2868,7 @@ def run_dead_farm_cycle(
                     if fl.get("id") is not None and int(fl["id"]) == int(lid):
                         lname = str(fl.get("name") or "").strip()
                         break
-            if not is_managed_dead_farm_list(lname) or lname.lower() in {
+            if not _is_raid_history_list(lname) or lname.lower() in {
                 pending_list_name.lower(),
                 failed_list_name.lower(),
             }:
@@ -2866,9 +2886,18 @@ def run_dead_farm_cycle(
                     prev = live_sword_by_tvid.get(tvid)
                     prev_act = live_sword_active.get(tvid, False)
                     rank = {"green": 0, "yellow": 1, "red": 2}
-                    if prev is None or (is_act and not prev_act) or (is_act == prev_act and rank[colour] > rank[prev]):
+                    at = _sw_unix(sl.get("raid_at"))
+                    at = float(at) if at is not None else -1.0
+                    prev_at = live_sword_at.get(tvid, -1.0)
+                    # The newest lastRaid describes the target now; ties fall back to active/worse colour.
+                    if (
+                        prev is None
+                        or at > prev_at
+                        or (at == prev_at and ((is_act and not prev_act) or (is_act == prev_act and rank[colour] > rank[prev])))
+                    ):
                         live_sword_by_tvid[tvid] = colour
                         live_sword_active[tvid] = is_act
+                        live_sword_at[tvid] = at
         for t in all_targets:
             tvid = int(t["village_id"])
             latest = (raid_summary.get(tvid) or {}).get("latest_sword")
@@ -2899,6 +2928,30 @@ def run_dead_farm_cycle(
                     next_scout_after=float(ts) + float(get_param(config, "dead_farm.rescout_cooldown_hours")) * 3600.0,
                     updated_at=ts,
                 )
+        # A target locked earlier for a red/yellow raid whose newest report (live lastRaid on any
+        # managed or manual list, else raid_history) is green is no longer sword-locked.
+        released = []
+        for t in all_targets:
+            tvid = int(t["village_id"])
+            if tvid in sword_locked:
+                continue
+            if not str(t.get("fail_reason") or "").startswith(("raid_red_sword", "raid_yellow_sword")):
+                continue
+            live_c = live_sword_by_tvid.get(tvid)
+            latest = (raid_summary.get(tvid) or {}).get("latest_sword")
+            if live_c == "green" or (live_c is None and latest == "green"):
+                db.update_target(
+                    server,
+                    tvid,
+                    state="scouted_ready",
+                    fail_reason=None,
+                    has_defenders=0,
+                    updated_at=ts,
+                )
+                released.append(f"{t['x']}|{t['y']}")
+        if released:
+            all_targets = db.list_targets(server)
+            print("dead_farm: sword lockout released (latest green) " + " ".join(released), flush=True)
         if sword_locked:
             all_targets = db.list_targets(server)
             print(

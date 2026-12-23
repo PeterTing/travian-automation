@@ -63,10 +63,15 @@ class SlotIngestTests(unittest.TestCase):
         self.assertEqual(len(self.rows(6457)), 1)
 
     def test_skips_manual_lists_and_rows_without_raid(self):
+        # Manual non-oasis lists are raid evidence too; oasis / observation lists and rows without raid are skipped.
         lists = [{"id": 1, "name": "dead", "village_id": 17314},
-                 {"id": 2, "name": "auto-dead-probe", "village_id": 17314}]
-        slots = [mslot(1, 11, 700, 1, 1), mslot(2, 12, 701, 2, 2, at=None)]
-        self.assertEqual(dfa.ingest_managed_slot_last_raids(self.store, SERVER, lists, slots, {}, now=1.0), 0)
+                 {"id": 2, "name": "auto-dead-probe", "village_id": 17314},
+                 {"id": 3, "name": "oasis-1", "village_id": 17314},
+                 {"id": 4, "name": "觀察", "village_id": 17314}]
+        slots = [mslot(1, 11, 700, 1, 1), mslot(2, 12, 701, 2, 2, at=None),
+                 mslot(3, 13, 702, 3, 3), mslot(4, 14, 703, 4, 4)]
+        self.assertEqual(dfa.ingest_managed_slot_last_raids(self.store, SERVER, lists, slots, {}, now=1.0), 1)
+        self.assertEqual(len(self.rows(700)), 1)
 
 
 class SummaryDedupeTests(unittest.TestCase):
