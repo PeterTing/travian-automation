@@ -56,8 +56,12 @@ COOLDOWN_SECONDS = {
 }
 CLEAR_COUNT = 200
 
-# Clearing cavalry per tribe. Egyptians and Spartans do not clear.
+# Clearing cavalry per tribe. Egyptians clear with Resheph Chariot (t6, attack 110);
+# without a clearing unit their closed oasis rows could never be cleared and reopened
+# (live 00-1C: all 11 oasis rows off, plan wanted to open 3 but every clear was tribe_off).
+# Spartans do not clear.
 CLEAR_UNIT = {
+    6: "t6",  # Egyptian Resheph Chariot
     3: "t4",  # Gaul Theutates Thunder
     7: "t4",  # Hun Steppe Rider
     1: "t5",  # Roman Equites Imperatoris
