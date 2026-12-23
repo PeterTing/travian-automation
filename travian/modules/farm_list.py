@@ -1647,10 +1647,10 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 continue
             farm_list = info.get(str(slot.get("list_id"))) or {"id": slot.get("list_id")}
             village_key = str(farm_list.get("village_id") or "")
-            # Only a Teuton clearing wave (Clubswingers) is slower than the follow-up.
-            if tribe_of(village_key) != 2:
-                pass
-            elif time.time() < float(item.get("not_before") or 0):
+            # follow_after is only recorded when the follow-up is faster than the clearing wave
+            # (by actual speeds, any tribe: Teuton Clubswingers, Egyptian Anhur Guards after
+            # Resheph Chariots, ...). Wait for not_before whatever the tribe.
+            if time.time() < float(item.get("not_before") or 0):
                 continue
             state["follow_after"].pop(key, None)
             follow_single(farm_list, slot, tribe_of(village_key))
