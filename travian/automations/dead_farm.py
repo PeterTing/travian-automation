@@ -532,6 +532,29 @@ def _slot_total_booty(slot: dict) -> tuple[int, int] | None:
         return None
 
 
+def _overlay_report_owners(db, server: str, snaps: dict) -> int:
+    """Replace snapshot owner fields with newer lastRaid-report defenders (coord -> snapshot dict)."""
+    try:
+        from travian.modules.farm_owner_reports import effective_owners
+        owners = effective_owners(db.db_path, server)
+    except Exception:
+        return 0
+    changed = 0
+    for _xy, snap in (snaps or {}).items():
+        try:
+            o = owners.get(int(snap.get("village_id")))
+        except (TypeError, ValueError):
+            continue
+        if o and o.get("owner_source") == "report":
+            snap["player_id"] = o.get("player_id")
+            snap["player_name"] = o.get("player_name") or ""
+            snap["alliance_id"] = o.get("alliance_id")
+            snap["alliance_name"] = o.get("alliance_name") or ""
+            changed += 1
+    return changed
+
+
+
 def ingest_managed_slot_last_raids(
     store: DeadFarmStore,
     server: str,
@@ -2501,6 +2524,7 @@ def run_dead_farm_cycle(
                     (server, _ms_ld),
                 ):
                     _ms_snaps[(int(_sr["x"]), int(_sr["y"]))] = dict(_sr)
+        _overlay_report_owners(db, server, _ms_snaps)
 
         _ms_enrolled = 0
         for _fl in (live_farm_lists or []):
@@ -3804,6 +3828,7 @@ def run_dead_farm_cycle(
                             target_vid_by_coord[_xy] = int(_sr["village_id"])
             except Exception:
                 pass
+            _overlay_report_owners(db, server, snap_by_coord)
             tgt_by_coord = {(int(t["x"]), int(t["y"])): t for t in all_targets}
             for _xy, _t in tgt_by_coord.items():
                 target_vid_by_coord.setdefault(_xy, int(_t["village_id"]))

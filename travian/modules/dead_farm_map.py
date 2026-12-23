@@ -1117,7 +1117,21 @@ class DeadFarmStore:
                     "SELECT * FROM dead_farm_targets WHERE server = ? ORDER BY village_id ASC",
                     (server,),
                 ).fetchall()
-        return [dict(row) for row in rows]
+        out = [dict(row) for row in rows]
+        # Report-observed owners newer than the daily snapshot (e.g. Natars village conquered by ASI).
+        try:
+            from travian.modules.farm_owner_reports import effective_owners
+            owners = effective_owners(self.db_path, server)
+            for t in out:
+                o = owners.get(int(t["village_id"]))
+                if o and o.get("owner_source") == "report":
+                    t["player_id"] = o.get("player_id")
+                    t["player_name"] = o.get("player_name") or ""
+                    t["alliance_id"] = o.get("alliance_id")
+                    t["alliance_name"] = o.get("alliance_name") or ""
+        except Exception:
+            pass
+        return out
 
     def update_target(self, server: str, village_id: int, **fields) -> dict | None:
         if not fields:

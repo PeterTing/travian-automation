@@ -2165,6 +2165,15 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         elif kinds.get(key) == "farm":
             farm_rows(farm_list, rows)
 
+    # Owner changes seen in lastRaid reports (e.g. Natars village conquered by ASI):
+    # deactivate in-flight rows, delete rows with running == 0, on every non-oasis list.
+    owner_guard = {}
+    try:
+        from travian.modules.farm_owner_reports import run_owner_guard
+        owner_guard = run_owner_guard(page, slots, lists, kinds, now=now)
+    except Exception as error:
+        print(f"farm owner guard failed: {type(error).__name__}: {error}", flush=True)
+
     _save_patrol(patrol_state)
     print(
         f"farm check startup={startup} closed={stats['closed']} cleared={stats['cleared']} "
