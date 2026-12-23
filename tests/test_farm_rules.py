@@ -208,8 +208,10 @@ class ClearWave(unittest.TestCase):
         self.assertIsNone(rules.follow_delay_until(1000.0, 3000.0, 3000.0))
         self.assertIsNone(rules.follow_delay_until(1000.0, 3000.0, 3500.0))
 
-    def test_egyptian_and_spartan_do_not_clear(self):
-        self.assertEqual(rules.clear_wave(6, {"t6": 1}, {"t6": 999}, ["t6"])["skip"], "tribe_off")
+    def test_egyptian_clears_with_chariot_and_spartan_does_not(self):
+        wave = rules.clear_wave(6, {"t5": 2}, {"t6": 999, "t5": 999}, ["t5", "t6"])
+        self.assertNotIn("skip", wave)
+        self.assertIn("t6", wave["units"])
         self.assertEqual(rules.clear_wave(8, {"t6": 1}, {"t6": 999}, ["t6"])["skip"], "tribe_off")
 
     def test_missing_slowest(self):
