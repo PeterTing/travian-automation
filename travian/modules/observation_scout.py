@@ -175,6 +175,18 @@ def run_observation_scouts(db, server: str, lists: list[dict], slots: list[dict]
             continue
         if state == "excluded":
             continue
+        if (
+            state == "scout_failed_inactive"
+            and reason.startswith("zero_haul_cranny")
+            and t.get("last_scout_at") is None
+            and str(t.get("farm_list_name") or "") == "auto-dead-failed"
+        ):
+            # Undo the zero-haul lockout that overwrote a fresh observation enrollment before any
+            # scout report arrived, so the target is scouted instead of waiting out the cooldown.
+            db.update_target(server, vid, state="scout_def_queued", farm_list_name="manual:觀察",
+                             fail_reason="", next_scout_after=None, slot_active=0, updated_at=ts)
+            out["queued"].append(f"{xy[0]}|{xy[1]}:restore_after_zero_haul_lockout")
+            continue
         with db._connect() as conn:
             res_at = _latest_resource_scout_at(conn, server, vid)
             hauled = _ever_hauled(conn, server, vid)

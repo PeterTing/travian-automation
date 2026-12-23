@@ -3137,6 +3137,11 @@ def run_dead_farm_cycle(
             tvid = int(t["village_id"])
             if tvid in sword_locked:
                 continue
+            if (int(t["x"]), int(t["y"])) in observation_coords:
+                # Observation targets are zero-haul by definition; locking them here overwrote the
+                # observation scout enrollment (live 19:05: 48 of 52 became scout_failed_inactive).
+                # Their cranny decision is made by observation_scout from the scout report.
+                continue
             item = raid_summary.get(tvid) or {}
             reason = str(t.get("fail_reason") or "")
             if reason.startswith("zero_haul_cranny"):
