@@ -4209,6 +4209,14 @@ def run_dead_farm_cycle(
         for vid, splan in sync_plans.items():
             rest_actions = [a for a in splan.actions if a.action not in ("deactivate", "delete")]
             rest_actions.sort(key=lambda a: (_action_prio.get(str(a.action), 5), int(a.village_id)))
+            # Inactive rows the plan wants active must be switched on before troop-count
+            # edits of already-active rows consume the per-village UI time budget.
+            def _inactive_reopen_rank(a):
+                meta = ((effective_slots_by_village or {}).get(int(vid), {}) or {}).get(int(a.village_id)) or {}
+                if bool(getattr(a, "active", False)) and meta.get("active") is False:
+                    return 0
+                return 1
+            rest_actions.sort(key=_inactive_reopen_rank)
             try:
                 _here = (effective_slots_by_village or {}).get(vid, {}) or {}
                 _off = [
@@ -4389,6 +4397,62 @@ def run_dead_farm_cycle(
         except Exception as exc:
             print(f"dead_farm: post-sync live reread failed: {type(exc).__name__}", flush=True)
 
+
+    # Inactive auto-dead tier/probe rows whose latest report is green with loot, and whose
+    # sync plan does not keep them off, must be switched on. The troop-update path can leave
+    # them off (live auto-dead-1-10@02 XAGUSD -139|-61 stayed off after a completed sync).
+    if page is not None and not effective_dry_run:
+        try:
+            from travian.modules.farm_list import activate_slot as _reopen_activate, open_farm_lists as _reopen_open
+            _keep_off = set()
+            for _sp in (sync_plans or {}).values():
+                for _a in getattr(_sp, "actions", []) or []:
+                    if not bool(getattr(_a, "active", False)):
+                        _keep_off.add((int(_a.x), int(_a.y)))
+            _ctx = after if "after" in locals() and isinstance(after, dict) else load_live_dead_farm_context(page, config, db, server)
+            _lists = _ctx.get("farm_lists") or []
+            _names = {int(fl["id"]): str(fl.get("name") or "").strip() for fl in _lists if fl.get("id") is not None}
+            _waiting = {str(pending_list_name).lower(), str(failed_list_name).lower(), "auto-dead-waiting", "auto-dead-failed", "auto-dead-pending"}
+            _locked_xy = set(player_locked_coords or set())
+            _opened = False
+            _reopened = []
+            _reopen_fail = []
+            for sl in _ctx.get("slots") or []:
+                if sl.get("active") or sl.get("x") is None or sl.get("y") is None or sl.get("list_id") is None or sl.get("slot_id") is None:
+                    continue
+                lid = int(sl["list_id"])
+                lname = str(sl.get("list_name") or _names.get(lid, "")).strip()
+                low = lname.lower()
+                if not low.startswith("auto-dead-") or low in _waiting:
+                    continue
+                if _slot_has_running_attacks(sl):
+                    continue
+                if not _latest_green_with_haul(sl):
+                    continue
+                xy = (int(sl["x"]), int(sl["y"]))
+                if xy in _keep_off or xy in _locked_xy:
+                    continue
+                if not _opened:
+                    _reopen_open(page, fresh=True)
+                    _opened = True
+                ok = _reopen_activate(page, lid, sl["slot_id"])
+                if not ok:
+                    _reopen_open(page, fresh=True)
+                    ok = _reopen_activate(page, lid, sl["slot_id"])
+                label = f"{lname} {xy[0]}|{xy[1]}"
+                if ok:
+                    sl["active"] = True
+                    _reopened.append(label)
+                else:
+                    _reopen_fail.append(label)
+            if _reopened or _reopen_fail:
+                print(
+                    "dead_farm: green-haul inactive reopen "
+                    + f"opened={_reopened} failed={_reopen_fail}",
+                    flush=True,
+                )
+        except Exception as _re_exc:
+            print(f"dead_farm: green-haul inactive reopen skipped {type(_re_exc).__name__}: {_re_exc}", flush=True)
 
     # 4d. Tightly-capped clutter cleanup LAST: drain legacy inactive rows from active auto-dead-*
     # lists and legacy auto-dead-failed/pending without ever blocking player_pause, manual_opt, or oasis sends.
