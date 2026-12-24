@@ -397,8 +397,8 @@ def oasis_row_action(slot: dict, state: dict, now: float) -> str:
     "ownership"   left alone, reported once
     "closed"      switched off earlier by a red sword after a clear; Peter decides
     "grace"       just reopened; old swords are ignored until the follow-up lands
-    "close_red"   the follow-up wave also came back red: switch off and report
-    "clear"       red sword on an open row: clear, then send
+    "close_red"   the follow-up wave also came back red/yellow: switch off and report
+    "clear"       red/yellow sword on an open row: clear, then send
     "candidate"   off row inside a list in use: may be cleared and reopened
     "ok"          keep sending
     """
@@ -422,8 +422,8 @@ def oasis_row_action(slot: dict, state: dict, now: float) -> str:
     if status == "waiting":
         return "grace"
     if status == "landed":
-        return "close_red" if color == "red" else "ok"
-    if color == "red":
+        return "close_red" if color in ("red", "yellow") else "ok"
+    if color in ("red", "yellow"):
         return "clear"
     return "ok"
 
@@ -1167,6 +1167,38 @@ def outbound_clearing_wave(state: dict, row_k: str, now: float) -> dict | None:
         if sent_at - 60.0 <= float(now) < return_at and (best is None or sent_at > best["sent_at"]):
             best = dict(wave, sent_at=sent_at, lands_at=lands_at, return_at=return_at)
     return best
+
+
+def can_reuse_clearing_wave(
+    wave: dict | None,
+    slot: dict,
+    closed: dict | None,
+    now: float,
+) -> bool:
+    """Whether an earlier recorded clearing wave may be reused without sending a fresh clear.
+
+    Before the wave lands (now < lands_at) we never send a duplicate clearing wave.
+    Once the wave has already landed (now >= lands_at), do NOT reuse it if the row shows
+    a red/yellow report from after landing (or unparseable time) or was closed for sword
+    after landing: animals remain, so reopening onto that wave would just feed losses.
+    """
+    if not isinstance(wave, dict):
+        return False
+    lands_at = float(wave.get("lands_at") or 0.0)
+    if lands_at <= 0:
+        return False
+    if float(now) < lands_at:
+        return True
+    closed_rec = closed if isinstance(closed, dict) else {}
+    if closed_rec.get("reason") == "sword":
+        closed_at = float(closed_rec.get("at") or 0.0)
+        if closed_at <= 0 or closed_at >= lands_at - GRACE_SLACK_SECONDS:
+            return False
+    if slot_color(slot) in ("red", "yellow"):
+        report_at = unix_time(slot.get("raid_at"))
+        if report_at is None or report_at >= lands_at - GRACE_SLACK_SECONDS:
+            return False
+    return True
 
 
 def clearing_waves_inflight(state: dict, village_key: str, now: float) -> dict[str, int]:

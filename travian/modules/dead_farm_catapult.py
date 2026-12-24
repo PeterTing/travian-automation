@@ -76,7 +76,7 @@ _BLDG_RE: dict[str, str] = {
     "residence": r"(?:行[宮宫]|Residence)",
     "palace": r"(?:皇[宮宫]|Palace)",
     "command_center": r"(?:指[揮挥]中心|Command\s*Center)",
-    "wall": r"(?:城[牆墙]|Palisade|Earth\s*Wall|Makeshift\s*Wall|Stone\s*Wall|\bWall\b)",
+    "wall": r"(?:城[牆墙墻]|土[牆墙墻]|木[牆墙墻]|木[柵栅][欄栏]?|石[牆墙墻]|[臨临][時时](?:的|城)?[牆墙墻]|防[禦御][牆墙墻]|Palisade|Earth\s*Wall|Makeshift\s*Wall|Stone\s*Wall|Defensive\s*Wall|\bWall\b)",
 }
 # Building outcome lines are parsed per building from the report's "資訊" (info) lines, so every
 # hit on the same building in one report is seen and collapsed to the final level.
@@ -289,6 +289,17 @@ def catapults_needed_for_level(level: int) -> int:
     return max(4, math.ceil((lvl * lvl + lvl + 1) / 5.5) + 2)
 
 
+def rams_needed_for_wall(level: int) -> int:
+    """Return safe ram (t7) count to demolish a level-L wall to 0 in one wave.
+
+    Travian T4.6 catapult dropdowns do not include walls; only rams demolish walls.
+    Uses conservative durability (5.0, Teuton/Egyptian) and morale headroom so Natars
+    walls of unknown tribe drop to 0 in a single normal attack (lv1 -> 10 rams).
+    """
+    lvl = max(1, int(level))
+    return max(10, math.ceil(lvl * 7.5 + 2.5))
+
+
 def _select_escort(
     village: VillageSupply,
     target: dict,
@@ -371,7 +382,7 @@ def plan_catapult_demolitions(
     eligible_villages = [
         v for v in villages
         if _matches_village_filter(v, vfilter)
-        and int((v.available_troops or {}).get("t8", 0) or 0) >= 4
+        and (int((v.available_troops or {}).get("t8", 0) or 0) >= 4 or int((v.available_troops or {}).get("t7", 0) or 0) >= 10)
     ]
     if not eligible_villages:
         return []
@@ -433,9 +444,10 @@ def plan_catapult_demolitions(
     for _, t, (btype, gid, lvl) in scored:
         if len(plans) >= limit:
             break
-        need_catas = catapults_needed_for_level(lvl)
+        siege_unit = "t7" if btype == "wall" else "t8"
+        need_catas = rams_needed_for_wall(lvl) if btype == "wall" else catapults_needed_for_level(lvl)
         tx, ty = int(t["x"]), int(t["y"])
-        # Pick closest eligible village that has enough t8 + escort surplus
+        # Pick closest eligible village that has enough siege (t8 for buildings, t7 rams for walls) + escort surplus
         by_dist = sorted(
             eligible_villages,
             key=lambda v: toroidal_distance(v.x, v.y, tx, ty, map_radius=map_radius),
@@ -445,13 +457,13 @@ def plan_catapult_demolitions(
             if dist > float(max_distance):
                 continue
             rem = remaining[v.village_id]
-            if int(rem.get("t8", 0)) < need_catas:
+            if int(rem.get(siege_unit, 0)) < need_catas:
                 continue
             esc = _select_escort(v, t, rem, max_expected_loss=max_expected_loss)
             if esc is None:
                 continue
             esc_unit, esc_cnt = esc
-            rem["t8"] = rem.get("t8", 0) - need_catas
+            rem[siege_unit] = rem.get(siege_unit, 0) - need_catas
             rem[esc_unit] = rem.get(esc_unit, 0) - esc_cnt
             plans.append(
                 CatapultPlan(
@@ -670,9 +682,11 @@ def send_catapult_attack(
         village_on_form,
     )
 
+    siege_unit = "t7" if plan.building_type == "wall" else "t8"
+    result["siege_unit"] = siege_unit
     _goto(page, _send_url(plan.source_village_id))
     try:
-        page.locator('input[name="t8"], input[name$="[t8]"]').first.wait_for(timeout=8_000)
+        page.locator(f'input[name="{siege_unit}"], input[name$="[{siege_unit}]"]').first.wait_for(timeout=8_000)
     except Exception:
         result["error"] = "rally_point_send_form_missing"
         return result
@@ -683,8 +697,8 @@ def send_catapult_attack(
         return result
 
     home = _home_troops(page) or {}
-    if int(home.get("t8", 0) or 0) < plan.catapults:
-        result["error"] = f"insufficient_t8:have={home.get('t8', 0)},need={plan.catapults}"
+    if int(home.get(siege_unit, 0) or 0) < plan.catapults:
+        result["error"] = f"insufficient_{siege_unit}:have={home.get(siege_unit, 0)},need={plan.catapults}"
         return result
     esc_have = int(home.get(plan.escort_unit, 0) or 0)
     if esc_have - int(min_escort_reserve) < plan.escort_count:
@@ -694,15 +708,15 @@ def send_catapult_attack(
         )
         return result
 
-    t8_field = page.locator('input[name="t8"], input[name$="[t8]"]')
+    siege_field = page.locator(f'input[name="{siege_unit}"], input[name$="[{siege_unit}]"]')
     esc_field = page.locator(f'input[name="{plan.escort_unit}"], input[name$="[{plan.escort_unit}]"]')
-    if t8_field.count() == 0 or esc_field.count() == 0:
+    if siege_field.count() == 0 or esc_field.count() == 0:
         result["error"] = "unit_inputs_missing"
         return result
-    _set_input(t8_field.first, str(plan.catapults))
+    _set_input(siege_field.first, str(plan.catapults))
     _set_input(esc_field.first, str(plan.escort_count))
 
-    form = t8_field.first.locator("xpath=ancestor::form[1]")
+    form = siege_field.first.locator("xpath=ancestor::form[1]")
     x_box = form.locator('input[name="x"], input[name="xCoord"]')
     y_box = form.locator('input[name="y"], input[name="yCoord"]')
     if x_box.count() == 0 or y_box.count() == 0:
@@ -745,10 +759,22 @@ def send_catapult_attack(
         result["error"] = f"confirm_target_mismatch:{wanted}"
         return result
 
-    # Select target building (Residence/Palace/Command Center) — never send Random
-    if not _select_catapult_target_option(page, plan.building_type, plan.building_gid):
-        result["error"] = f"catapult_target_option_missing:{plan.building_type}({plan.building_gid})"
-        return result
+    # Walls cannot be targeted in Travian T4.6 catapult dropdowns; rams (t7) hit walls automatically.
+    # For Residence/Palace/Command Center, explicitly select the building — never send Random.
+    if plan.building_type != "wall":
+        if not _select_catapult_target_option(page, plan.building_type, plan.building_gid):
+            try:
+                _opts = page.evaluate(
+                    """() => {
+                        const s = document.querySelector('select[name*="catapultTarget"], select[name="kata"], select[name$="[kata]"]');
+                        return s ? Array.from(s.options || []).map(o => [String(o.value), String(o.textContent || '').trim()]).slice(0, 40) : [];
+                    }"""
+                )
+            except Exception:
+                _opts = []
+            print(f"dead_farm: catapult dropdown missing {plan.building_type}({plan.building_gid}) opts={_opts}", flush=True)
+            result["error"] = f"catapult_target_option_missing:{plan.building_type}({plan.building_gid})"
+            return result
 
     duration = confirm_duration(page)
     result["duration"] = duration
@@ -1025,7 +1051,12 @@ def apply_catapult_report(
         col = BUILDING_COLUMN.get(oc.building_type)
         if not col:
             continue
-        store.update_target(server, target_village_id, **{col: int(oc.new_level)})
+        _upd = {col: int(oc.new_level)}
+        if oc.building_type == "wall" and int(oc.new_level) == 0:
+            _cur_t = store.get_target(server, target_village_id)
+            if _cur_t and str(_cur_t.get("fail_reason") or "") == "observation_wall_target":
+                _upd["fail_reason"] = ""
+        store.update_target(server, target_village_id, **_upd)
         # Level 0 closes the mission as completed whether this wave demolished the building or it
         # was already gone (T-48 behaviour); the note records which, plus any random-shot hits.
         status = "completed" if oc.new_level == 0 else "partial"
@@ -1067,6 +1098,7 @@ class CatapultBattleReport:
     defenders: dict[str, int]
     defender_unknown: bool
     sword_color: str  # "green" | "yellow" | "red"
+    has_rams: bool = False
 
 
 def parse_catapult_battle_report_html(html: str) -> CatapultBattleReport:
@@ -1098,6 +1130,7 @@ def parse_catapult_battle_report_html(html: str) -> CatapultBattleReport:
         attacker_sent_total=atk_sent,
         attacker_lost_total=atk_lost,
         has_catapults=attacker_troops.get("t8", 0) > 0,
+        has_rams=attacker_troops.get("t7", 0) > 0,
         has_defenders=bool(defenders),
         defenders=defenders,
         defender_unknown=def_unknown,
@@ -1340,7 +1373,8 @@ def fetch_and_ingest_catapult_reports(
                     }"""
                 ) or ""
                 battle = parse_catapult_battle_report_html(html)
-                if not battle.outcomes and not battle.has_catapults:
+                is_wall_mission = str(mission.get("building_type") or "") == "wall"
+                if not battle.outcomes and not battle.has_catapults and not (is_wall_mission and battle.has_rams):
                     continue
                 res = apply_catapult_battle_report(
                     store,

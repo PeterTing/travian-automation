@@ -830,6 +830,9 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
     for d in cands:
         if actions >= max_actions:
             break
+        orig_now = find_slot(cur_slots, d["list_id"], d["slot_id"])
+        if orig_now is None or orig_now.get("active") or running_attacks(orig_now):
+            continue
         svid = d["source_village_id"]
         try:
             waiting = next((fl for fl in cur_lists if str(fl.get("name") or "").strip().lower() == "auto-dead-waiting"

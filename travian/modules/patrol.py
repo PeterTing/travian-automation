@@ -1085,6 +1085,14 @@ def send_clear_wave(page, *, village_id, x: int, y: int, decide, dry_run: bool =
     if confirm.count() == 0:
         confirm = page.locator("button.rallyPointConfirm")
     if confirm.count() == 0:
+        for _ in range(10):
+            page.wait_for_timeout(400)
+            confirm = page.locator("button#confirmSendTroops")
+            if confirm.count() == 0:
+                confirm = page.locator("button.rallyPointConfirm")
+            if confirm.count() > 0:
+                break
+    if confirm.count() == 0:
         return {"ok": False, "reason": "confirm missing", "tribe": tribe}
     shown = page.evaluate("() => (document.body && document.body.innerText) || ''") or ""
     compact = (

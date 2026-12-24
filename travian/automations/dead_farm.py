@@ -120,6 +120,7 @@ def _visible_send_error(page) -> str:
 
 
 _SCOUT_SEND_FAILURES: dict[tuple[str, int], int] = {}
+_CATA_SKIP_UNTIL: dict[tuple[str, int], float] = {}
 
 
 def send_scout_wave(
@@ -4672,6 +4673,12 @@ def run_dead_farm_cycle(
             cata_allow = get_param(config, "dead_farm.catapult_allowed_alliances")
             alliance_policies = ((config.get("params") or {}).get("dead_farm") or {}).get("alliance_policies")
             busy_cata = db.active_or_recent_catapult_target_ids(server, cooldown_hours=cata_cooldown, now=ts)
+            # Prune expired deterministic-failure cooldowns so one broken target never hogs every slot.
+            for _sk_key, _sk_until in list(_CATA_SKIP_UNTIL.items()):
+                if _sk_until <= ts:
+                    _CATA_SKIP_UNTIL.pop(_sk_key, None)
+                elif _sk_key[0] == server:
+                    busy_cata.add(int(_sk_key[1]))
 
             # Build oasis-safe village supplies for catapult planning so escorts never starve oasis troops
             _fl_rules_cata = ((config.get("automations") or {}).get("farm_list") or {}).get("rules") or {}
@@ -4716,6 +4723,8 @@ def run_dead_farm_cycle(
                     _safe_troops = dict(_budget)
                     if "t8" in _home:
                         _safe_troops["t8"] = int(_home["t8"])
+                    if "t7" in _home:
+                        _safe_troops["t7"] = int(_home["t7"])
                     cata_village_supplies.append(_cata_replace(_v, available_troops=_safe_troops))
                 else:
                     cata_village_supplies.append(_v)
@@ -4763,7 +4772,11 @@ def run_dead_farm_cycle(
                     select_target_building as _cata_sel_bldg,
                 )
                 from travian.modules.dead_farm_map import toroidal_distance as _cata_tdist
-                _elig_v = [v for v in cata_village_supplies if int((v.available_troops or {}).get("t8", 0) or 0) >= 4]
+                _elig_v = [
+                    v for v in cata_village_supplies
+                    if int((v.available_troops or {}).get("t8", 0) or 0) >= 4
+                    or int((v.available_troops or {}).get("t7", 0) or 0) >= 10
+                ]
                 _sk = {"busy": 0, "alliance": 0, "dist": 0, "eligible": 0}
                 for _ct in _cata_targets:
                     if _ct.get("has_defenders") != 0 or str(_ct.get("state") or "") not in _CATA_STATES or str(_ct.get("fail_reason") or "").strip():
@@ -4800,16 +4813,20 @@ def run_dead_farm_cycle(
                 )
                 catapult_dispatches.append(cres)
                 if cres.get("sent"):
+                    _su = "t7" if cplan.building_type == "wall" else "t8"
                     print(
                         f"dead_farm: catapult SENT normal_attack {cplan.source_village_name}({cplan.source_village_id}) "
                         f"-> {cplan.target_x}|{cplan.target_y} {cplan.building_type} lv{cplan.building_level} "
-                        f"t8={cplan.catapults} {cplan.escort_unit}={cplan.escort_count} dur={cres.get('duration')}",
+                        f"{_su}={cplan.catapults} {cplan.escort_unit}={cplan.escort_count} dur={cres.get('duration')}",
                         flush=True,
                     )
                 elif cres.get("error"):
+                    _err = str(cres.get("error"))
+                    if _err.startswith(("catapult_target_option_missing:", "alliance_catapult_forbidden:")):
+                        _CATA_SKIP_UNTIL[(server, int(cplan.target_village_id))] = ts + 3600.0
                     print(
                         f"dead_farm: catapult skipped {cplan.target_x}|{cplan.target_y} "
-                        f"{cplan.building_type} lv{cplan.building_level}: {cres.get('error')}",
+                        f"{cplan.building_type} lv{cplan.building_level}: {_err}",
                         flush=True,
                     )
     except Exception as _cexc:
