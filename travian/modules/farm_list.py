@@ -71,6 +71,7 @@ from travian.modules.oasis_combat import (
     UNIT_STATS,
     animals_signature,
     format_animals_zh,
+    oasis_wave_is_unsafe,
     read_oasis_animals,
     read_smithy_levels,
     simulate_oasis_clear,
@@ -1723,19 +1724,12 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                         for u, v in (slot.get("troops") or {}).items()
                         if int(v or 0) > 0
                     }
-                    unsafe = True
-                    if follow_tribe in UNIT_STATS and follow_troops:
-                        sim = simulate_oasis_clear(
-                            follow_tribe,
-                            follow_troops,
-                            animals,
-                            smithy_levels=s_levels,
-                            kind="raid",
-                        )
-                        unsafe = (
-                            sum(int(v) for v in (sim.get("attacker_losses") or {}).values()) > 0
-                            or float(sim.get("off_loss_rate") or 0.0) >= float(STAGE2_MAX_LOSS_RATE)
-                        )
+                    unsafe = oasis_wave_is_unsafe(
+                        follow_tribe,
+                        follow_troops,
+                        animals,
+                        smithy_levels=s_levels,
+                    )
                     if unsafe:
                         state["follow_after"].pop(key, None)
                         state["grace"].pop(key, None)
@@ -1991,6 +1985,9 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             for cand in list_candidates:
                 ckey = row_key(cand)
                 if ckey in substitute_tried or ckey in queued or ckey in original_plan_open_ids:
+                    continue
+                waiting = (state.get("follow_after") or {}).get(ckey)
+                if isinstance(waiting, dict) and float(waiting.get("not_before") or 0) > now:
                     continue
                 if start is not None and cand.get("order") is not None and cand.get("order") <= start:
                     continue
@@ -2394,7 +2391,9 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     "reactivate": True,
                 }
                 hold([key])
-                open_grace(state, slot, now_open)
+                existing_grace = (state.get("grace") or {}).get(key)
+                if not (isinstance(existing_grace, dict) and existing_grace.get("pending")):
+                    open_grace(state, slot, now_open)
                 _save_rules(state)
                 print(
                     f"farm follow delayed {farm_list.get('name')} {slot['x']}|{slot['y']} "
@@ -2422,7 +2421,9 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     "slot_id": str(slot["slot_id"]),
                 }
                 hold([key])
-                open_grace(state, slot, now_open)
+                existing_grace = (state.get("grace") or {}).get(key)
+                if not (isinstance(existing_grace, dict) and existing_grace.get("pending")):
+                    open_grace(state, slot, now_open)
                 _save_rules(state)
                 print(
                     f"farm follow delayed {farm_list.get('name')} {slot['x']}|{slot['y']} "

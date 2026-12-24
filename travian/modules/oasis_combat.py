@@ -259,6 +259,59 @@ def simulate_oasis_clear(
     }
 
 
+# Minimal early-respawn packs used to identify fragile routine oasis waves (e.g. Egyptian 2-3 t5)
+# whose travel time and low attack make them lose troops to a single small respawn.
+FRAGILE_RESPAWN_PROBES: tuple[dict[str, int], ...] = (
+    {"snake": 1},
+    {"spider": 1},
+    {"rat": 2},
+    {"boar": 2},
+)
+
+
+def oasis_wave_is_unsafe(
+    tribe: int | None,
+    troops: dict | None,
+    animals: dict | None,
+    *,
+    smithy_levels: dict | None = None,
+) -> bool:
+    """Return True if raiding animals with troops loses units or risks the rounding cliff."""
+    norm_animals = normalize_animals(animals)
+    if not norm_animals:
+        return False
+    wave = {str(u): int(v or 0) for u, v in (troops or {}).items() if int(v or 0) > 0}
+    if tribe not in UNIT_STATS or not wave:
+        return True
+    sim = simulate_oasis_clear(
+        tribe,
+        wave,
+        norm_animals,
+        smithy_levels=smithy_levels or {},
+        kind="raid",
+    )
+    return (
+        sum(int(v) for v in (sim.get("attacker_losses") or {}).values()) > 0
+        or float(sim.get("off_loss_rate") or 0.0) >= float(STAGE2_MAX_LOSS_RATE)
+    )
+
+
+def oasis_wave_is_fragile(
+    tribe: int | None,
+    troops: dict | None,
+    *,
+    smithy_levels: dict | None = None,
+) -> bool:
+    """Return True when a routine oasis wave cannot safely survive a tiny early respawn."""
+    wave = {str(u): int(v or 0) for u, v in (troops or {}).items() if int(v or 0) > 0}
+    if tribe not in UNIT_STATS or not wave:
+        return False
+    return any(
+        oasis_wave_is_unsafe(tribe, wave, probe, smithy_levels=smithy_levels)
+        for probe in FRAGILE_RESPAWN_PROBES
+    )
+
+
 def _clean_levels(levels: dict | None) -> dict[str, int]:
     out: dict[str, int] = {}
     for unit, lvl in (levels or {}).items():

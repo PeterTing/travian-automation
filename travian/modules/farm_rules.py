@@ -1814,6 +1814,7 @@ ALERT_TITLES = {
     "sword": "非綠洲羊單黃/紅劍，已關掉該列",
     "oasis_red": "綠洲列清兵後仍紅劍，已關掉該列",
     "oasis_yellow": "綠洲列黃劍（有死兵）",
+    "oasis_animals": "送單前發現綠洲有野獸，已停發並關閉",
     "ownership": "所有權變更被遊戲停用（未動）",
     "overdue": "羊單列超過 11 分鐘未發",
     "skipped": "羊單或列被跳過",

@@ -303,5 +303,226 @@ class SendDueFollowChecksOasisTests(RoundCase):
         self.assertEqual(self.saved_state["follow_after"], {})
         self.assertIn("2:-111:102", self.saved_state["ownership"])
 
+
+
+class PreSendFragileOasisGuardTests(unittest.TestCase):
+    def setUp(self):
+        from tests import MEMORY
+        from travian.modules import farm_send as send_mod
+        from travian.modules import oasis_combat as oc
+        from travian.modules import patrol
+        self.MEMORY = MEMORY
+        self.send_mod = send_mod
+        self.oc = oc
+        self.patrol = patrol
+        self.saved = {
+            "open_farm_lists": module.open_farm_lists,
+            "list_farm_lists": module.list_farm_lists,
+            "fill_missing_rows": module.fill_missing_rows,
+            "deactivate_slot": module.deactivate_slot,
+            "red_sword_slots": patrol.red_sword_slots,
+            "send_rows": send_mod.send_rows,
+            "read_oasis_animals": oc.read_oasis_animals,
+        }
+        self.sent_calls = []
+        self.deactivated = []
+        self.oasis_calls = []
+        self.reopened_lists = 0
+        self.oasis_map = {}
+        self.deactivate_result = "closed"
+
+        module.open_farm_lists = lambda page, fresh=False: self._mark_open()
+        module.list_farm_lists = lambda page: [{"id": 14, "name": "oasis", "village_id": 11607}]
+        module.fill_missing_rows = lambda page, lists, slots: slots
+        module.deactivate_slot = lambda page, lid, sid: self._mark_deact(lid, sid)
+        send_mod.send_rows = lambda page, lid, sids, **kw: self._mark_send(lid, sids, kw)
+        oc.read_oasis_animals = lambda page, x, y: self._mark_read(x, y)
+
+    def tearDown(self):
+        module.open_farm_lists = self.saved["open_farm_lists"]
+        module.list_farm_lists = self.saved["list_farm_lists"]
+        module.fill_missing_rows = self.saved["fill_missing_rows"]
+        module.deactivate_slot = self.saved["deactivate_slot"]
+        self.patrol.red_sword_slots = self.saved["red_sword_slots"]
+        self.send_mod.send_rows = self.saved["send_rows"]
+        self.oc.read_oasis_animals = self.saved["read_oasis_animals"]
+
+    def _mark_open(self):
+        self.reopened_lists += 1
+
+    def _mark_deact(self, lid, sid):
+        self.deactivated.append((lid, sid))
+        return self.deactivate_result
+
+    def _mark_send(self, lid, sids, kw):
+        self.sent_calls.append((lid, list(sids), bool(kw.get("allow_whole_list"))))
+        return {"ok": True, "raids_sent": len(sids), "arrivals": []}
+
+    def _mark_read(self, x, y):
+        self.oasis_calls.append((x, y))
+        return dict(self.oasis_map.get((x, y), {"status": "ok", "animals": {}}))
+
+    def _goto_page(self):
+        page = FakePage()
+        page.goto = lambda *a, **k: None
+        return page
+
+    def _store_data(self, now, *, tribe=6, smithy_levels=None):
+        self.MEMORY.clear()
+        self.MEMORY.update({
+            "params": {"dead_farm": {"world_speed": 1.0}},
+            "automations": {
+                "farm_list": {
+                    "patrol": {"villages": {"11607": {"name": "00-1C", "tribe": tribe}}},
+                    "last_sent": {},
+                    "send_notes": {"notified": {}, "alerted": {}, "pending_alerts": []},
+                    "rules": {
+                        "smithy": {"11607": {"levels": smithy_levels or {"t5": 7, "t6": 2}, "status": "ok", "at": now}},
+                        "closed": {},
+                        "ownership": {},
+                        "grace": {},
+                        "follow_after": {},
+                        "clearing_waves": {},
+                        "row_sent": {},
+                        "row_target": {},
+                        "row_sends": {},
+                        "meta": {},
+                    },
+                }
+            },
+        })
+
+    def test_fragile_wave_detection_by_combat_physics(self):
+        # Egyptian 2 t5 / 3 t5 at L7 (and stale L0) lose to 1 snake.
+        self.assertTrue(self.oc.oasis_wave_is_fragile(6, {"t5": 2}, smithy_levels={"t5": 7}))
+        self.assertTrue(self.oc.oasis_wave_is_fragile(6, {"t5": 3}, smithy_levels={"t5": 7}))
+        self.assertTrue(self.oc.oasis_wave_is_fragile(6, {"t5": 2}, smithy_levels={}))
+        # Strong L20 rainbow waves survive 1-2 small/medium respawn probes.
+        self.assertFalse(self.oc.oasis_wave_is_fragile(3, {"t4": 1, "t6": 1}, smithy_levels={"t4": 20, "t6": 20}))
+        self.assertFalse(self.oc.oasis_wave_is_fragile(7, {"t4": 1, "t5": 1, "t6": 1}, smithy_levels={"t4": 20, "t5": 20, "t6": 20}))
+        self.assertFalse(self.oc.oasis_wave_is_fragile(2, {"t1": 1, "t6": 1}, smithy_levels={"t1": 20, "t6": 20}))
+
+    def test_send_round_blocks_active_fragile_oasis_with_animals_and_sends_clear_sibling(self):
+        now = 1_798_122_325.0
+        self._store_data(now, tribe=6)
+        self.patrol.red_sword_slots = lambda page: [
+            {"list_id": 14, "slot_id": "1795", "x": -114, "y": 96, "active": True, "icon": "1", "raid_at": str(int(now - 480)), "distance": 11.18, "troops": {"t5": 2}},
+            {"list_id": 14, "slot_id": "1783", "x": -113, "y": 99, "active": True, "icon": "1", "raid_at": str(int(now - 480)), "distance": 9.22, "troops": {"t5": 2}},
+        ]
+        self.oasis_map = {
+            (-114, 96): {"status": "ok", "animals": {"snake": 2}},
+            (-113, 99): {"status": "ok", "animals": {}},
+        }
+        messages = []
+        lane = self.send_mod.SendLane(clock=lambda: now)
+        self.send_mod.send_round(self._goto_page(), lane, notify=messages.append, clock=lambda: now)
+        self.assertEqual(self.oasis_calls, [(-114, 96), (-113, 99)])
+        self.assertEqual(self.deactivated, [(14, "1795")])
+        self.assertEqual(self.sent_calls, [("14", ["1783"], True)])
+        closed = self.MEMORY["automations"]["farm_list"]["rules"]["closed"]
+        self.assertEqual(closed["14:-114:96"]["reason"], "animals_live")
+        self.assertEqual(closed["14:-114:96"]["animals"], {"snake": 2})
+        self.assertTrue(any("送單前發現綠洲有野獸" in m for m in messages))
+
+    def test_send_round_handles_occupied_and_unreadable_without_blind_send(self):
+        now = 1_798_122_325.0
+        self._store_data(now, tribe=6)
+        self.patrol.red_sword_slots = lambda page: [
+            {"list_id": 14, "slot_id": "1795", "x": -114, "y": 96, "active": True, "icon": "1", "distance": 11.18, "troops": {"t5": 2}},
+            {"list_id": 14, "slot_id": "1778", "x": -114, "y": 100, "active": True, "icon": "1", "distance": 7.81, "troops": {"t5": 2}},
+        ]
+        self.oasis_map = {
+            (-114, 96): {"status": "occupied", "animals": {}},
+            (-114, 100): {"status": "unreadable", "reason": "timeout", "animals": {}},
+        }
+        lane = self.send_mod.SendLane(clock=lambda: now)
+        self.send_mod.send_round(self._goto_page(), lane, notify=lambda m: None, clock=lambda: now)
+        self.assertEqual(self.sent_calls, [])
+        self.assertEqual(self.deactivated, [(14, "1795")])
+        self.assertIn("14:-114:96", self.MEMORY["automations"]["farm_list"]["rules"]["ownership"])
+        self.assertIn("14:-114:100", lane.row_retry)
+
+    def test_whole_list_only_does_not_drag_animal_blocked_row_when_close_fails(self):
+        now = 1_798_122_325.0
+        self._store_data(now, tribe=6)
+        self.deactivate_result = ""
+        self.patrol.red_sword_slots = lambda page: [
+            {"list_id": 14, "slot_id": "1795", "x": -114, "y": 96, "active": True, "icon": "1", "distance": 11.18, "troops": {"t5": 2}},
+            {"list_id": 14, "slot_id": "1783", "x": -113, "y": 99, "active": True, "icon": "1", "distance": 9.22, "troops": {"t5": 2}},
+        ]
+        self.oasis_map = {
+            (-114, 96): {"status": "ok", "animals": {"boar": 2}},
+            (-113, 99): {"status": "ok", "animals": {}},
+        }
+        lane = self.send_mod.SendLane(clock=lambda: now)
+        lane.whole_list_only = True
+        self.send_mod.send_round(self._goto_page(), lane, notify=lambda m: None, clock=lambda: now)
+        self.assertEqual(self.sent_calls, [])
+        self.assertIn("14:-114:96", lane.row_retry)
+
+    def test_non_fragile_oasis_skips_precheck_reads(self):
+        now = 1_798_122_325.0
+        self._store_data(now, tribe=7, smithy_levels={"t4": 20, "t5": 20, "t6": 20})
+        self.patrol.red_sword_slots = lambda page: [
+            {"list_id": 14, "slot_id": "1", "x": 10, "y": 10, "active": True, "icon": "1", "distance": 12.0, "troops": {"t4": 1, "t5": 1, "t6": 1}},
+        ]
+        lane = self.send_mod.SendLane(clock=lambda: now)
+        self.send_mod.send_round(self._goto_page(), lane, notify=lambda m: None, clock=lambda: now)
+        self.assertEqual(self.oasis_calls, [])
+        self.assertEqual(self.sent_calls, [("14", ["1"], True)])
+
+
+class SubstituteSkipsClearingWaitFollowTests(RoundCase):
+    home = {"t4": 46, "t5": 20, "t6": 30}
+
+    def setUp(self):
+        self.slots = [
+            row(2, -112, 0, y=108, active=False, icon="1", raid_at=NOW - 300, distance=7.28, troops={"t5": 3}),
+            row(2, -114, 1, y=96, active=False, icon="2", raid_at=NOW - 300, distance=11.18, troops={"t5": 2}),
+        ]
+        super().setUp()
+        self.saved_read = module.read_oasis_animals
+        self.saved_smithy = module.read_smithy_levels
+        module.learn_village = lambda page, village_id: {"tribe": 6, "player": {"villages": {}}}
+        module.read_player = lambda page: {"villages": {"500": {"name": "00-1C", "tribe": 6}}, "account": 6}
+        module.read_oasis_animals = lambda page, x, y: {"status": "ok", "animals": {"rat": 20, "spider": 12, "boar": 9}}
+        module.read_smithy_levels = lambda page, village_id=None: {"status": "ok", "levels": {"t5": 7, "t6": 2}}
+        self.patrol = {"enabled": True, "count": 50, "villages": {"500": {"name": "00-1C", "tribe": 6}}}
+
+    def tearDown(self):
+        module.read_oasis_animals = self.saved_read
+        module.read_smithy_levels = self.saved_smithy
+        super().tearDown()
+
+    def test_substitute_skips_row_waiting_on_clearing_wave_and_keeps_grace(self):
+        now = time.time()
+        orig_sent = now - 600.0
+        state = {
+            "planned_at": {"500": now - 2000},
+            "smithy": {"500": {"levels": {"t5": 7, "t6": 2}, "status": "ok", "at": now}},
+            "speed": {"500": {"factor": 1.0, "factor_at": now, "ts": 10, "ts_at": now}},
+            "closed": {"2:-114:96": {"reason": "clearing_wait", "at": orig_sent}},
+            "clearing_waves": {
+                "500:2:-114:96:1": {
+                    "village": "500", "row_key": "2:-114:96", "reopened": False,
+                    "units": {"t6": 204}, "sent_at": orig_sent, "return_at": orig_sent + 8050.0,
+                }
+            },
+            "follow_after": {
+                "2:-114:96": {
+                    "not_before": orig_sent + 4025.0 + rules.FOLLOW_MARGIN_SECONDS,
+                    "list_id": "2", "slot_id": self.slots[1]["slot_id"], "reactivate": True,
+                }
+            },
+            "grace": {
+                "2:-114:96": {"sent_at": orig_sent, "arrive": None, "pending": True, "leg": None},
+            },
+        }
+        module.start_due_farm_lists(FakePage(), last_sent={}, patrol=self.patrol, rules=state, now=now, startup=False, lane=self.lane)
+        self.assertEqual(self.calls["open"], [])
+        self.assertFalse(any(x == -114 for x, _ in self.calls["clear"]))
+        self.assertEqual(self.saved_state["grace"]["2:-114:96"]["sent_at"], orig_sent)
+
+
 if __name__ == "__main__":
     unittest.main()
