@@ -543,6 +543,16 @@ def parse_scout_report_html(html: str, *, report_id: str | None = None, map_radi
 
 # Hours a dispatched scout is assumed still outstanding (long round trips on this map).
 SCOUT_INFLIGHT_HOURS = 30.0
+# Short recheck window when the rally overview shows an outgoing scout of unknown mode
+# (defense vs resources): avoids duplicate sends without stranding Wave 2 for 30h behind
+# an overlapping defense scout.
+SCOUT_OUTGOING_RECHECK_HOURS = 1.0
+
+
+def scout_dispatch_deadline(ts: float, *, already_outgoing: bool) -> float:
+    """Return next_scout_after deadline after a confirmed send or overview deferral."""
+    hours = SCOUT_OUTGOING_RECHECK_HOURS if already_outgoing else SCOUT_INFLIGHT_HOURS
+    return float(ts) + hours * 3600.0
 # Back-off after a scout send that did not go out (e.g. target village no longer exists).
 SCOUT_SEND_FAIL_BACKOFF_HOURS = 6.0
 SCOUT_SEND_FAIL_BACKOFF_AFTER = 3

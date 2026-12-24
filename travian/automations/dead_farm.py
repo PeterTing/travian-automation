@@ -2784,11 +2784,13 @@ def run_dead_farm_cycle(
         sv, scout_unit = chosen
         outgoing = None if effective_dry_run else outgoing_scout_targets(page, sv.village_id)
         if outgoing is not None and (int(act.x), int(act.y)) in outgoing:
-            # A scout to this target is already on its way (e.g. an earlier send whose confirm
-            # page was misread as "confirm button missing"). Do not send a duplicate.
+            # A scout to this target is already on its way, but the rally overview cannot
+            # distinguish defense vs resources. Do not duplicate it right now; recheck soon
+            # so a leftover defense scout cannot strand a queued resource scout for 30h.
+            from travian.modules.dead_farm_scout import SCOUT_OUTGOING_RECHECK_HOURS, scout_dispatch_deadline
             print(
                 f"dead_farm: scout already outgoing vid={act.village_id} ({act.x}|{act.y}) mode={act.mode}; "
-                f"not sending again",
+                f"not sending again (recheck in {SCOUT_OUTGOING_RECHECK_HOURS:g}h)",
                 flush=True,
             )
             scout_dispatches.append({
@@ -2800,17 +2802,15 @@ def run_dead_farm_cycle(
                 "sent": True,
                 "already_outgoing": True,
             })
-            last = scout_dispatches[-1]
             if not effective_dry_run:
-                from travian.modules.dead_farm_scout import SCOUT_INFLIGHT_HOURS
                 try:
                     db.update_target(
                         server,
                         int(act.village_id),
-                        next_scout_after=float(ts) + SCOUT_INFLIGHT_HOURS * 3600.0,
+                        next_scout_after=scout_dispatch_deadline(float(ts), already_outgoing=True),
                     )
                 except Exception as exc:
-                    print(f"dead_farm: failed marking scout in-flight vid={act.village_id}: {exc}", flush=True)
+                    print(f"dead_farm: failed marking scout outgoing recheck vid={act.village_id}: {exc}", flush=True)
             continue
         try:
             scout_dispatches.append(
@@ -2859,12 +2859,18 @@ def run_dead_farm_cycle(
         elif last.get("sent") and not effective_dry_run and outgoing is not None:
             outgoing.add((int(act.x), int(act.y)))
         if last.get("sent") and not effective_dry_run:
-            from travian.modules.dead_farm_scout import SCOUT_INFLIGHT_HOURS
+            from travian.modules.dead_farm_scout import scout_dispatch_deadline
+            tag = " (confirmed_by_overview)" if last.get("confirmed_by_overview") else ""
+            print(
+                f"dead_farm: scout SENT vid={act.village_id} ({act.x}|{act.y}) "
+                f"from={sv.village_id} mode={act.mode}{tag}",
+                flush=True,
+            )
             try:
                 db.update_target(
                     server,
                     int(act.village_id),
-                    next_scout_after=float(ts) + SCOUT_INFLIGHT_HOURS * 3600.0,
+                    next_scout_after=scout_dispatch_deadline(float(ts), already_outgoing=False),
                 )
             except Exception as exc:
                 print(f"dead_farm: failed marking scout in-flight vid={act.village_id}: {exc}", flush=True)
