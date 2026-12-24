@@ -1,0 +1,161 @@
+"""Regression tests for T-60: oasis follow-up must wait until clearing wave lands."""
+
+from __future__ import annotations
+
+import time
+import unittest
+
+from travian.modules import farm_list as module
+from travian.modules import farm_rules as rules
+from tests.test_farm_round import FakePage, NOW, RoundCase, row
+
+
+class FollowDelayUntilReusedTests(unittest.TestCase):
+    def test_reused_wave_always_waits_until_landing_plus_margin(self):
+        departed = 1_000_000.0
+        clear_leg = 2812.0  # Egyptian t6 to -114|100
+        follow_leg = 1874.5  # Egyptian t5 to -114|100
+        # Even when follow_leg >= clear_leg, reused wave waits until clear lands + margin.
+        for fleg in (follow_leg, clear_leg, clear_leg + 500.0, None):
+            nb = rules.follow_delay_until(departed, clear_leg, fleg, reused=True)
+            self.assertEqual(nb, departed + clear_leg + rules.FOLLOW_MARGIN_SECONDS)
+
+    def test_clearing_wait_keys_blocks_fast_follow_not_equal_speed_departed_earlier(self):
+        now = 1_798_108_300.0
+        lists = {
+            "14": {"id": "14", "name": "oasis", "village_id": 11607},
+            "2210": {"id": "2210", "name": "wood-crop", "village_id": 18818},
+        }
+        villages = {
+            "11607": {"tribe": 6},  # Egyptian: t6=10, t5=15
+            "18818": {"tribe": 7},  # Spartan: t4=16, t5=15, t6=14
+        }
+        rows_by_list = {
+            "14": [
+                {
+                    "list_id": 14, "slot_id": "1778", "x": -114, "y": 100,
+                    "active": True, "distance": 7.81025, "troops": {"t5": 2},
+                }
+            ],
+            "2210": [
+                {
+                    "list_id": 2210, "slot_id": "111407", "x": 71, "y": -64,
+                    "active": True, "distance": 209.995, "troops": {"t4": 1, "t5": 1, "t6": 1},
+                }
+            ],
+        }
+        state = {
+            "speed": {
+                "11607": {"factor": 1.0, "factor_at": now, "ts": 10, "ts_at": now},
+                "18818": {"factor": 2.0, "factor_at": now, "ts": 20, "ts_at": now},
+            },
+            "clearing_waves": {
+                # Egyptian t6 wave still in flight (sent 400s ago, leg 2812s -> lands in 2412s).
+                "11607:14:-114:100:1": {
+                    "village": "11607", "row_key": "14:-114:100",
+                    "units": {"t6": 45}, "sent_at": now - 400.0, "return_at": now - 400.0 + 5624.0,
+                },
+                # Spartan t4+t6 wave departed 600s ago, leg 7457s (equal speed to follow-up).
+                "18818:2210:71:-64:1": {
+                    "village": "18818", "row_key": "2210:71:-64",
+                    "units": {"t4": 67, "t6": 1}, "sent_at": now - 600.0, "return_at": now - 600.0 + 14914.0,
+                },
+            },
+        }
+        held = rules.clearing_wait_keys(rows_by_list, lists, state, villages, now, world_speed=1.0)
+        self.assertIn("14:-114:100", held)
+        self.assertNotIn("2210:71:-64", held)
+
+
+class EgyptianReuseAndStaleFollowTests(RoundCase):
+    home = {"t4": 50, "t5": 100, "t6": 100}
+
+    def setUp(self):
+        self.slots = [
+            row(2, -113, 0, y=99, active=True, icon="1", raid_at=NOW - 300, distance=9.22, troops={"t5": 2}),
+            row(2, -114, 1, y=100, active=False, icon="2", raid_at=NOW - 300, distance=7.81025, troops={"t5": 2}),
+        ]
+        super().setUp()
+        module.learn_village = lambda page, village_id: {"tribe": 6, "player": {"villages": {}}}
+        module.read_player = lambda page: {"villages": {"500": {"name": "00-1C", "tribe": 6}}, "account": 6}
+        self.patrol = {"enabled": True, "count": 50, "villages": {"500": {"name": "00-1C", "tribe": 6}}}
+
+    def _wave(self, sent_at: float, leg: float = 2812.0) -> dict:
+        return {
+            "500:2:-114:100:1": {
+                "village": "500", "row_key": "2:-114:100", "reopened": False,
+                "units": {"t6": 45}, "sent_at": sent_at, "return_at": sent_at + 2.0 * leg,
+            }
+        }
+
+    def test_reused_wave_when_lands_in_lt_follow_leg_does_not_send_single(self):
+        # Exact -114|100 failure mode: lands_in=1766s < t5 leg 1874.5s.
+        # Previously not_before became None and farm single fired immediately.
+        now = time.time()
+        sent_at = now - (2812.0 - 1766.0)
+        lands_at = sent_at + 2812.0
+        state = {
+            "planned_at": {"500": now - 2000},
+            "clearing_waves": self._wave(sent_at, 2812.0),
+            "closed": {"2:-114:100": {"reason": "clearing_wait", "at": sent_at}},
+            "speed": {"500": {"factor": 1.0, "factor_at": now, "ts": 10, "ts_at": now}},
+        }
+        module.start_due_farm_lists(FakePage(), last_sent={}, patrol=self.patrol, rules=state, now=now, startup=False, lane=self.lane)
+        self.assertEqual(self.calls["single"], [])
+        self.assertEqual(self.calls["open"], [])
+        waiting = self.saved_state["follow_after"]["2:-114:100"]
+        self.assertGreaterEqual(waiting["not_before"], lands_at + rules.FOLLOW_MARGIN_SECONDS)
+        self.assertTrue(waiting.get("reactivate"))
+
+    def test_stale_premature_follow_after_is_extended_not_sent(self):
+        # Exact live Mac Studio state: old code persisted not_before before clearing wave lands.
+        now = time.time()
+        sent_at = now - 442.0
+        lands_at = sent_at + 2812.0
+        state = {
+            "planned_at": {"500": now - 2000},
+            "clearing_waves": self._wave(sent_at, 2812.0),
+            "closed": {"2:-114:100": {"reason": "clearing_wait", "at": sent_at}},
+            "follow_after": {
+                "2:-114:100": {
+                    "not_before": now - 30.0,  # stale premature deadline
+                    "list_id": "2",
+                    "slot_id": self.slots[1]["slot_id"],
+                    "reactivate": True,
+                }
+            },
+            "speed": {"500": {"factor": 1.0, "factor_at": now, "ts": 10, "ts_at": now}},
+        }
+        module.start_due_farm_lists(FakePage(), last_sent={}, patrol=self.patrol, rules=state, now=now, startup=False, lane=self.lane)
+        self.assertEqual(self.calls["single"], [])
+        self.assertEqual(self.calls["open"], [])
+        waiting = self.saved_state["follow_after"]["2:-114:100"]
+        self.assertGreaterEqual(waiting["not_before"], lands_at + rules.FOLLOW_MARGIN_SECONDS)
+
+    def test_after_landing_reactivates_and_sends_single_exactly_once(self):
+        # After send_due_follows reactivates and sends, oasis_rows in the same round must NOT
+        # treat the row as stale inactive and trigger a second clear reuse + farm single.
+        now = time.time()
+        sent_at = now - 2900.0  # landed 88s ago (> FOLLOW_MARGIN_SECONDS)
+        state = {
+            "planned_at": {"500": now - 2000},
+            "clearing_waves": self._wave(sent_at, 2812.0),
+            "closed": {"2:-114:100": {"reason": "clearing_wait", "at": sent_at}},
+            "follow_after": {
+                "2:-114:100": {
+                    "not_before": sent_at + 2812.0 + rules.FOLLOW_MARGIN_SECONDS,
+                    "list_id": "2",
+                    "slot_id": self.slots[1]["slot_id"],
+                    "reactivate": True,
+                }
+            },
+            "speed": {"500": {"factor": 1.0, "factor_at": now, "ts": 10, "ts_at": now}},
+        }
+        module.start_due_farm_lists(FakePage(), last_sent={}, patrol=self.patrol, rules=state, now=now, startup=False, lane=self.lane)
+        self.assertEqual(self.calls["open"], [self.slots[1]["slot_id"]])
+        self.assertEqual(self.calls["single"], [(2, [self.slots[1]["slot_id"]], False)])
+        self.assertEqual(self.saved_state["follow_after"], {})
+
+
+if __name__ == "__main__":
+    unittest.main()

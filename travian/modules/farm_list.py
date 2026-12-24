@@ -12,6 +12,7 @@ from travian.modules.farm_rules import (
     CLEAR_COUNT,
     CLEAR_UNIT,
     COLOR_LABEL,
+    FOLLOW_MARGIN_SECONDS,
     PLAN_INTERVAL_SECONDS,
     REOPEN_RETRY_SECONDS,
     clear_demand,
@@ -1341,6 +1342,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     pending_clear: dict[str, dict] = {}
     clear_legs: dict[str, tuple[float, float | None]] = {}
     reused_clear: set[str] = set()
+    followed_this_round: set[str] = set()
     unrecorded_clear_attempts = state.setdefault("clear_unconfirmed", {})
     skipped = []
     closed_now: set[str] = set()
@@ -1654,21 +1656,37 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     continue
             farm_list = info.get(str(slot.get("list_id"))) or {"id": slot.get("list_id")}
             village_key = str(farm_list.get("village_id") or "")
+            now_follow = time.time()
+            # Never release a follow-up while this row still has an unlanded clearing wave
+            # (also neutralizes stale premature not_before values persisted by older code).
+            wave = outbound_clearing_wave(state, key, now_follow)
+            if wave is not None and now_follow < float(wave["lands_at"]) + FOLLOW_MARGIN_SECONDS:
+                floor_nb = float(wave["lands_at"]) + FOLLOW_MARGIN_SECONDS
+                if float(item.get("not_before") or 0) < floor_nb:
+                    item["not_before"] = floor_nb
+                    _save_rules(state)
+                    print(
+                        f"farm follow extended {farm_list.get('name')} {slot['x']}|{slot['y']} "
+                        f"until={int(floor_nb - now_follow)}s",
+                        flush=True,
+                    )
+                continue
             # follow_after is only recorded when the follow-up is faster than the clearing wave
             # (by actual speeds, any tribe: Teuton Clubswingers, Egyptian Anhur Guards after
             # Resheph Chariots, ...). Wait for not_before whatever the tribe.
-            if time.time() < float(item.get("not_before") or 0):
+            if now_follow < float(item.get("not_before") or 0):
                 continue
             if not slot.get("active"):
                 lane.yield_to_send()
                 if not activate_slot(page, int(slot["list_id"]), slot["slot_id"]):
                     print(f"farm follow reactivate failed {farm_list.get('name')} {slot['x']}|{slot['y']}", flush=True)
                     continue
-                slot = dict(slot, active=True)
+                slot["active"] = True
                 state["closed"].pop(key, None)
                 record_row_opened(state, key, time.time())
                 stats["opened"] += 1
             state["follow_after"].pop(key, None)
+            followed_this_round.add(key)
             follow_single(farm_list, slot, tribe_of(village_key))
             if (state["grace"].get(key) or {}).get("pending"):
                 # Not sent: the routine send may take it now, the clearing wave has landed.
@@ -1724,14 +1742,40 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         for slot in rows:
             if slot.get("active") and slot_color(slot) in ("red", "yellow"):
                 wkey = row_key(slot)
+                now_wait = time.time()
                 wait_item = (state.get("follow_after") or {}).get(wkey)
-                if isinstance(wait_item, dict) and time.time() < float(wait_item.get("not_before") or 0):
+                wave = outbound_clearing_wave(state, wkey, now_wait)
+                if wave is not None and now_wait < float(wave["lands_at"]) + FOLLOW_MARGIN_SECONDS:
+                    floor_nb = float(wave["lands_at"]) + FOLLOW_MARGIN_SECONDS
+                    if isinstance(wait_item, dict):
+                        if float(wait_item.get("not_before") or 0) < floor_nb:
+                            wait_item["not_before"] = floor_nb
+                    elif actions.get(wkey) != "grace":
+                        w_tribe = tribe_of(village_key)
+                        w_factor, w_level = speed_inputs(state, village_key, now_wait)
+                        w_follow_leg = one_way_seconds(
+                            slot.get("distance"),
+                            slowest_speed(w_tribe, slot.get("troops") or {}),
+                            world_speed,
+                            w_factor,
+                            w_level,
+                        )
+                        if w_follow_leg is None or now_wait + float(w_follow_leg) < floor_nb:
+                            wait_item = {
+                                "not_before": floor_nb,
+                                "list_id": str(slot["list_id"]),
+                                "slot_id": str(slot["slot_id"]),
+                                "reactivate": True,
+                            }
+                            state["follow_after"][wkey] = wait_item
+                            hold([wkey])
+                if isinstance(wait_item, dict) and now_wait < float(wait_item.get("not_before") or 0):
                     if close_row(farm_list, slot, "clearing_wait", None):
                         wait_item["reactivate"] = True
                         _save_rules(state)
                         print(
                             f"farm close clearing_wait {farm_list.get('name')} {slot['x']}|{slot['y']} "
-                            f"until={int(float(wait_item['not_before']) - time.time())}s",
+                            f"until={int(float(wait_item['not_before']) - now_wait)}s",
                             flush=True,
                         )
         for slot in rows:
@@ -1779,11 +1823,19 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             if key in plan_close and key not in closed_now:
                 if close_row(farm_list, slot, "plan", None):
                     alerts.always("plan", f"兵力不足，關掉 {farm_list.get('name')} ({slot['x']}|{slot['y']})")
+        skip_follow = set(state.get("follow_after") or {}) | followed_this_round
         plan_open = [
             slot for slot in (plan or {}).get("open", [])
-            if str(slot["list_id"]) == list_id and actions.get(row_key(slot)) == "candidate"
+            if str(slot["list_id"]) == list_id
+            and actions.get(row_key(slot)) == "candidate"
+            and row_key(slot) not in skip_follow
         ]
-        to_clear = [slot for slot in rows if actions[row_key(slot)] == "clear" and row_key(slot) not in closed_now]
+        to_clear = [
+            slot for slot in rows
+            if actions[row_key(slot)] == "clear"
+            and row_key(slot) not in closed_now
+            and row_key(slot) not in skip_follow
+        ]
         to_clear += plan_open
         if startup:
             # Start-up only closes. Open red rows still get their clearing wave; off rows wait.
@@ -2222,23 +2274,29 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     slot.get("distance"), clear_wave_speed(follow_tribe, clear_units), world_speed, factor_, level_
                 )
                 if key in reused_clear:
-                    # Reopened on an earlier wave: the follow-up must not land before that wave,
-                    # even when the follow-up is not faster than the clearing wave.
-                    clear_lands = float(departed) + float(clear_leg)
-                    leg_ = float(follow_leg or clear_leg)
-                    not_before = clear_lands + 5.0 - leg_ if time.time() + leg_ < clear_lands + 5.0 else None
-                elif follow_leg is None or clear_table_leg is None or follow_leg >= clear_table_leg:
+                    # Reopened on an earlier in-flight wave: always wait until that wave has
+                    # actually landed (+ FOLLOW_MARGIN_SECONDS) before activating/sending follow-up.
+                    not_before = follow_delay_until(departed, clear_leg, follow_leg, reused=True)
+                elif follow_leg is None or clear_table_leg is None:
+                    not_before = follow_delay_until(departed, clear_leg, None)
+                elif follow_leg >= clear_table_leg:
                     not_before = None
                 else:
                     not_before = follow_delay_until(departed, clear_leg, follow_leg)
                 tribe = follow_tribe
-            delayed = not_before is not None and not_before > time.time()
+            now_open = time.time()
+            existing_wait = (state.get("follow_after") or {}).get(key)
+            if isinstance(existing_wait, dict) and float(existing_wait.get("not_before") or 0) > (not_before or 0):
+                not_before = float(existing_wait["not_before"])
+            delayed = not_before is not None and not_before > now_open
             is_bad_sword = slot_color(slot) in ("red", "yellow")
-            if delayed and is_bad_sword:
-                # Keep red/yellow oasis rows OFF in the game UI while waiting for the clearing wave
-                # to land (red/yellow active == 0); send_due_follows reactivates at not_before.
+            if delayed and (is_bad_sword or not slot.get("active")):
+                # Keep red/yellow and currently closed oasis rows OFF in the game UI while waiting
+                # for the clearing wave to land; send_due_follows reactivates at not_before.
                 if slot.get("active"):
                     close_row(farm_list, slot, "clearing_wait", None)
+                elif (state.get("closed") or {}).get(key, {}).get("reason") != "clearing_wait":
+                    state["closed"][key] = {"reason": "clearing_wait", "at": now_open}
                 state["follow_after"][key] = {
                     "not_before": float(not_before),
                     "list_id": str(slot["list_id"]),
@@ -2246,10 +2304,11 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     "reactivate": True,
                 }
                 hold([key])
-                open_grace(state, slot, time.time())
+                open_grace(state, slot, now_open)
+                _save_rules(state)
                 print(
                     f"farm follow delayed {farm_list.get('name')} {slot['x']}|{slot['y']} "
-                    f"until={int(not_before - time.time())}s",
+                    f"until={int(not_before - now_open)}s",
                     flush=True,
                 )
                 continue
@@ -2258,6 +2317,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 if not activate_slot(page, int(slot["list_id"]), slot["slot_id"]):
                     alerts.every("close_failed", key, f"清兵後打不開：{_describe(farm_list, slot)}")
                     continue
+                slot["active"] = True
                 state["closed"].pop(key, None)
                 record_row_opened(state, key, time.time())
                 stats["opened"] += 1
@@ -2272,10 +2332,11 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     "slot_id": str(slot["slot_id"]),
                 }
                 hold([key])
-                open_grace(state, slot, time.time())
+                open_grace(state, slot, now_open)
+                _save_rules(state)
                 print(
                     f"farm follow delayed {farm_list.get('name')} {slot['x']}|{slot['y']} "
-                    f"until={int(not_before - time.time())}s",
+                    f"until={int(not_before - now_open)}s",
                     flush=True,
                 )
                 continue

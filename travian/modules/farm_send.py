@@ -26,6 +26,7 @@ from travian.modules.farm_rules import (
     Alerts,
     body_shape,
     check_send_body,
+    clearing_wait_keys,
     late_rows,
     live_rows,
     merge_clocks,
@@ -472,6 +473,15 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     # Rows whose follow-up waits for a slower clearing wave are held until the check lane sends them.
     waiting_follow = set(state.get("follow_after") or {}) - lane.blocked()
     lane.block(waiting_follow)
+    clearing_blocked = clearing_wait_keys(
+        rows_by_list,
+        lists,
+        state,
+        ((auto.get("patrol") or {}).get("villages") or {}),
+        now,
+        world_speed=farm._world_speed(),
+    )
+    send_blocked = lane.blocked() | clearing_blocked
     # Lists the game refused a moment ago wait out their retry time instead of being tried every few seconds.
     lane.backoff = {key: until for key, until in lane.backoff.items() if until > now}
     # Rows the game refused (no troops for them) wait on their own, so they never sink the rest of their list.
@@ -485,14 +495,14 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         }
 
     sendable = sendable_rows()
-    raw_due = schedule_sends(sendable, state, clock(), blocked=lane.blocked())
+    raw_due = schedule_sends(sendable, state, clock(), blocked=send_blocked)
     due_batches = prioritize_send_batches(
         raw_due,
         lists,
         rows_by_list,
         state,
         clock(),
-        blocked=lane.blocked(),
+        blocked=send_blocked,
         backoff=lane.backoff,
         row_retry=lane.row_retry,
     )

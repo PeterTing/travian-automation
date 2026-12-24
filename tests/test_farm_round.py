@@ -222,6 +222,11 @@ class TeutonFollowUp(RoundCase):
         # Later, once the clearing wave has landed, the check lane sends that one row alone.
         state = dict(self.saved_state)
         state["follow_after"] = {key: dict(waiting[key], not_before=time.time() - 1)}
+        # Advance the clearing wave clock too so it has actually landed.
+        state["clearing_waves"] = {
+            wk: dict(wv, sent_at=float(wv["sent_at"]) - 3100, return_at=float(wv["return_at"]) - 3100)
+            for wk, wv in (self.saved_state.get("clearing_waves") or {}).items()
+        }
         module.start_due_farm_lists(FakePage(), last_sent={}, patrol=patrol_tribe, rules=state, now=NOW + 3100, startup=False, lane=self.lane)
         self.assertEqual(self.calls["single"], [(2, ["s211"], False)])
         self.assertEqual(self.saved_state["follow_after"], {})
@@ -1053,7 +1058,11 @@ class DuplicateClearingWave(RoundCase):
                  "closed": {"2:58:21": {"reason": "plan", "at": now - 1800}}}
         self.run_round(state=state)
         self.assertNotIn(58, self.cleared_x())
-        self.assertIn(self.target["slot_id"], self.calls["open"])
+        # While the earlier clearing wave is still outbound, keep the closed row OFF until it lands.
+        self.assertNotIn(self.target["slot_id"], self.calls["open"])
+        self.assertEqual(self.calls["single"], [])
+        self.assertIn("2:58:21", self.saved_state["follow_after"])
+        self.assertTrue(self.saved_state["follow_after"]["2:58:21"].get("reactivate"))
         # The first wave stays recorded once; no new wave is added for this row.
         waves = [w for w in self.saved_state["clearing_waves"].values() if w["row_key"] == "2:58:21"]
         self.assertEqual(len(waves), 1)
@@ -1093,13 +1102,13 @@ class DuplicateClearingWave(RoundCase):
                  "closed": {"2:58:21": {"reason": "plan", "at": now - 300}}}
         self.run_round(state=state)
         self.assertNotIn(58, self.cleared_x())
-        self.assertIn(self.target["slot_id"], self.calls["open"])
+        # Keep the closed row OFF until the clearing wave has actually landed (+ margin).
+        self.assertNotIn(self.target["slot_id"], self.calls["open"])
         self.assertEqual(self.calls["single"], [])
         waiting = self.saved_state["follow_after"]["2:58:21"]
         lands = (now - 600) + 6069.0
-        # not_before is when the follow-up may leave so that it lands just after the clearing wave.
-        self.assertGreater(waiting["not_before"], now)
-        self.assertLess(waiting["not_before"], lands)
+        self.assertGreaterEqual(waiting["not_before"], lands + rules.FOLLOW_MARGIN_SECONDS)
+        self.assertTrue(waiting.get("reactivate"))
 
     def test_outbound_clearing_wave_lookup(self):
         now = 1_000_000.0

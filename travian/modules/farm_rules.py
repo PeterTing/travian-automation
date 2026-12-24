@@ -731,20 +731,75 @@ def clear_wave_speed(tribe, units: dict) -> float | None:
     return slowest_speed(tribe, units)
 
 
-def follow_delay_until(clear_depart: float, clear_leg: float | None, follow_leg: float | None) -> float | None:
+def follow_delay_until(
+    clear_depart: float,
+    clear_leg: float | None,
+    follow_leg: float | None,
+    *,
+    reused: bool = False,
+) -> float | None:
     """When the follow-up wave of a cleared row may leave, or None when it may leave now.
 
-    The clearing wave must land first. A follow-up sent now lands at now + follow_leg; when that
-    is not safely after the clearing wave lands, the follow-up waits until the clearing wave has
-    landed. Unknown travel times count as "not safe", so the follow-up waits.
+    The clearing wave must land first. When reusing an earlier in-flight clearing wave
+    (reused=True), always wait until that wave has landed (+ FOLLOW_MARGIN_SECONDS)
+    rather than subtracting follow_leg or releasing early. Unknown travel times count
+    as "not safe", so the follow-up waits until the clearing wave has landed.
     """
     if clear_leg is None:
         return None if follow_leg is None else float(clear_depart) + GRACE_MAX_SECONDS
     clear_arrive = float(clear_depart) + float(clear_leg)
+    if reused:
+        return clear_arrive + FOLLOW_MARGIN_SECONDS
     # Sent right after the clearing wave, the follow-up leaves later; only a faster follow-up can land first.
     if follow_leg is not None and float(follow_leg) >= float(clear_leg):
         return None
     return clear_arrive + FOLLOW_MARGIN_SECONDS
+
+
+def clearing_wait_keys(
+    rows_by_list: dict,
+    lists: dict,
+    state: dict,
+    villages: dict,
+    now: float,
+    *,
+    world_speed: float = 1.0,
+) -> set[str]:
+    """Active row keys whose send right now could land before an unlanded clearing wave.
+
+    Defense-in-depth for the send lane: even if a row is active in the UI and missing
+    from follow_after, never send a raid whose arrival is not safely after the row's
+    in-flight clearing wave lands.
+    """
+    held: set[str] = set()
+    if not isinstance(state, dict) or not (state.get("clearing_waves") or {}):
+        return held
+    for list_id, rows in (rows_by_list or {}).items():
+        fl = (lists or {}).get(str(list_id)) or {}
+        vkey = str(fl.get("village_id") or "")
+        vinfo = (villages or {}).get(vkey) or {}
+        tribe = vinfo.get("tribe") if vinfo.get("tribe") in UNIT_FIELDS_PER_HOUR else None
+        factor, level = speed_inputs(state, vkey, now)
+        for slot in rows or ():
+            if not slot.get("active"):
+                continue
+            key = row_key(slot)
+            wave = outbound_clearing_wave(state, key, now)
+            if wave is None:
+                continue
+            wait_until = float(wave["lands_at"]) + FOLLOW_MARGIN_SECONDS
+            if float(now) >= wait_until:
+                continue
+            follow_leg = one_way_seconds(
+                slot.get("distance"),
+                slowest_speed(tribe, slot.get("troops") or {}),
+                world_speed,
+                factor,
+                level,
+            )
+            if follow_leg is None or float(now) + float(follow_leg) < wait_until:
+                held.add(key)
+    return held
 
 
 # ---------------------------------------------------------------- troop plan
