@@ -893,6 +893,65 @@ def cranny_blocked_keys(
     return held
 
 
+def parse_disabled_villages(raw) -> set[str]:
+    """Tokens of farm.disabled_villages: village ids or names (e.g. "00-1C" or "00")."""
+    return {part.strip().casefold() for part in str(raw or "").replace("，", ",").split(",") if part.strip()}
+
+
+def load_disabled_village_tokens() -> set[str]:
+    try:
+        from travian.modules.runtime_config import get_param
+        from travian.store import load
+
+        return parse_disabled_villages(get_param(load(), "farm.disabled_villages"))
+    except Exception:
+        return set()
+
+
+def village_is_disabled(village_id, village_name, tokens: set[str]) -> bool:
+    """Match by village id, full village name, or the name prefix before '-' ("00" -> "00-1C")."""
+    if not tokens:
+        return False
+    vid = str(village_id if village_id is not None else "").strip().casefold()
+    if vid and vid in tokens:
+        return True
+    name = str(village_name or "").strip().casefold()
+    if not name:
+        return False
+    if name in tokens:
+        return True
+    prefix = name.split("-", 1)[0]
+    return bool(prefix) and prefix in tokens
+
+
+def disabled_farm_list_ids(lists, tokens: set[str] | None = None) -> set[str]:
+    """Ids (as str) of every farm list owned by a village in farm.disabled_villages."""
+    tokens = load_disabled_village_tokens() if tokens is None else tokens
+    if not tokens:
+        return set()
+    items = lists.values() if isinstance(lists, dict) else (lists or [])
+    out: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict) or item.get("id") is None:
+            continue
+        if village_is_disabled(item.get("village_id"), item.get("village"), tokens):
+            out.add(str(item["id"]))
+    return out
+
+
+def disabled_village_row_keys(rows_by_list: dict, disabled_lists: set[str]) -> set[str]:
+    """Every row key (active or not) on lists of disabled villages."""
+    if not disabled_lists:
+        return set()
+    return {
+        row_key(slot)
+        for list_id, rows in (rows_by_list or {}).items()
+        if str(list_id) in disabled_lists
+        for slot in rows or ()
+        if slot.get("x") is not None and slot.get("y") is not None
+    }
+
+
 # ---------------------------------------------------------------- troop plan
 
 

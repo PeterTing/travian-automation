@@ -70,6 +70,7 @@ DEFAULTS = {
             "reopen_headroom": 0.005,
             "clear_steady_margin": 0.0,
             "stage2_max_loss_rate": 0.30,
+            "disabled_villages": "",
         },
         "dead_farm": {
             "enabled": False,

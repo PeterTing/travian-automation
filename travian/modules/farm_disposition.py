@@ -663,6 +663,12 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
     own_vids |= {_int(fl.get("village_id")) for fl in lists or [] if fl.get("village_id") is not None}
     ctx = load_context(db_path, server, own_vids)
     decisions = classify_rows(lists, slots, kinds, rules_state, ctx, db_path, server)
+    # Villages switched off by farm.disabled_villages are left exactly as they are: no delete,
+    # move, restore or deactivate from disposition (rows are only switched off by the check lane).
+    from travian.modules.farm_rules import disabled_farm_list_ids
+    _disabled_lists = disabled_farm_list_ids(lists)
+    if _disabled_lists:
+        decisions = [d for d in decisions if str(d.get("list_id")) not in _disabled_lists]
     for d in decisions:
         summary["reasons"][d["reason"]] = summary["reasons"].get(d["reason"], 0) + 1
     save_reasons(db_path, server, decisions, now)

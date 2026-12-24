@@ -431,6 +431,11 @@ def run_owner_guard(page, slots: list[dict], lists: list[dict], kinds: dict[str,
     server = str(SERVER).rstrip("/")
     non_oasis = {int(lid) for lid, kind in (kinds or {}).items() if kind != "oasis" and str(lid).lstrip("-").isdigit()}
     names = {int(item["id"]): str(item.get("name") or "") for item in lists or [] if item.get("id") is not None}
+    from travian.modules.farm_rules import disabled_farm_list_ids
+    _disabled_lists = disabled_farm_list_ids(lists)
+    if _disabled_lists:
+        # farm.disabled_villages: leave those villages' rows untouched (no delete).
+        non_oasis = {lid for lid in non_oasis if str(lid) not in _disabled_lists}
     obs = observe_slot_report_owners(page, DEFAULT_DB_PATH, server, slots, non_oasis, now=now)
     owners = effective_owners(DEFAULT_DB_PATH, server)
     own_aids: set[int] = set()

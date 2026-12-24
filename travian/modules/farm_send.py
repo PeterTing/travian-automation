@@ -28,6 +28,8 @@ from travian.modules.farm_rules import (
     check_send_body,
     clearing_wait_keys,
     cranny_blocked_keys,
+    disabled_farm_list_ids,
+    disabled_village_row_keys,
     grace_wait_keys,
     late_rows,
     oasis_bad_sword_keys,
@@ -630,7 +632,9 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         lists,
         load_cranny_blocked_coords(DEFAULT_DB_PATH, SERVER),
     )
-    hold_extra = clearing_blocked | grace_blocked | bad_sword_blocked | cranny_blocked
+    # farm.disabled_villages: never send from those villages' lists (oasis or not).
+    disabled_rows = disabled_village_row_keys(rows_by_list, disabled_farm_list_ids(lists))
+    hold_extra = clearing_blocked | grace_blocked | bad_sword_blocked | cranny_blocked | disabled_rows
     send_blocked = lane.blocked() | hold_extra
     # Lists the game refused a moment ago wait out their retry time instead of being tried every few seconds.
     lane.backoff = {key: until for key, until in lane.backoff.items() if until > now}

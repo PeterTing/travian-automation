@@ -50,6 +50,7 @@ PARAM_SPECS: tuple[ParamSpec, ...] = (
     ParamSpec("farm.reopen_headroom", "farm", "float", ("params", "farm", "reopen_headroom"), 0.005, "開列預留比例", 0.0, 0.5),
     ParamSpec("farm.clear_steady_margin", "farm", "float", ("params", "farm", "clear_steady_margin"), 0.0, "清兵穩態保留比例", 0.0, 0.5),
     ParamSpec("farm.stage2_max_loss_rate", "farm", "float", ("params", "farm", "stage2_max_loss_rate"), 0.30, "綠洲第二波最大損失率", 0.01, 0.49),
+    ParamSpec("farm.disabled_villages", "farm", "csv", ("params", "farm", "disabled_villages"), "", "停用羊單自動化的村莊(村名或ID，逗號分隔；停用列不刪除)"),
     # --- Patrol / Clearing ---
     ParamSpec("patrol.enabled", "patrol", "bool", ("automations", "farm_list", "patrol", "enabled"), True, "自動清兵開關"),
     ParamSpec("patrol.count", "patrol", "int", ("automations", "farm_list", "patrol", "count"), 200, "清兵基準數量", 1, 5000),

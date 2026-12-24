@@ -62,6 +62,7 @@ from travian.modules.farm_rules import (
     start_grace,
     unit_label,
     village_inflight_troops,
+    disabled_farm_list_ids,
 )
 from travian.modules.farm_send import LANE, SendLane, arrivals_by_key, send_round, send_rows
 from travian.modules.oasis_combat import (
@@ -1646,10 +1647,56 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     # Rows whose follow-up waits for the clearing wave stay out of the send lane.
     hold(state["follow_after"].keys())
 
+    disabled_lists: set[str] = disabled_farm_list_ids(lists)
+
+    def enforce_disabled_villages(disabled: set[str]) -> None:
+        """Switch off active rows of disabled villages and forget their pending follow/grace state."""
+        changed = False
+        for bucket in ("follow_after", "grace", "clear_meta"):
+            store = state.get(bucket)
+            if not isinstance(store, dict):
+                continue
+            for key in [k for k in store if str(k).split(":", 1)[0] in disabled]:
+                store.pop(key, None)
+                changed = True
+                print(f"farm disabled village drop {bucket} {key}", flush=True)
+        waves = state.get("clearing_waves")
+        if isinstance(waves, dict):
+            for wk, wave in list(waves.items()):
+                if str((wave or {}).get("row_key") or "").split(":", 1)[0] in disabled:
+                    waves.pop(wk, None)
+                    changed = True
+        for slot in slots:
+            lid = str(slot.get("list_id"))
+            if lid not in disabled or not slot.get("active") or slot.get("slot_id") is None:
+                continue
+            key = row_key(slot)
+            hold([key])
+            lane.yield_to_send()
+            outcome = deactivate_slot(page, int(lid), slot["slot_id"])
+            farm_list = info.get(lid) or {}
+            print(
+                f"farm disabled village close {farm_list.get('village') or farm_list.get('village_id')} "
+                f"{farm_list.get('name')} {slot.get('x')}|{slot.get('y')} -> {outcome or 'failed'}",
+                flush=True,
+            )
+            if outcome:
+                slot["active"] = False
+                stats["closed"] += 1
+                state.setdefault("closed", {})[key] = {"reason": "village_disabled", "at": now}
+                changed = True
+            else:
+                alerts.every("close_failed", key, f"關不掉：{_describe(farm_list, slot)}（村莊已停用）")
+        if changed:
+            _save_rules(state)
+
     def send_due_follows() -> None:
         current = {row_key(slot): slot for slot in slots}
         follow_left_page = False
         for key, item in list(state["follow_after"].items()):
+            if str(key).split(":", 1)[0] in disabled_lists:
+                state["follow_after"].pop(key, None)
+                continue
             slot = current.get(key)
             if slot is None:
                 state["follow_after"].pop(key, None)
@@ -2440,15 +2487,26 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             farm_list = info.get(list_id) or {}
             village_id = farm_list.get("village_id")
             if kinds.get(list_id) == "oasis" and village_id and str(village_id) not in planned:
+                if list_id in disabled_farm_list_ids(lists):
+                    continue
                 planned.add(str(village_id))
                 village_plan(village_id, str(village_id))
     lane.plans_ready.set()
+
+    # Villages switched off by farm.disabled_villages (Peter 2026-12-25: stop 00-1C): keep every
+    # row and list, switch active rows off, drop pending follow-ups, and never reopen/clear/send.
+    disabled_lists = disabled_farm_list_ids(lists)
+    if disabled_lists:
+        enforce_disabled_villages(disabled_lists)
 
     send_due_follows()
 
     for farm_list in lists:
         key = str(farm_list["id"])
         rows = by_list.get(key, [])
+        if key in disabled_lists:
+            skipped.append({"farm_list": farm_list, "reason": "village_disabled"})
+            continue
         if rows and kinds.get(key) != "oasis" and not in_use(key):
             skipped.append({"farm_list": farm_list, "reason": "inactive"})
             continue

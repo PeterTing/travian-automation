@@ -4033,6 +4033,13 @@ def run_dead_farm_cycle(
 
             m_lists = (after.get("farm_lists") if "after" in locals() and isinstance(after, dict) else None) or live_farm_lists or []
             m_slots = (after.get("slots") if "after" in locals() and isinstance(after, dict) else None) or live_slots or []
+            # farm.disabled_villages: never optimize (reopen / resize / delete) those villages' lists.
+            from travian.modules.farm_rules import disabled_farm_list_ids as _disabled_list_ids
+            _m_disabled = _disabled_list_ids(m_lists)
+            if _m_disabled:
+                m_lists = [fl for fl in m_lists if str(fl.get("id")) not in _m_disabled]
+                m_slots = [sl for sl in m_slots if str(sl.get("list_id")) not in _m_disabled]
+                print(f"dead_farm: manual_opt skip disabled-village lists={sorted(_m_disabled)}", flush=True)
             # Build coord -> snapshot & target lookups from SQLite
             snap_by_coord: dict[tuple[int, int], dict[str, Any]] = {}
             target_vid_by_coord: dict[tuple[int, int], int] = {}
