@@ -859,6 +859,40 @@ def oasis_bad_sword_keys(
     return held
 
 
+def cranny_blocked_keys(
+    rows_by_list: dict,
+    lists: dict,
+    blocked_coords: set[tuple[int, int]] | frozenset[tuple[int, int]],
+) -> set[str]:
+    """Active non-oasis row keys whose target is marked observation_cranny_gt_warehouse.
+
+    Do not rely on blank-name oasis fallback here: a village row whose target_name failed
+    to parse must still be blocked if its coordinates match dead_farm_targets.
+    """
+    held: set[str] = set()
+    if not blocked_coords:
+        return held
+    for list_id, rows in (rows_by_list or {}).items():
+        fl = (lists or {}).get(str(list_id)) or {}
+        if "oasis" in str(fl.get("name") or "").lower():
+            continue
+        for slot in rows or ():
+            if not slot.get("active"):
+                continue
+            if slot.get("is_oasis") is True or "oasis" in str(slot.get("target_type") or "").lower():
+                continue
+            tname = " ".join(
+                str(slot.get(f) or "") for f in ("target_name", "village_name", "player_name")
+            ).strip()
+            if tname and OASIS_WORDS.search(tname):
+                continue
+            if slot.get("x") is None or slot.get("y") is None:
+                continue
+            if (int(slot["x"]), int(slot["y"])) in blocked_coords:
+                held.add(row_key(slot))
+    return held
+
+
 # ---------------------------------------------------------------- troop plan
 
 

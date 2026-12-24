@@ -32,6 +32,31 @@ def is_cranny_blocked(target: dict | None) -> bool:
     return str(target.get("fail_reason") or "").startswith(OBS_CRANNY)
 
 
+def load_cranny_blocked_coords(db_path, server: str) -> set[tuple[int, int]]:
+    """Return (x, y) coordinates marked observation_cranny_gt_warehouse in dead_farm_targets."""
+    from pathlib import Path
+    import sqlite3
+
+    if not server or not db_path:
+        return set()
+    path = Path(db_path)
+    if not path.exists():
+        return set()
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            rows = con.execute(
+                "SELECT x, y FROM dead_farm_targets WHERE server = ? AND fail_reason LIKE ? "
+                "AND x IS NOT NULL AND y IS NOT NULL",
+                (str(server), f"{OBS_CRANNY}%"),
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return set()
+    return {(int(x), int(y)) for x, y in rows}
+
+
 def observation_restarted_at(target: dict | None) -> float:
     """Return unix timestamp when an observation target was restarted, or 0.0."""
     if not target:

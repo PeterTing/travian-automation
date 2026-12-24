@@ -254,6 +254,88 @@ class TestT59CrannyObservationLock(unittest.TestCase):
         self.assertFalse(is_cranny_blocked(t4))
         self.assertTrue(str(t4["fail_reason"] or "").startswith(OBS_RESTART))
 
+    def test_load_cranny_blocked_coords_and_keys(self):
+        from travian.modules.farm_rules import cranny_blocked_keys, row_key
+        from travian.modules.observation_scout import load_cranny_blocked_coords
+
+        self._seed_target(7652, -58, 92, fail_reason=f"{OBS_CRANNY}:1797955736")
+        self._seed_target(17288, 48, 105, fail_reason=f"{OBS_CRANNY}:1798097448")
+        self._seed_target(10001, 10, 20, fail_reason="zero_haul_cranny:1798097448")
+        coords = load_cranny_blocked_coords(self.db_path, SERVER)
+        self.assertEqual(coords, {(-58, 92), (48, 105)})
+        self.assertEqual(load_cranny_blocked_coords(self.db_path, "https://other.example"), set())
+        self.assertEqual(load_cranny_blocked_coords(self.db_path.parent / "missing.sqlite3", SERVER), set())
+
+        lists = {"708": {"id": 708, "name": "dead"}, "14": {"id": 14, "name": "oasis"}}
+        s_blocked = {"list_id": 708, "slot_id": 82399, "x": -58, "y": 92, "active": True, "target_name": "Natars -58|92"}
+        s_blank = {"list_id": 708, "slot_id": 82400, "x": 48, "y": 105, "active": True, "target_name": ""}
+        s_inactive = {"list_id": 708, "slot_id": 82401, "x": 48, "y": 105, "active": False, "target_name": "Natars 48|105"}
+        s_ok = {"list_id": 708, "slot_id": 82402, "x": 10, "y": 20, "active": True, "target_name": "Natars 10|20"}
+        s_oasis_list = {"list_id": 14, "slot_id": 1, "x": -58, "y": 92, "active": True, "target_name": ""}
+        s_oasis_flag = {"list_id": 708, "slot_id": 2, "x": -58, "y": 92, "active": True, "is_oasis": True}
+        held = cranny_blocked_keys(
+            {"708": [s_blocked, s_blank, s_inactive, s_ok, s_oasis_flag], "14": [s_oasis_list]},
+            lists,
+            coords,
+        )
+        self.assertEqual(held, {row_key(s_blocked), row_key(s_blank)})
+
+    def test_send_round_blocks_cranny_target_before_disposition_and_whole_list(self):
+        from unittest.mock import patch
+        from travian.modules import dead_farm_map, farm_list, farm_rules, farm_send, patrol
+        import travian.store as store_mod
+
+        self._seed_target(7652, -58, 92, fail_reason=f"{OBS_CRANNY}:1797955736")
+        now = 1_798_120_000.0
+        lists = [{"id": 708, "name": "dead", "village_id": 17314, "village": "08"}]
+        blocked_row = {
+            "list_id": 708, "slot_id": "82399", "x": -58, "y": 92, "active": True,
+            "order": 1, "target_name": "Natars -58|92", "troops": {"t1": 3},
+        }
+        normal_row = {
+            "list_id": 708, "slot_id": "82402", "x": -36, "y": 136, "active": True,
+            "order": 2, "target_name": "Natars -36|136", "troops": {"t1": 3},
+        }
+        mem = {"automations": {"farm_list": {"enabled": True, "rules": {
+            "row_sent": {farm_rules.row_key(blocked_row): now - 900.0},
+            "row_target": {farm_rules.row_key(blocked_row): now - 280.0},
+        }, "send_notes": {}, "last_sent": {}}}}
+
+        class _Page:
+            def wait_for_timeout(self, ms):
+                return None
+
+        class _Rng:
+            def uniform(self, a, b):
+                return a
+            def randint(self, a, b):
+                return a
+
+        sent_calls = []
+        notes = []
+
+        def fake_send(page, list_id, slot_ids, *, allow_whole_list=False, timeout_ms=20_000):
+            sent_calls.append((str(list_id), sorted(slot_ids), allow_whole_list))
+            return {"ok": True, "raids_sent": len(slot_ids), "arrivals": []}
+
+        def fake_update(fn):
+            fn(mem)
+            return mem
+
+        with patch.object(dead_farm_map, "DEFAULT_DB_PATH", self.db_path),              patch("travian.config.SERVER", SERVER),              patch.object(store_mod, "load", lambda: mem),              patch.object(store_mod, "update", fake_update),              patch.object(farm_list, "open_farm_lists", lambda page, fresh=False: None),              patch.object(farm_list, "list_farm_lists", lambda page: list(lists)),              patch.object(farm_list, "fill_missing_rows", lambda page, ls, sl: sl),              patch.object(patrol, "red_sword_slots", lambda page: [dict(blocked_row), dict(normal_row)]),              patch.object(farm_send, "send_rows", fake_send):
+            lane = farm_send.SendLane(clock=lambda: now)
+            lane.active_last_round = {farm_rules.row_key(blocked_row), farm_rules.row_key(normal_row)}
+            farm_send.send_round(_Page(), lane, notify=notes.append, clock=lambda: now, rng=_Rng())
+            self.assertEqual(sent_calls, [("708", ["82402"], False)])
+            self.assertEqual(notes, [])
+
+            # whole_list_only must NOT sweep the cranny-blocked row along either.
+            sent_calls.clear()
+            lane_whole = farm_send.SendLane(clock=lambda: now)
+            lane_whole.whole_list_only = True
+            farm_send.send_round(_Page(), lane_whole, notify=notes.append, clock=lambda: now, rng=_Rng())
+            self.assertEqual(sent_calls, [])
+
     def test_warehouse_lower_bound_boundaries(self):
         self.assertEqual(warehouse_lower_bound({"wood": 519, "clay": 519, "iron": 378, "crop": 12136}), 800)
         self.assertEqual(warehouse_lower_bound({"wood": 800, "clay": 0, "iron": 0}), 800)

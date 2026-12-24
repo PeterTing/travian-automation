@@ -27,6 +27,7 @@ from travian.modules.farm_rules import (
     body_shape,
     check_send_body,
     clearing_wait_keys,
+    cranny_blocked_keys,
     grace_wait_keys,
     late_rows,
     oasis_bad_sword_keys,
@@ -620,7 +621,16 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     )
     grace_blocked = grace_wait_keys(rows_by_list, state, now)
     bad_sword_blocked = oasis_bad_sword_keys(rows_by_list, lists, state, now)
-    hold_extra = clearing_blocked | grace_blocked | bad_sword_blocked
+    from travian.config import SERVER
+    from travian.modules.dead_farm_map import DEFAULT_DB_PATH
+    from travian.modules.observation_scout import load_cranny_blocked_coords
+
+    cranny_blocked = cranny_blocked_keys(
+        rows_by_list,
+        lists,
+        load_cranny_blocked_coords(DEFAULT_DB_PATH, SERVER),
+    )
+    hold_extra = clearing_blocked | grace_blocked | bad_sword_blocked | cranny_blocked
     send_blocked = lane.blocked() | hold_extra
     # Lists the game refused a moment ago wait out their retry time instead of being tried every few seconds.
     lane.backoff = {key: until for key, until in lane.backoff.items() if until > now}
