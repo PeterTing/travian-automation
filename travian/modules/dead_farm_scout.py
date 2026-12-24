@@ -57,6 +57,19 @@ _NO_DEFENSE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Travian T4.6 canonical building GIDs appearing in report icon classes (building_small tribeX type{gid}).
+_BUILDING_GID_TO_FIELD: dict[str, str] = {
+    "type25": "residence_level",
+    "type26": "palace_level",
+    "type31": "wall_level",       # Roman / Natars City Wall (城牆)
+    "type32": "wall_level",       # Teuton Earth Wall (土牆)
+    "type33": "wall_level",       # Gaul Palisade (木牆)
+    "type42": "wall_level",       # Egyptian Stone Wall (石墻)
+    "type43": "wall_level",       # Hun Makeshift Wall (臨時的墻)
+    "type44": "command_center_level",
+    "type47": "wall_level",       # Spartan Defensive Wall (防禦牆)
+}
+
 
 @dataclass(frozen=True)
 class ParsedScoutReport:
@@ -146,6 +159,12 @@ class _ScoutReportHTMLParser(HTMLParser):
         self._pending_res_key: str | None = None
         self._res_buf: list[str] = []
         self.text_chunks: list[str] = []
+        self.in_infos_tbody = False
+        self.saw_infos_resource = False
+        self.buildings: dict[str, int] = {}
+        self._pending_bldg_key: str | None = None
+        self._capture_bldg_key: str | None = None
+        self._bldg_buf: list[str] = []
 
     def _active_role(self) -> str | None:
         return self.section or self.last_role
@@ -173,8 +192,12 @@ class _ScoutReportHTMLParser(HTMLParser):
         elif self.section is not None and tag not in _void_tags:
             self.section_depth += 1
 
-        if tag == "tbody" and "units" in cls.lower():
-            self.in_units_tbody = True
+        if tag == "tbody":
+            cls_low = cls.lower()
+            if "units" in cls_low:
+                self.in_units_tbody = True
+            if "infos" in cls_low.split():
+                self.in_infos_tbody = True
 
         if tag == "a":
             href = attr_map.get("href", "")
@@ -212,11 +235,18 @@ class _ScoutReportHTMLParser(HTMLParser):
         if res_attr in {"wood", "clay", "iron", "crop"}:
             self._capture_res_key = res_attr
             self._res_buf = []
+            if self.in_infos_tbody:
+                self.saw_infos_resource = True
         elif tag == "i":
             if "type23" in cls_tokens:
                 self._pending_res_key = "cranny_capacity"
             elif "carry" in cls_tokens:
                 self._pending_res_key = "lootable_resources"
+            elif "building_small" in cls_tokens:
+                for gid_tok, field_name in _BUILDING_GID_TO_FIELD.items():
+                    if gid_tok in cls_tokens:
+                        self._pending_bldg_key = field_name
+                        break
             else:
                 for token, key in (
                     ("lumber", "wood"),
@@ -231,11 +261,17 @@ class _ScoutReportHTMLParser(HTMLParser):
                 ):
                     if token in cls_tokens:
                         self._pending_res_key = key
+                        if self.in_infos_tbody:
+                            self.saw_infos_resource = True
                         break
         elif tag == "span" and "value" in cls_tokens and self._pending_res_key is not None:
             self._capture_res_key = self._pending_res_key
             self._pending_res_key = None
             self._res_buf = []
+        elif tag == "span" and "value" in cls_tokens and self._pending_bldg_key is not None:
+            self._capture_bldg_key = self._pending_bldg_key
+            self._pending_bldg_key = None
+            self._bldg_buf = []
         else:
             for code, key in (("r1", "wood"), ("r2", "clay"), ("r3", "iron"), ("r4", "crop")):
                 if re.search(rf"\b{code}\b", cls.lower()):
@@ -250,8 +286,10 @@ class _ScoutReportHTMLParser(HTMLParser):
             self.cell_buf = []
         elif tag == "tbody":
             self.in_units_tbody = False
+            self.in_infos_tbody = False
         if tag == "tr":
             self._pending_res_key = None
+            self._pending_bldg_key = None
         if tag == "tr" and self.in_tr:
             self.in_tr = False
             active = self._active_role()
@@ -269,6 +307,13 @@ class _ScoutReportHTMLParser(HTMLParser):
             self._capture_res_key = None
             self._res_buf = []
 
+        if self._capture_bldg_key is not None and tag in {"span", "div", "td"}:
+            nums = re.findall(r"\d+", "".join(self._bldg_buf))
+            if nums:
+                self.buildings[self._capture_bldg_key] = int(nums[-1])
+            self._capture_bldg_key = None
+            self._bldg_buf = []
+
         if self.section is not None:
             self.section_depth -= 1
             if self.section_depth <= 0:
@@ -282,6 +327,8 @@ class _ScoutReportHTMLParser(HTMLParser):
             self.cell_buf.append(data)
         if self._capture_res_key is not None:
             self._res_buf.append(data)
+        if self._capture_bldg_key is not None:
+            self._bldg_buf.append(data)
 
 
 def _extract_level(text: str, patterns: tuple[re.Pattern[str], ...]) -> int | None:
@@ -384,10 +431,18 @@ def parse_scout_report_html(html: str, *, report_id: str | None = None, map_radi
             defenders[f"t{idx}"] = count
     has_defenders = bool(defenders)
 
-    wall_level = _extract_level(full_text, _WALL_PATTERNS)
-    residence_level = _extract_level(full_text, _RESIDENCE_PATTERNS)
-    palace_level = _extract_level(full_text, _PALACE_PATTERNS)
-    command_center_level = _extract_level(full_text, _COMMAND_CENTER_PATTERNS)
+    wall_level = parser.buildings.get("wall_level")
+    if wall_level is None:
+        wall_level = _extract_level(full_text, _WALL_PATTERNS)
+    residence_level = parser.buildings.get("residence_level")
+    if residence_level is None:
+        residence_level = _extract_level(full_text, _RESIDENCE_PATTERNS)
+    palace_level = parser.buildings.get("palace_level")
+    if palace_level is None:
+        palace_level = _extract_level(full_text, _PALACE_PATTERNS)
+    command_center_level = parser.buildings.get("command_center_level")
+    if command_center_level is None:
+        command_center_level = _extract_level(full_text, _COMMAND_CENTER_PATTERNS)
 
     no_defense_explicit = bool(_NO_DEFENSE_PATTERN.search(full_text))
     if no_defense_explicit:
@@ -431,6 +486,18 @@ def parse_scout_report_html(html: str, *, report_id: str | None = None, map_radi
         scout_type = SCOUT_MODE_RESOURCES
     else:
         scout_type = SCOUT_MODE_DEFENSE
+
+    if (
+        scout_type in {SCOUT_MODE_DEFENSE, "both"}
+        and scout_sent > 0
+        and scout_lost < scout_sent
+        and not def_unknown
+        and not (parser.saw_infos_resource and not has_resource_info)
+    ):
+        wall_level = 0 if wall_level is None else wall_level
+        residence_level = 0 if residence_level is None else residence_level
+        palace_level = 0 if palace_level is None else palace_level
+        command_center_level = 0 if command_center_level is None else command_center_level
 
     cranny_level = _extract_level(full_text, _CRANNY_PATTERNS)
     target_x: int | None = None
@@ -723,6 +790,12 @@ def apply_scout_report(
     ):
         # A defense-only report while the resource scout is still out must not clear its deadline.
         updates["next_scout_after"] = target.get("next_scout_after")
+    elif (
+        report.scout_type in {SCOUT_MODE_DEFENSE, "both"}
+        and new_state in {STATE_SCOUTED_READY, STATE_ACTIVE}
+        and updates.get("wall_level", target.get("wall_level")) is None
+    ):
+        updates["next_scout_after"] = ts + max(1.0, float(rescout_cooldown_hours)) * 3600.0
     store.update_target(server, village_id, **updates)
 
     return ScoutTransition(
