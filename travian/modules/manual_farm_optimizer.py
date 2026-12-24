@@ -485,8 +485,10 @@ def build_manual_optimization_plan(
         return is_target_excluded(merged, excluded_alliances, excluded_players)
 
     def _is_zero_haul_cranny(sl: dict, tvid: int, tgt: dict) -> tuple[bool, str]:
-        from travian.modules.observation_scout import observation_restarted_at
+        from travian.modules.observation_scout import is_cranny_blocked, observation_restarted_at
 
+        if is_cranny_blocked(tgt):
+            return True, f"db_obs_cranny={tgt.get('fail_reason')}"
         restarted_at = observation_restarted_at(tgt)
         if restarted_at > 0:
             if store is None or tvid <= 0:
@@ -1150,7 +1152,14 @@ def build_manual_optimization_plan(
                 if _sl.get("x") is not None and _sl.get("y") is not None:
                     obs_coords.add((int(_svid), int(_sl["x"]), int(_sl["y"])))
                     _h = _extract_last_raid_haul(_sl)
-                    if _h is not None and _h > 0 and _slot_icon_code(_sl) not in ("2", "3"):
+                    from travian.modules.observation_scout import is_cranny_blocked
+                    _obs_tgt = targets.get((int(_sl["x"]), int(_sl["y"]))) or {}
+                    if (
+                        _h is not None
+                        and _h > 0
+                        and _slot_icon_code(_sl) not in ("2", "3")
+                        and not is_cranny_blocked(_obs_tgt)
+                    ):
                         # Latest wave brought loot: the observation copy is being removed, the
                         # original row returns to the normal surplus reopen logic.
                         obs_haul_back.add((int(_svid), int(_sl["x"]), int(_sl["y"])))
@@ -1194,6 +1203,9 @@ def build_manual_optimization_plan(
                 dist, travel_hrs = _row_distance_and_travel_hours(fl, sl)
                 last_haul = _extract_last_raid_haul(sl)
 
+                from travian.modules.observation_scout import is_cranny_blocked
+                if is_cranny_blocked(tgt):
+                    continue
                 if icon in ("2", "3"):
                     # Red/yellow sword row: ONLY reopen once verified defender-free and Residence/Palace/CC cleared
                     if not tgt:

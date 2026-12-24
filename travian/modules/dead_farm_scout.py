@@ -732,6 +732,9 @@ def apply_scout_report(
     }
     preserved_list = cur_list_name if already_placed else pending_list_name
     preserved_active = int(target.get("slot_active") or 0) if already_placed else 0
+    from travian.modules.observation_scout import is_cranny_blocked
+
+    keep_cranny_reason = is_cranny_blocked(target)
     updates: dict = {
         "has_defenders": 0,
         "defender_summary_json": "{}",
@@ -739,7 +742,7 @@ def apply_scout_report(
         "next_scout_after": None,
         "fail_reason": (
             target.get("fail_reason")
-            if str(target.get("fail_reason") or "").startswith("zero_haul_cranny")
+            if (keep_cranny_reason or str(target.get("fail_reason") or "").startswith("zero_haul_cranny"))
             else None
         ),
         "slot_active": preserved_active,
@@ -777,7 +780,8 @@ def apply_scout_report(
         cooldown_until = ts + max(1.0, float(rescout_cooldown_hours)) * 3600.0
         new_state = STATE_SCOUT_FAILED_INACTIVE
         next_mode = None
-        updates["fail_reason"] = f"zero_haul_cranny:{cooldown_until:.0f}"
+        if not keep_cranny_reason:
+            updates["fail_reason"] = f"zero_haul_cranny:{cooldown_until:.0f}"
         updates["next_scout_after"] = cooldown_until
         updates["farm_list_name"] = failed_list_name
         updates["slot_active"] = 0

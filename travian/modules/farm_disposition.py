@@ -210,10 +210,22 @@ def _latest_haul(slot: dict) -> int | None:
             return None
 
 
+def _target_for_slot(ctx: dict, slot: dict) -> dict | None:
+    tvid = _int(slot.get("target_id"), 0) or 0
+    tgt = ctx["targets"].get(tvid) if tvid else None
+    if tgt is None and slot.get("x") is not None and slot.get("y") is not None:
+        tgt = ctx.get("targets_by_xy", {}).get((int(slot["x"]), int(slot["y"])))
+    return tgt
+
+
 def _zero_haul(slot: dict, ctx: dict, db_path, server: str) -> bool:
+    from travian.modules.observation_scout import is_cranny_blocked
+
     haul = slot.get("last_raid_haul")
     tvid = _int(slot.get("target_id"), 0) or 0
-    tgt = ctx["targets"].get(tvid) or {}
+    tgt = _target_for_slot(ctx, slot) or {}
+    if is_cranny_blocked(tgt):
+        return True
     if haul is None:
         return False
     try:
@@ -319,6 +331,8 @@ def classify_rows(
         if svid is not None:
             obs_coords.add((svid, int(sl["x"]), int(sl["y"])))
 
+    from travian.modules.observation_scout import is_cranny_blocked
+
     decisions: list[dict] = []
     closed = (rules_state or {}).get("closed") or {}
     for sl in slots or []:
@@ -358,19 +372,28 @@ def classify_rows(
                                   "detail": f"{owner.get('player_name') or ''} (pid={pid})"})
                 continue
 
+        _tg = _target_for_slot(ctx, sl)
+        if not oasis_list and lid not in obs_lists and is_cranny_blocked(_tg):
+            # Cranny > warehouse targets must stay parked in observation and disabled even if a
+            # wave brings loot (e.g. crop overflow); only a fresh scout can clear the block.
+            decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation",
+                              "detail": f"cranny_blocked fail={str((_tg or {}).get('fail_reason') or '')[:60]}"})
+            continue
+
         if active:
             continue
 
         # --- inactive rows ---------------------------------------------------
         if lid in obs_lists:
-            _tg = ctx["targets"].get(tvid) if tvid else None
-            if _tg is None:
-                _tg = ctx.get("targets_by_xy", {}).get((int(sl["x"]), int(sl["y"])))
             if _tg is not None and str(_tg.get("fail_reason") or "").startswith("observation_restart_ready"):
                 # Periodic observation scout: cranny is not above the warehouse and residence/palace/CC
                 # are gone (none, or demolished), so put the target back on a normal dead-farm list.
                 decisions.append({**d, "disposition": "restore", "reason": "observation_scout_restart",
                                   "detail": f"scout decision {str(_tg.get('fail_reason'))[:60]}"})
+                continue
+            if is_cranny_blocked(_tg):
+                decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation",
+                                  "detail": f"cranny_blocked {str((_tg or {}).get('fail_reason') or '')[:60]}"})
                 continue
             haul_now = _latest_haul(sl)
             if haul_now is not None and haul_now > 0 and _sword(sl) not in ("red", "yellow"):
@@ -387,7 +410,7 @@ def classify_rows(
             and (int(d["source_village_id"]), int(sl["x"]), int(sl["y"])) in obs_coords
         ):
             haul_now = _latest_haul(sl)
-            if not (haul_now is not None and haul_now > 0 and _sword(sl) not in ("red", "yellow")):
+            if is_cranny_blocked(_tg) or not (haul_now is not None and haul_now > 0 and _sword(sl) not in ("red", "yellow")):
                 decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation",
                                   "detail": "observation copy exists; remove original once running == 0"})
                 continue

@@ -25,6 +25,13 @@ OBS_PREFIX = "observation_"
 QUEUED = {"scout_def_queued", "scout_res_queued"}
 
 
+def is_cranny_blocked(target: dict | None) -> bool:
+    """True when the latest observation decision marked cranny capacity > warehouse."""
+    if not target:
+        return False
+    return str(target.get("fail_reason") or "").startswith(OBS_CRANNY)
+
+
 def observation_restarted_at(target: dict | None) -> float:
     """Return unix timestamp when an observation target was restarted, or 0.0."""
     if not target:
@@ -316,7 +323,11 @@ def run_observation_scouts(db, server: str, lists: list[dict], slots: list[dict]
         if ts - last >= interval_hours * 3600.0 or (reason.startswith(OBS_PREFIX) and pending is not None
                                                     and ts >= float(pending)):
             db.update_target(server, vid, state="scout_def_queued",
-                             fail_reason=reason if reason.startswith("zero_haul_cranny") else "",
+                             fail_reason=(
+                                 reason
+                                 if (reason.startswith("zero_haul_cranny") or reason.startswith(OBS_CRANNY))
+                                 else ""
+                             ),
                              next_scout_after=None, slot_active=0, updated_at=ts)
             out["queued"].append(f"{xy[0]}|{xy[1]}")
     return out
