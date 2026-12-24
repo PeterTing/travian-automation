@@ -485,6 +485,37 @@ def build_manual_optimization_plan(
         return is_target_excluded(merged, excluded_alliances, excluded_players)
 
     def _is_zero_haul_cranny(sl: dict, tvid: int, tgt: dict) -> tuple[bool, str]:
+        from travian.modules.observation_scout import observation_restarted_at
+
+        restarted_at = observation_restarted_at(tgt)
+        if restarted_at > 0:
+            if store is None or tvid <= 0:
+                return False, "observation_restarted_grace"
+            with store._connect() as _rc:
+                _post_rows = _rc.execute(
+                    "SELECT haul_total FROM raid_history WHERE server = ? AND village_id = ? "
+                    "AND raided_at > ? ORDER BY raided_at DESC, id DESC LIMIT 40",
+                    (server, int(tvid), restarted_at),
+                ).fetchall()
+            if not _post_rows:
+                return False, "observation_restarted_grace"
+            _post_streak = 0
+            for _pr in _post_rows:
+                if int(_pr[0] or 0) == 0:
+                    _post_streak += 1
+                else:
+                    break
+            _post_avg = sum(int(_pr[0] or 0) for _pr in _post_rows) / len(_post_rows)
+            if (
+                _extract_last_raid_haul(sl) == 0
+                and _post_streak >= 1
+                and (
+                    _post_streak >= zero_haul_consecutive
+                    or (len(_post_rows) >= zero_haul_min_raids and _post_avg <= zero_haul_max_avg)
+                )
+            ):
+                return True, f"post_restart_raids={len(_post_rows)} avg={_post_avg:.1f} streak0={_post_streak}"
+            return False, "observation_restarted_grace"
         last_haul = _extract_last_raid_haul(sl)
         m = metrics_map.get(tvid) if tvid > 0 else None
         consec_zero = _consecutive_zero_raids(store, server, tvid, limit=max(zero_haul_consecutive, 5))

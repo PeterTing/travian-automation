@@ -221,20 +221,30 @@ def _zero_haul(slot: dict, ctx: dict, db_path, server: str) -> bool:
             return False
     except (TypeError, ValueError):
         return False
+    from travian.modules.observation_scout import observation_restarted_at
+
+    restarted_at = observation_restarted_at(tgt)
     if str(tgt.get("fail_reason") or "").startswith("zero_haul_cranny"):
         return True
-    streak = ctx["zero_streak"].get(tvid)
+    streak = None if restarted_at > 0 else ctx["zero_streak"].get(tvid)
     if streak is None:
         streak = 0
         count = 0
         total = 0
         try:
             with _conn(db_path) as conn:
-                rows = conn.execute(
-                    "SELECT haul_total FROM raid_history WHERE server = ? AND village_id = ? "
-                    "ORDER BY raided_at DESC, id DESC LIMIT 40",
-                    (server.rstrip("/"), tvid),
-                ).fetchall()
+                if restarted_at > 0:
+                    rows = conn.execute(
+                        "SELECT haul_total FROM raid_history WHERE server = ? AND village_id = ? "
+                        "AND raided_at > ? ORDER BY raided_at DESC, id DESC LIMIT 40",
+                        (server.rstrip("/"), tvid, restarted_at),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT haul_total FROM raid_history WHERE server = ? AND village_id = ? "
+                        "ORDER BY raided_at DESC, id DESC LIMIT 40",
+                        (server.rstrip("/"), tvid),
+                    ).fetchall()
             broke = False
             for r in rows:
                 count += 1
@@ -249,7 +259,11 @@ def _zero_haul(slot: dict, ctx: dict, db_path, server: str) -> bool:
                 streak = max(streak, 3)
         except sqlite3.Error:
             pass
-        ctx["zero_streak"][tvid] = streak
+        if restarted_at <= 0:
+            ctx["zero_streak"][tvid] = streak
+        elif count == 0:
+            # Recently restarted from observation: ignore pre-restart zero-haul history until raided again.
+            return False
     return streak >= 3
 
 

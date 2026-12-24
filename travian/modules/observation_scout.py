@@ -18,10 +18,24 @@ from travian.presets.roi import CAP
 
 OBSERVATION_SCOUT_INTERVAL_HOURS = 24.0
 OBS_RESTART = "observation_restart_ready"
+OBS_RESTARTED = "observation_restarted"
 OBS_CRANNY = "observation_cranny_gt_warehouse"
 OBS_PREFIX = "observation_"
 
 QUEUED = {"scout_def_queued", "scout_res_queued"}
+
+
+def observation_restarted_at(target: dict | None) -> float:
+    """Return unix timestamp when an observation target was restarted, or 0.0."""
+    if not target:
+        return 0.0
+    reason = str(target.get("fail_reason") or "")
+    if not reason.startswith(f"{OBS_RESTARTED}:"):
+        return 0.0
+    try:
+        return float(reason.rsplit(":", 1)[1])
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def warehouse_lower_bound(res: dict[str, Any]) -> int:
@@ -91,6 +105,15 @@ def _ever_hauled(conn, server: str, vid: int) -> bool:
 def _latest_resource_scout_at(conn, server: str, vid: int) -> float:
     row = conn.execute(
         "SELECT MAX(created_at) FROM scout_reports WHERE server = ? AND village_id = ? AND scout_type = 'resources'",
+        (server, vid),
+    ).fetchone()
+    return float(row[0] or 0.0) if row else 0.0
+
+
+def _latest_defense_scout_at(conn, server: str, vid: int) -> float:
+    row = conn.execute(
+        "SELECT MAX(created_at) FROM scout_reports WHERE server = ? AND village_id = ? "
+        "AND scout_type IN ('defense', 'both')",
         (server, vid),
     ).fetchone()
     return float(row[0] or 0.0) if row else 0.0
@@ -189,9 +212,24 @@ def run_observation_scouts(db, server: str, lists: list[dict], slots: list[dict]
             continue
         with db._connect() as conn:
             res_at = _latest_resource_scout_at(conn, server, vid)
+            def_at = _latest_defense_scout_at(conn, server, vid)
             hauled = _ever_hauled(conn, server, vid)
             if res_at <= 0 and _resources(t) and (_resources(t) or {}).get("cranny") is not None:
                 res_at = float(t.get("last_scout_at") or 0.0)
+
+        def _defer_missing_defense_intel(tag: str) -> bool:
+            pending = t.get("next_scout_after")
+            if pending is not None and ts < float(pending):
+                return False
+            if def_at > 0 and ts - def_at < interval_hours * 3600.0:
+                cooldown = def_at + interval_hours * 3600.0
+                if pending is None or float(pending) < cooldown:
+                    db.update_target(server, vid, next_scout_after=cooldown, updated_at=ts)
+                out["decisions"][f"{xy[0]}|{xy[1]}"] = f"defer:{tag}:recent_defense_report"
+                return False
+            db.update_target(server, vid, state="scout_def_queued", fail_reason="", next_scout_after=None, updated_at=ts)
+            out["queued"].append(f"{xy[0]}|{xy[1]}:{tag}")
+            return True
 
         # Decide once a resource scout newer than the last decision exists.
         decided_at = 0.0
@@ -230,13 +268,11 @@ def run_observation_scouts(db, server: str, lists: list[dict], slots: list[dict]
                 out["decisions"][f"{xy[0]}|{xy[1]}"] = f"catapult:defense={_defense_left(t)} {detail}"
                 continue
             if all(t.get(c) is None for c in ("residence_level", "palace_level", "command_center_level")):
-                # No defense intel yet: get a defense scout before deciding.
-                db.update_target(server, vid, state="scout_def_queued", next_scout_after=None, updated_at=ts)
-                out["queued"].append(f"{xy[0]}|{xy[1]}:need_defense_intel")
+                # No defense intel yet: get a defense scout unless one recently returned or is in flight.
+                _defer_missing_defense_intel("need_defense_intel")
                 continue
             if t.get("wall_level") is None:
-                db.update_target(server, vid, state="scout_def_queued", next_scout_after=None, updated_at=ts)
-                out["queued"].append(f"{xy[0]}|{xy[1]}:need_wall_intel")
+                _defer_missing_defense_intel("need_wall_intel")
                 continue
             if _wall_left(t) > 0:
                 # Residence/palace/CC gone but wall remains: demolish the wall before restart.
@@ -252,8 +288,7 @@ def run_observation_scouts(db, server: str, lists: list[dict], slots: list[dict]
         if state == "scouted_ready" and reason in ("", OBS_WALL) and _defense_left(t) == 0 and res_at > 0 \
                 and t.get("residence_level") is not None:
             if t.get("wall_level") is None:
-                db.update_target(server, vid, state="scout_def_queued", fail_reason="", next_scout_after=None, updated_at=ts)
-                out["queued"].append(f"{xy[0]}|{xy[1]}:need_wall_intel")
+                _defer_missing_defense_intel("need_wall_intel")
                 continue
             if _wall_left(t) > 0:
                 if _is_protected_alliance(t) == "KOALA":

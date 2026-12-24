@@ -803,7 +803,13 @@ def apply_scout_report(
     elif (
         report.scout_type in {SCOUT_MODE_DEFENSE, "both"}
         and new_state in {STATE_SCOUTED_READY, STATE_ACTIVE}
-        and updates.get("wall_level", target.get("wall_level")) is None
+        and (
+            updates.get("wall_level", target.get("wall_level")) is None
+            or all(
+                updates.get(c, target.get(c)) is None
+                for c in ("residence_level", "palace_level", "command_center_level")
+            )
+        )
     ):
         updates["next_scout_after"] = ts + max(1.0, float(rescout_cooldown_hours)) * 3600.0
     store.update_target(server, village_id, **updates)

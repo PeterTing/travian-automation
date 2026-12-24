@@ -3245,6 +3245,13 @@ def run_dead_farm_cycle(
                 continue
             item = raid_summary.get(tvid) or {}
             reason = str(t.get("fail_reason") or "")
+            if reason.startswith("observation_restarted:"):
+                from travian.modules.observation_scout import observation_restarted_at
+
+                restarted_at = observation_restarted_at(t)
+                last_at = item.get("last_raid_at")
+                if restarted_at > 0 and (last_at is None or float(last_at) <= restarted_at):
+                    continue
             if reason.startswith("zero_haul_cranny"):
                 # fail_reason keeps the cooldown end ("zero_haul_cranny:<until>") because the
                 # scout flow reuses next_scout_after for in-flight scout deadlines.
