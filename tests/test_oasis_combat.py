@@ -482,13 +482,13 @@ class TravelTimeRespawnBufferTests(unittest.TestCase):
     def test_164_166_buffered_clear_achieves_zero_followup_losses_against_respawned_animals(self):
         pre_read = {"rat": 22, "spider": 6, "boar": 1}
         actual_arrival = {"rat": 22, "spider": 16, "boar": 1}
-        # -164|166 is an iron oasis (rat/spider/bat): strongest spawner bat, 6 min -> +10 bats.
+        # iron_crop can spawn bears (live logs verified); 3514s / 660s -> +6 bears.
         sim = oc.solve_oasis_clear(
             7, pre_read, clear_unit="t4", extra_unit="t6", oasis_type="iron_crop",
             smithy_levels=self.LV20, farm_troops=self.FARM, travel_s=3514,
         )
         self.assertEqual(sim["animals"], pre_read)
-        self.assertEqual(sim["buffered_animals"], {"rat": 32, "spider": 16, "boar": 4, "bat": 10})
+        self.assertEqual(sim["buffered_animals"], {"rat": 32, "spider": 16, "boar": 4, "bear": 6})
         self.assertGreaterEqual(sim["count"], 15)
         # Verify stage 1 with count + stage 2 follow-up against actual arrival animals has 0 follow-up losses
         r1 = oc.simulate_oasis_clear(7, {"t4": sim["count"], "t6": 1}, actual_arrival, smithy_levels=self.LV20, kind="raid")
@@ -553,9 +553,9 @@ class OasisTypeFromDistribution(unittest.TestCase):
         self.assertEqual(oc.strongest_spawn_for_oasis("wood"), ("bear", 660))
         self.assertEqual(oc.strongest_spawn_for_oasis("wood_crop"), ("bear", 660))
         self.assertEqual(oc.strongest_spawn_for_oasis("clay"), ("spider", 360))
-        self.assertEqual(oc.strongest_spawn_for_oasis("clay_crop"), ("spider", 360))
+        self.assertEqual(oc.strongest_spawn_for_oasis("clay_crop"), ("bear", 660))
         self.assertEqual(oc.strongest_spawn_for_oasis("iron"), ("bat", 360))
-        self.assertEqual(oc.strongest_spawn_for_oasis("iron_crop"), ("bat", 360))
+        self.assertEqual(oc.strongest_spawn_for_oasis("iron_crop"), ("bear", 660))
         self.assertEqual(oc.strongest_spawn_for_oasis("crop"), ("tiger", 660))
         self.assertEqual(oc.strongest_spawn_for_oasis("crop50"), ("tiger", 660))
 
@@ -603,7 +603,8 @@ class StrongestAnimalTravelBuffer(unittest.TestCase):
         # Strongest animal already present: added on top of its own cushion.
         self.assertEqual(oc.buffer_animals_for_travel({"bear": 2}, 660, "wood"), {"bear": 2 + 1})
         self.assertEqual(oc.buffer_animals_for_travel({"rat": 1}, 361, "clay"), {"rat": 2, "spider": 2})
-        self.assertEqual(oc.buffer_animals_for_travel({"rat": 1}, 361, "iron_crop"), {"rat": 2, "bat": 2})
+        self.assertEqual(oc.buffer_animals_for_travel({"rat": 1}, 361, "iron_crop"), {"rat": 2, "bear": 1})
+        self.assertEqual(oc.buffer_animals_for_travel({"rat": 1}, 361, "iron"), {"rat": 2, "bat": 2})
 
     def test_unknown_type_uses_tiger(self):
         self.assertEqual(oc.buffer_animals_for_travel({"boar": 10, "wolf": 8}, 5965, None), {"boar": 16, "wolf": 13, "tiger": 10})

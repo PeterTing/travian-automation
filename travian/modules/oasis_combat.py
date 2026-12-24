@@ -280,9 +280,9 @@ OASIS_STRONGEST_SPAWN: dict[str, tuple[str, int]] = {
     "wood": ("bear", 660),
     "wood_crop": ("bear", 660),
     "clay": ("spider", 360),
-    "clay_crop": ("spider", 360),
+    "clay_crop": ("bear", 660),
     "iron": ("bat", 360),
-    "iron_crop": ("bat", 360),
+    "iron_crop": ("bear", 660),
     "crop": ("tiger", 660),
     "crop50": ("tiger", 660),
 }

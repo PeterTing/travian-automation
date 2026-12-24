@@ -157,5 +157,151 @@ class EgyptianReuseAndStaleFollowTests(RoundCase):
         self.assertEqual(self.saved_state["follow_after"], {})
 
 
+
+class OasisFollowVerificationAndSendHoldTests(unittest.TestCase):
+    def test_clay_crop_bear_buffer_wipes_live_111_102_respawn(self):
+        from travian.modules import oasis_combat as oc
+        # Live -111|102 at 18:17: clay_crop, animals={'bear': 1}, travel_s=3219.
+        # Actually arrived at 19:11:33 with 5 bears.
+        smithy = {"t1": 0, "t2": 5, "t4": 0, "t5": 7, "t6": 2}
+        sim = oc.solve_oasis_clear(
+            6, {"bear": 1}, clear_unit="t6", smithy_levels=smithy,
+            farm_troops={"t5": 2}, travel_s=3219, oasis_type="clay_crop",
+        )
+        self.assertEqual(sim["buffered_animals"], {"bear": 7})
+        r1 = oc.simulate_oasis_clear(6, {"t6": sim["count"]}, {"bear": 5}, smithy_levels=smithy, kind="raid")
+        self.assertEqual(r1["defender_losses"].get("bear", 0), 5)
+
+    def test_grace_wait_keys_holds_in_flight_followup_but_not_pending(self):
+        now = 1_798_110_800.0
+        rows_by_list = {
+            "14": [
+                {"list_id": 14, "slot_id": "1", "x": -114, "y": 100, "active": True, "icon": "3", "raid_at": str(int(now - 600))},
+                {"list_id": 14, "slot_id": "2", "x": -111, "y": 102, "active": True, "icon": "3", "raid_at": str(int(now - 600))},
+                {"list_id": 14, "slot_id": "3", "x": -113, "y": 99, "active": True, "icon": "1", "raid_at": str(int(now - 300))},
+            ]
+        }
+        state = {
+            "grace": {
+                # Wave #1 already sent (pending=False), arrives in 1800s -> MUST HOLD.
+                "14:-114:100": {"sent_at": now - 60.0, "arrive": now + 1800.0},
+                # follow_single failed (pending=True) -> MUST NOT HOLD so send lane sends wave #1.
+                "14:-111:102": {"sent_at": now - 60.0, "arrive": None, "pending": True, "leg": 2147.0},
+            }
+        }
+        held = rules.grace_wait_keys(rows_by_list, state, now)
+        self.assertEqual(held, {"14:-114:100"})
+
+    def test_oasis_bad_sword_keys_holds_active_red_and_yellow(self):
+        now = 1_798_110_800.0
+        lists = {
+            "14": {"id": "14", "name": "oasis", "village_id": 11607},
+            "99": {"id": "99", "name": "dead", "village_id": 18059},
+        }
+        rows_by_list = {
+            "14": [
+                {"list_id": 14, "slot_id": "1", "x": -114, "y": 100, "active": True, "icon": "3", "raid_at": str(int(now - 60))},
+                {"list_id": 14, "slot_id": "2", "x": -111, "y": 102, "active": True, "icon": "2", "raid_at": str(int(now - 60))},
+                {"list_id": 14, "slot_id": "3", "x": -113, "y": 99, "active": True, "icon": "1", "raid_at": str(int(now - 60))},
+                {"list_id": 14, "slot_id": "4", "x": -115, "y": 97, "active": True, "icon": "3", "raid_at": str(int(now - 60))},
+            ],
+            "99": [
+                {"list_id": 99, "slot_id": "9", "x": 10, "y": 10, "target_name": "Dead Village", "active": True, "icon": "3", "raid_at": str(int(now - 60))},
+            ],
+        }
+        state = {"grace": {"14:-115:97": {"sent_at": now - 10, "arrive": None, "pending": True}}}
+        held = rules.oasis_bad_sword_keys(rows_by_list, lists, state, now)
+        self.assertEqual(held, {"14:-114:100", "14:-111:102"})
+
+
+class SendDueFollowChecksOasisTests(RoundCase):
+    home = {"t4": 50, "t5": 100, "t6": 100}
+
+    def setUp(self):
+        self.slots = [
+            row(2, -113, 0, y=99, active=True, icon="1", raid_at=NOW - 300, distance=9.22, troops={"t5": 2}),
+            row(2, -111, 1, y=102, active=False, icon="2", raid_at=NOW - 300, distance=8.94427, troops={"t5": 2}),
+        ]
+        super().setUp()
+        self.saved_read = module.read_oasis_animals
+        self.saved_smithy = module.read_smithy_levels
+        module.learn_village = lambda page, village_id: {"tribe": 6, "player": {"villages": {}}}
+        module.read_player = lambda page: {"villages": {"500": {"name": "00-1C", "tribe": 6}}, "account": 6}
+        self.patrol = {"enabled": True, "count": 50, "villages": {"500": {"name": "00-1C", "tribe": 6}}}
+        self.oasis_result = {"status": "ok", "animals": {}}
+        module.read_oasis_animals = lambda page, x, y: dict(self.oasis_result)
+        module.read_smithy_levels = lambda page, village_id=None: {"status": "ok", "levels": {"t5": 7, "t6": 2}}
+
+    def tearDown(self):
+        module.read_oasis_animals = self.saved_read
+        module.read_smithy_levels = self.saved_smithy
+        super().tearDown()
+
+    def _ready_state(self):
+        now = time.time()
+        sent_at = now - 3300.0
+        return {
+            "planned_at": {"500": now - 2000},
+            "smithy": {"500": {"levels": {"t5": 7, "t6": 2}, "status": "ok", "at": now}},
+            "clearing_waves": {
+                "500:2:-111:102:1": {
+                    "village": "500", "row_key": "2:-111:102", "reopened": False,
+                    "units": {"t6": 23}, "sent_at": sent_at, "return_at": sent_at + 6440.0,
+                }
+            },
+            "closed": {"2:-111:102": {"reason": "clearing_wait", "at": sent_at}},
+            "follow_after": {
+                "2:-111:102": {
+                    "not_before": sent_at + 3220.0 + rules.FOLLOW_MARGIN_SECONDS,
+                    "list_id": "2",
+                    "slot_id": self.slots[1]["slot_id"],
+                    "reactivate": True,
+                }
+            },
+            "speed": {"500": {"factor": 1.0, "factor_at": now, "ts": 10, "ts_at": now}},
+        }
+
+    def _goto_page(self):
+        page = FakePage()
+        page.goto = lambda *a, **k: None
+        return page
+
+    def test_aborts_followup_when_surviving_bear_remains_after_clear(self):
+        self.oasis_result = {"status": "ok", "animals": {"bear": 1}}
+        self.home = {"t4": 50, "t5": 100, "t6": 10}  # too short to send a fresh clear immediately
+        state = self._ready_state()
+        module.start_due_farm_lists(self._goto_page(), last_sent={}, patrol=self.patrol, rules=state, now=time.time(), startup=False, lane=self.lane)
+        self.assertEqual(self.calls["open"], [])
+        self.assertEqual(self.calls["single"], [])
+        self.assertEqual(self.saved_state["follow_after"], {})
+        self.assertEqual(self.saved_state["closed"]["2:-111:102"]["reason"], "clear_incomplete")
+
+    def test_defers_followup_when_oasis_unreadable(self):
+        self.oasis_result = {"status": "unreadable", "reason": "timeout", "animals": {}}
+        state = self._ready_state()
+        before = time.time()
+        module.start_due_farm_lists(self._goto_page(), last_sent={}, patrol=self.patrol, rules=state, now=before, startup=False, lane=self.lane)
+        self.assertEqual(self.calls["open"], [])
+        self.assertEqual(self.calls["single"], [])
+        self.assertIn("2:-111:102", self.saved_state["follow_after"])
+        self.assertGreaterEqual(self.saved_state["follow_after"]["2:-111:102"]["not_before"], before + rules.FOLLOW_CHECK_RETRY_SECONDS - 2)
+
+    def test_allows_followup_when_only_harmless_rat_present(self):
+        self.oasis_result = {"status": "ok", "animals": {"rat": 1}}
+        state = self._ready_state()
+        module.start_due_farm_lists(self._goto_page(), last_sent={}, patrol=self.patrol, rules=state, now=time.time(), startup=False, lane=self.lane)
+        self.assertEqual(self.calls["open"], [self.slots[1]["slot_id"]])
+        self.assertEqual(self.calls["single"], [(2, [self.slots[1]["slot_id"]], False)])
+        self.assertEqual(self.saved_state["follow_after"], {})
+
+    def test_occupied_oasis_aborts_followup_and_marks_ownership(self):
+        self.oasis_result = {"status": "occupied", "animals": {}}
+        state = self._ready_state()
+        module.start_due_farm_lists(self._goto_page(), last_sent={}, patrol=self.patrol, rules=state, now=time.time(), startup=False, lane=self.lane)
+        self.assertEqual(self.calls["open"], [])
+        self.assertEqual(self.calls["single"], [])
+        self.assertEqual(self.saved_state["follow_after"], {})
+        self.assertIn("2:-111:102", self.saved_state["ownership"])
+
 if __name__ == "__main__":
     unittest.main()

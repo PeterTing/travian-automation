@@ -12,6 +12,7 @@ from travian.modules.farm_rules import (
     CLEAR_COUNT,
     CLEAR_UNIT,
     COLOR_LABEL,
+    FOLLOW_CHECK_RETRY_SECONDS,
     FOLLOW_MARGIN_SECONDS,
     PLAN_INTERVAL_SECONDS,
     REOPEN_RETRY_SECONDS,
@@ -66,10 +67,13 @@ from travian.modules.farm_send import LANE, SendLane, arrivals_by_key, send_roun
 from travian.modules.oasis_combat import (
     CLEAR_MAX_COUNT,
     CLEAR_MIN_COUNT,
+    STAGE2_MAX_LOSS_RATE,
+    UNIT_STATS,
     animals_signature,
     format_animals_zh,
     read_oasis_animals,
     read_smithy_levels,
+    simulate_oasis_clear,
     solve_oasis_clear,
 )
 from travian.modules.patrol import (
@@ -1643,6 +1647,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
 
     def send_due_follows() -> None:
         current = {row_key(slot): slot for slot in slots}
+        follow_left_page = False
         for key, item in list(state["follow_after"].items()):
             slot = current.get(key)
             if slot is None:
@@ -1676,6 +1681,89 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             # Resheph Chariots, ...). Wait for not_before whatever the tribe.
             if now_follow < float(item.get("not_before") or 0):
                 continue
+            follow_tribe = tribe_of(village_key)
+            if slot.get("x") is not None and slot.get("y") is not None and hasattr(page, "goto"):
+                lane.yield_to_send()
+                try:
+                    oasis_info = read_oasis_animals(page, int(slot["x"]), int(slot["y"])) or {}
+                except Exception as error:
+                    oasis_info = {"status": "unreadable", "reason": type(error).__name__, "animals": {}}
+                follow_left_page = True
+                ostatus = oasis_info.get("status") or "unreadable"
+                if ostatus == "occupied":
+                    state["ownership"][key] = now_follow
+                    state["follow_after"].pop(key, None)
+                    state["grace"].pop(key, None)
+                    alerts.once("ownership", key, f"{_describe(farm_list, slot)}（綠洲已被佔領，取消跟進）")
+                    print(f"farm follow aborted occupied {farm_list.get('name')} {slot['x']}|{slot['y']}", flush=True)
+                    if slot.get("active"):
+                        open_farm_lists(page, fresh=True)
+                        follow_left_page = False
+                        close_row(farm_list, slot, "ownership", None)
+                    _save_rules(state)
+                    continue
+                if ostatus != "ok":
+                    item["not_before"] = now_follow + FOLLOW_CHECK_RETRY_SECONDS
+                    _save_rules(state)
+                    print(
+                        f"farm follow check_retry {farm_list.get('name')} {slot['x']}|{slot['y']} "
+                        f"status={ostatus} reason={oasis_info.get('reason')}",
+                        flush=True,
+                    )
+                    continue
+                animals = {k: int(v or 0) for k, v in (oasis_info.get("animals") or {}).items() if int(v or 0) > 0}
+                if animals:
+                    s_levels = {}
+                    if follow_tribe in UNIT_STATS:
+                        s_levels, s_nav = smithy_for(farm_list.get("village_id"), village_key, follow_tribe)
+                        if s_nav:
+                            follow_left_page = True
+                    follow_troops = {
+                        str(u): int(v or 0)
+                        for u, v in (slot.get("troops") or {}).items()
+                        if int(v or 0) > 0
+                    }
+                    unsafe = True
+                    if follow_tribe in UNIT_STATS and follow_troops:
+                        sim = simulate_oasis_clear(
+                            follow_tribe,
+                            follow_troops,
+                            animals,
+                            smithy_levels=s_levels,
+                            kind="raid",
+                        )
+                        unsafe = (
+                            sum(int(v) for v in (sim.get("attacker_losses") or {}).values()) > 0
+                            or float(sim.get("off_loss_rate") or 0.0) >= float(STAGE2_MAX_LOSS_RATE)
+                        )
+                    if unsafe:
+                        state["follow_after"].pop(key, None)
+                        state["grace"].pop(key, None)
+                        if slot.get("active"):
+                            open_farm_lists(page, fresh=True)
+                            follow_left_page = False
+                            close_row(farm_list, slot, "clear_incomplete", None)
+                        else:
+                            state["closed"][key] = {
+                                "reason": "clear_incomplete",
+                                "at": now_follow,
+                                "animals": animals,
+                            }
+                        _save_rules(state)
+                        print(
+                            f"farm follow aborted animals {farm_list.get('name')} {slot['x']}|{slot['y']} "
+                            f"animals={animals}",
+                            flush=True,
+                        )
+                        alerts.every(
+                            "clear_blocked",
+                            f"{key}:follow_animals",
+                            f"{_describe(farm_list, slot)}：清兵後仍有野獸（{format_animals_zh(animals)}），取消跟進",
+                        )
+                        continue
+            if follow_left_page:
+                open_farm_lists(page, fresh=True)
+                follow_left_page = False
             if not slot.get("active"):
                 lane.yield_to_send()
                 if not activate_slot(page, int(slot["list_id"]), slot["slot_id"]):
@@ -1687,10 +1775,12 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 stats["opened"] += 1
             state["follow_after"].pop(key, None)
             followed_this_round.add(key)
-            follow_single(farm_list, slot, tribe_of(village_key))
+            follow_single(farm_list, slot, follow_tribe)
             if (state["grace"].get(key) or {}).get("pending"):
                 # Not sent: the routine send may take it now, the clearing wave has landed.
                 pass
+        if follow_left_page:
+            open_farm_lists(page, fresh=True)
 
     def farm_rows(farm_list, rows) -> None:
         for slot in rows:

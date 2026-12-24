@@ -40,6 +40,7 @@ GRACE_SLACK_SECONDS = 90
 GRACE_LANDING_WINDOW = 15 * 60
 # The follow-up wave must land at least this long after the clearing wave.
 FOLLOW_MARGIN_SECONDS = 30
+FOLLOW_CHECK_RETRY_SECONDS = 120
 GRACE_MAX_SECONDS = 3 * 3600
 REOPEN_HEADROOM = 0.005
 PLAN_INTERVAL_SECONDS = 20 * 60
@@ -802,6 +803,62 @@ def clearing_wait_keys(
     return held
 
 
+def grace_wait_keys(
+    rows_by_list: dict,
+    state: dict,
+    now: float,
+) -> set[str]:
+    """Active row keys whose post-clear follow-up wave is already in flight and unproven.
+
+    Once follow_single (or the send lane) launches the first follow-up wave (pending=False),
+    hold further routine sends until that report lands so the bot never stacks 3-4 waves onto
+    an oasis whose clearing result has not yet been confirmed. Pending=True rows are NOT held
+    so a failed follow_single can still be launched by the routine send lane.
+    """
+    held: set[str] = set()
+    grace_map = (state.get("grace") or {}) if isinstance(state, dict) else {}
+    if not grace_map:
+        return held
+    for rows in (rows_by_list or {}).values():
+        for slot in rows or ():
+            if not slot.get("active"):
+                continue
+            key = row_key(slot)
+            grace = grace_map.get(key)
+            if not isinstance(grace, dict) or grace.get("pending"):
+                continue
+            if grace_status(slot, grace, now) == "waiting":
+                held.add(key)
+    return held
+
+
+def oasis_bad_sword_keys(
+    rows_by_list: dict,
+    lists: dict,
+    state: dict,
+    now: float,
+) -> set[str]:
+    """Active oasis row keys whose latest report is red/yellow and not awaiting a pending first send."""
+    held: set[str] = set()
+    grace_map = (state.get("grace") or {}) if isinstance(state, dict) else {}
+    for list_id, rows in (rows_by_list or {}).items():
+        fl = (lists or {}).get(str(list_id)) or {}
+        name = str(fl.get("name") or "")
+        if classify_list(rows or ())[0] != "oasis" and "oasis" not in name.lower():
+            continue
+        for slot in rows or ():
+            if not slot.get("active"):
+                continue
+            if slot_color(slot) not in ("red", "yellow"):
+                continue
+            key = row_key(slot)
+            grace = grace_map.get(key)
+            if isinstance(grace, dict) and grace.get("pending"):
+                continue
+            held.add(key)
+    return held
+
+
 # ---------------------------------------------------------------- troop plan
 
 
@@ -1245,7 +1302,7 @@ def can_reuse_clearing_wave(
     if float(now) < lands_at:
         return True
     closed_rec = closed if isinstance(closed, dict) else {}
-    if closed_rec.get("reason") == "sword":
+    if closed_rec.get("reason") in ("sword", "clear_incomplete"):
         closed_at = float(closed_rec.get("at") or 0.0)
         if closed_at <= 0 or closed_at >= lands_at - GRACE_SLACK_SECONDS:
             return False

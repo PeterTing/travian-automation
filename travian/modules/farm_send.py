@@ -27,7 +27,9 @@ from travian.modules.farm_rules import (
     body_shape,
     check_send_body,
     clearing_wait_keys,
+    grace_wait_keys,
     late_rows,
+    oasis_bad_sword_keys,
     live_rows,
     merge_clocks,
     next_send_at,
@@ -481,7 +483,10 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         now,
         world_speed=farm._world_speed(),
     )
-    send_blocked = lane.blocked() | clearing_blocked
+    grace_blocked = grace_wait_keys(rows_by_list, state, now)
+    bad_sword_blocked = oasis_bad_sword_keys(rows_by_list, lists, state, now)
+    hold_extra = clearing_blocked | grace_blocked | bad_sword_blocked
+    send_blocked = lane.blocked() | hold_extra
     # Lists the game refused a moment ago wait out their retry time instead of being tried every few seconds.
     lane.backoff = {key: until for key, until in lane.backoff.items() if until > now}
     # Rows the game refused (no troops for them) wait on their own, so they never sink the rest of their list.
@@ -591,7 +596,7 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         every_open = live_rows(rows_by_list.get(list_id, []))
         whole_ok = {row_key(slot) for slot in rows} == {row_key(slot) for slot in every_open}
         if lane.whole_list_only and not whole_ok:
-            if len(live_rows(every_open, lane.blocked())) < len(every_open):
+            if len(live_rows(every_open, send_blocked)) < len(every_open):
                 continue  # A held row would go along; the hold is short, try next round.
             rows, whole_ok = every_open, True
         lane.begin_send()
@@ -667,7 +672,7 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         refused_saved = False
         print(f"send {name} rows={len(done)}/{len(rows)} raids={result.get('raids_sent', 0)}", flush=True)
         page.wait_for_timeout(rng.randint(300, 900))
-    blocked = lane.blocked()
+    blocked = lane.blocked() | hold_extra
     active_now = {row_key(slot) for rows in rows_by_list.values() for slot in live_rows(rows, blocked)}
     check_at = clock()
     for slot, age in late_rows(rows_by_list, state, check_at):
@@ -685,7 +690,7 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     text = alerts.render()
     if text:
         notify(text)
-    wake = next_send_at(sendable_rows(), state, clock(), blocked=lane.blocked())
+    wake = next_send_at(sendable_rows(), state, clock(), blocked=blocked)
     waiting = [until for key, until in lane.backoff.items() if live_rows(rows_by_list.get(key, []))]
     waiting += list(lane.row_retry.values())
     lane.unblock(waiting_follow)
