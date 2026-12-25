@@ -1479,19 +1479,33 @@ class DeadFarmStore:
         *,
         cooldown_hours: float = 24.0,
         now: float | None = None,
+        building_types: tuple[str, ...] | list[str] | set[str] | None = None,
     ) -> set[int]:
         ts = time.time() if now is None else float(now)
         cutoff = ts - max(0.0, float(cooldown_hours)) * 3600.0
+        btypes = tuple(sorted({str(b).strip().lower() for b in (building_types or ()) if str(b).strip()}))
         with self._connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT DISTINCT target_village_id
-                FROM catapult_missions
-                WHERE server = ?
-                  AND (status = 'in_flight' OR sent_at >= ?)
-                """,
-                (server, cutoff),
-            ).fetchall()
+            if btypes:
+                ph = ",".join("?" for _ in btypes)
+                rows = conn.execute(
+                    f"""
+                    SELECT DISTINCT target_village_id
+                    FROM catapult_missions
+                    WHERE server = ?
+                      AND (status = 'in_flight' OR (sent_at >= ? AND LOWER(building_type) IN ({ph})))
+                    """,
+                    (server, cutoff, *btypes),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT target_village_id
+                    FROM catapult_missions
+                    WHERE server = ?
+                      AND (status = 'in_flight' OR sent_at >= ?)
+                    """,
+                    (server, cutoff),
+                ).fetchall()
         return {int(r["target_village_id"]) for r in rows}
 
     def list_catapult_missions(

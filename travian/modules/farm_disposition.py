@@ -319,19 +319,27 @@ def classify_rows(
             continue
         by_xy.setdefault((int(sl["x"]), int(sl["y"])), []).append(sl)
 
-    # Coordinates already placed on the observation list of the same source village. A move keeps
-    # the original row (switched off) until its in-flight waves land; if a later wave brings a haul,
-    # the zero-haul test no longer matches, so finish the move by the observation copy instead.
+    from travian.modules.observation_scout import is_cranny_blocked
+
+    # Coordinates already active on any non-observation, non-oasis list, plus observation rows
+    # marked ready to restart (so the matching original row is kept instead of bounced back).
+    active_non_obs_xy: set[tuple[int, int]] = set()
     obs_coords: set[tuple[int, int, int]] = set()
+    obs_restart_coords: set[tuple[int, int, int]] = set()
     for sl in slots or []:
         lid = _int(sl.get("list_id"))
-        if lid is None or lid not in obs_lists or sl.get("x") is None or sl.get("y") is None:
+        if lid is None or sl.get("x") is None or sl.get("y") is None:
             continue
-        svid = _int((info.get(lid) or {}).get("village_id"))
-        if svid is not None:
-            obs_coords.add((svid, int(sl["x"]), int(sl["y"])))
-
-    from travian.modules.observation_scout import is_cranny_blocked
+        xy = (int(sl["x"]), int(sl["y"]))
+        if lid in obs_lists:
+            svid = _int((info.get(lid) or {}).get("village_id"))
+            if svid is not None:
+                obs_coords.add((svid, xy[0], xy[1]))
+                _obs_tg = _target_for_slot(ctx, sl)
+                if _obs_tg is not None and str(_obs_tg.get("fail_reason") or "").startswith("observation_restart_ready"):
+                    obs_restart_coords.add((svid, xy[0], xy[1]))
+        elif not is_oasis_list(lid) and bool(sl.get("active")):
+            active_non_obs_xy.add(xy)
 
     decisions: list[dict] = []
     closed = (rules_state or {}).get("closed") or {}
@@ -395,6 +403,11 @@ def classify_rows(
                 decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation",
                                   "detail": f"cranny_blocked {str((_tg or {}).get('fail_reason') or '')[:60]}"})
                 continue
+            if (int(sl["x"]), int(sl["y"])) in active_non_obs_xy:
+                # Target is already active on a normal farm list; never keep a stale observation copy.
+                decisions.append({**d, "disposition": "delete", "reason": "duplicate_in_active_list",
+                                  "detail": "active on another farm list"})
+                continue
             haul_now = _latest_haul(sl)
             if haul_now is not None and haul_now > 0 and _sword(sl) not in ("red", "yellow"):
                 # Latest wave brought loot: the target is productive again, so it must not sit in
@@ -409,11 +422,17 @@ def classify_rows(
             and d["source_village_id"] is not None
             and (int(d["source_village_id"]), int(sl["x"]), int(sl["y"])) in obs_coords
         ):
-            haul_now = _latest_haul(sl)
-            if is_cranny_blocked(_tg) or not (haul_now is not None and haul_now > 0 and _sword(sl) not in ("red", "yellow")):
-                decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation",
-                                  "detail": "observation copy exists; remove original once running == 0"})
-                continue
+            _obs_key = (int(d["source_village_id"]), int(sl["x"]), int(sl["y"]))
+            if not is_cranny_blocked(_tg) and _obs_key in obs_restart_coords:
+                # The observation copy is being restored right now; keep this original row out of
+                # the observation move queue so step #2 never bounces it straight back into 觀察.
+                pass
+            else:
+                haul_now = _latest_haul(sl)
+                if is_cranny_blocked(_tg) or not (haul_now is not None and haul_now > 0 and _sword(sl) not in ("red", "yellow")):
+                    decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation",
+                                      "detail": "observation copy exists; remove original once running == 0"})
+                    continue
             # Latest wave brought loot: the observation copy is removed by the restore step and this
             # original row goes back to the normal classification below (surplus reopen / sword logic).
         if not oasis_list:
@@ -716,6 +735,7 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
     # (back under normal reopen logic) or, if the original is already gone, put it back on a raiding
     # list of the same source village; then delete the observation copy. Result: exactly one row.
     restores = [d for d in decisions if d["disposition"] == "restore"]
+    restored_xy: set[tuple[int | None, int, int]] = set()
     if restores:
         cur_lists, cur_slots = _read_lists(page)
     for d in restores:
@@ -772,6 +792,7 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
             if running_attacks(obs_row):
                 continue
             if _delete(page, d["list_id"], d["slot_id"]):
+                restored_xy.add((d["source_village_id"], d["x"], d["y"]))
                 summary["moved"].append(f"{_label(d)} 觀察#{d['list_id']} -> {originals[0].get('list_id')} ({'scout restart' if d.get('reason') == 'observation_scout_restart' else 'latest haul>0'})")
                 actions += 1
                 mutated = True
@@ -795,7 +816,12 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
             summary["errors"].append(f"restore:{_label(d)}:{type(exc).__name__}:{exc}"[:200])
 
     # 2. observation moves: Natars zero-haul rows -> 觀察 of the same source village
-    moves = [d for d in decisions if d["disposition"] == "observation" and not is_observation_list(d["list_name"])]
+    moves = [
+        d for d in decisions
+        if d["disposition"] == "observation"
+        and not is_observation_list(d["list_name"])
+        and (d["source_village_id"], d["x"], d["y"]) not in restored_xy
+    ]
     cur_lists, cur_slots = (lists, slots)
     if moves and mutated:
         cur_lists, cur_slots = _read_lists(page)

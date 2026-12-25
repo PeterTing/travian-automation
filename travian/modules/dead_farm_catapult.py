@@ -395,6 +395,7 @@ def plan_catapult_demolitions(
     villages: list[VillageSupply],
     *,
     busy_target_ids: set[int] | None = None,
+    busy_wall_target_ids: set[int] | None = None,
     own_player_ids: set[int] | None = None,
     locked_player_ids: set[int] | None = None,
     locked_coords: set[tuple[int, int]] | None = None,
@@ -417,6 +418,7 @@ def plan_catapult_demolitions(
 
     ts = time.time() if now is None else float(now)
     busy = {int(v) for v in (busy_target_ids or set())}
+    busy_wall = {int(v) for v in busy_wall_target_ids} if busy_wall_target_ids is not None else busy
     locked_pids = {int(p) for p in (locked_player_ids or set())}
     locked_xy = {(int(a), int(b)) for a, b in (locked_coords or set())}
     vfilter = set(parse_csv_tokens(catapult_villages))
@@ -438,7 +440,7 @@ def plan_catapult_demolitions(
     scored: list[tuple[tuple[int, int, float], dict, tuple[str, int, int]]] = []
     for t in targets:
         vid = int(t["village_id"])
-        if vid in busy:
+        if vid in busy and vid in busy_wall:
             continue
         # Never catapult any village of a player under an active troop lockout.
         if locked_pids or locked_xy:
@@ -466,6 +468,8 @@ def plan_catapult_demolitions(
             continue
         binfo = select_target_building(t)
         if binfo is None:
+            continue
+        if vid in (busy_wall if binfo[0] == "wall" else busy):
             continue
         if defense_intel_block_reason(
             t,

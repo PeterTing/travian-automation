@@ -4725,6 +4725,9 @@ def run_dead_farm_cycle(
             cata_allow = get_param(config, "dead_farm.catapult_allowed_alliances")
             alliance_policies = ((config.get("params") or {}).get("dead_farm") or {}).get("alliance_policies")
             busy_cata = db.active_or_recent_catapult_target_ids(server, cooldown_hours=cata_cooldown, now=ts)
+            busy_cata_wall = db.active_or_recent_catapult_target_ids(
+                server, cooldown_hours=cata_cooldown, now=ts, building_types=("wall",)
+            )
             # Prune expired deterministic-failure cooldowns so one broken target never hogs every slot.
             for _sk_key, _sk_until in list(_CATA_SKIP_UNTIL.items()):
                 if _sk_until <= ts:
@@ -4814,6 +4817,7 @@ def run_dead_farm_cycle(
                 _cata_targets,
                 cata_village_supplies,
                 busy_target_ids=busy_cata,
+                busy_wall_target_ids=busy_cata_wall,
                 locked_player_ids=_cata_locked_pids,
                 locked_coords=_cata_locked_xy,
                 own_player_ids=own_player_ids,
@@ -4846,7 +4850,7 @@ def run_dead_farm_cycle(
             _stale_requeued: list[str] = []
             for _ct in _cata_targets:
                 _vid_q = int(_ct["village_id"])
-                if _vid_q in busy_cata:
+                if _vid_q in busy_cata and _vid_q in busy_cata_wall:
                     continue
                 if _cata_locked_pids or _cata_locked_xy:
                     try:
@@ -4862,7 +4866,10 @@ def run_dead_farm_cycle(
                     continue
                 if not _cata_allow_fn(_ct, alliance_policies=alliance_policies, excluded_alliances=cata_excl, allowed_alliances=cata_allow, own_player_ids=own_player_ids):
                     continue
-                if _cata_sel_bldg(_ct) is None:
+                _binfo_q = _cata_sel_bldg(_ct)
+                if _binfo_q is None:
+                    continue
+                if _vid_q in (busy_cata_wall if _binfo_q[0] == "wall" else busy_cata):
                     continue
                 if _elig_v_all and min(_cata_tdist(v.x, v.y, int(_ct["x"]), int(_ct["y"]), map_radius=map_radius) for v in _elig_v_all) > float(cata_max_dist):
                     continue
