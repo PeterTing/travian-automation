@@ -556,6 +556,27 @@ def scout_dispatch_deadline(ts: float, *, already_outgoing: bool) -> float:
 # Back-off after a scout send that did not go out (e.g. target village no longer exists).
 SCOUT_SEND_FAIL_BACKOFF_HOURS = 6.0
 SCOUT_SEND_FAIL_BACKOFF_AFTER = 3
+# Longer recheck interval for targets whose cranny fully hides their lootable resources
+# (zero_haul_cranny / observation_cranny_gt_warehouse), avoiding daily defense+resource loops.
+CRANNY_RESCOUT_COOLDOWN_HOURS = 168.0
+
+
+def is_cranny_hold_reason(reason: str | None) -> bool:
+    r = str(reason or "")
+    return r.startswith("zero_haul_cranny") or r.startswith("observation_cranny_gt_warehouse")
+
+
+def has_complete_defense_intel(target: dict | None) -> bool:
+    if not target:
+        return False
+    return target.get("wall_level") is not None and any(
+        target.get(c) is not None
+        for c in ("residence_level", "palace_level", "command_center_level")
+    )
+
+
+def cranny_rescout_cooldown_seconds(rescout_cooldown_hours: float = 24.0) -> float:
+    return max(1.0, float(rescout_cooldown_hours), CRANNY_RESCOUT_COOLDOWN_HOURS) * 3600.0
 
 
 def plan_next_scouts(
@@ -626,10 +647,34 @@ def plan_next_scouts(
                 continue
             actions.append(ScoutAction(village_id=vid, x=x, y=y, mode=SCOUT_MODE_RESOURCES))
         elif state == STATE_SCOUT_FAILED_INACTIVE:
+            reason = str(target.get("fail_reason") or "")
+            if reason.startswith("observation_restarted"):
+                continue
             next_after = target.get("next_scout_after")
             if next_after is not None and ts >= float(next_after):
-                store.update_target(server, vid, state=STATE_SCOUT_DEF_QUEUED, updated_at=ts)
-                actions.append(ScoutAction(village_id=vid, x=x, y=y, mode=SCOUT_MODE_DEFENSE))
+                if (
+                    is_cranny_hold_reason(reason)
+                    and target.get("has_defenders") == 0
+                    and has_complete_defense_intel(target)
+                ):
+                    # Defense buildings are already known clean; recheck resources directly.
+                    store.update_target(
+                        server,
+                        vid,
+                        state=STATE_SCOUT_RES_QUEUED,
+                        next_scout_after=None,
+                        updated_at=ts,
+                    )
+                    actions.append(ScoutAction(village_id=vid, x=x, y=y, mode=SCOUT_MODE_RESOURCES))
+                else:
+                    store.update_target(
+                        server,
+                        vid,
+                        state=STATE_SCOUT_DEF_QUEUED,
+                        next_scout_after=None,
+                        updated_at=ts,
+                    )
+                    actions.append(ScoutAction(village_id=vid, x=x, y=y, mode=SCOUT_MODE_DEFENSE))
         elif state in (STATE_SCOUTED_READY, STATE_ACTIVE) and target.get("wall_level") is None:
             # Target only ever got a resource scout (no passive-defense intel yet): queue a
             # non-disruptive defense scout so wall/residence/palace are learned before any downsizing.
@@ -735,16 +780,15 @@ def apply_scout_report(
     from travian.modules.observation_scout import is_cranny_blocked
 
     keep_cranny_reason = is_cranny_blocked(target)
+    prev_reason = str(target.get("fail_reason") or "")
+    is_cranny_hold = keep_cranny_reason or prev_reason.startswith("zero_haul_cranny")
+    is_sword_lock = prev_reason.startswith(("raid_red_sword", "raid_yellow_sword"))
     updates: dict = {
         "has_defenders": 0,
         "defender_summary_json": "{}",
         "last_scout_at": ts,
         "next_scout_after": None,
-        "fail_reason": (
-            target.get("fail_reason")
-            if (keep_cranny_reason or str(target.get("fail_reason") or "").startswith("zero_haul_cranny"))
-            else None
-        ),
+        "fail_reason": (prev_reason if is_cranny_hold else None),
         "slot_active": preserved_active,
         "farm_list_name": preserved_list,
         "updated_at": ts,
@@ -777,7 +821,7 @@ def apply_scout_report(
         and report.total_resources is not None
     )
     if has_resource_intel and report.lootable_resources is not None and int(report.lootable_resources) <= 0:
-        cooldown_until = ts + max(1.0, float(rescout_cooldown_hours)) * 3600.0
+        cooldown_until = ts + cranny_rescout_cooldown_seconds(rescout_cooldown_hours)
         new_state = STATE_SCOUT_FAILED_INACTIVE
         next_mode = None
         if not keep_cranny_reason:
@@ -788,6 +832,22 @@ def apply_scout_report(
     elif has_resource_intel:
         new_state = STATE_SCOUTED_READY
         next_mode = None
+        if not keep_cranny_reason and prev_reason.startswith("zero_haul_cranny"):
+            updates["fail_reason"] = None
+    elif (is_cranny_hold or is_sword_lock) and target.get("resources_json"):
+        # A defense-only report on a cranny-held or sword-locked target that already has resource
+        # intel must NOT chain into an immediate resource scout.
+        cooldown_s = (
+            cranny_rescout_cooldown_seconds(rescout_cooldown_hours)
+            if is_cranny_hold
+            else max(1.0, float(rescout_cooldown_hours)) * 3600.0
+        )
+        new_state = STATE_SCOUT_FAILED_INACTIVE
+        next_mode = None
+        updates["fail_reason"] = prev_reason
+        updates["next_scout_after"] = ts + cooldown_s
+        updates["farm_list_name"] = failed_list_name
+        updates["slot_active"] = 0
     elif prev_state in {STATE_SCOUTED_READY, STATE_ACTIVE} and target.get("resources_json"):
         new_state = prev_state
         next_mode = None
@@ -823,9 +883,9 @@ def apply_scout_report(
         previous_state=prev_state,
         new_state=new_state,
         next_scout_mode=next_mode,
-        farm_list_name=preserved_list,
-        slot_active=bool(preserved_active),
-        fail_reason=None,
+        farm_list_name=str(updates.get("farm_list_name") or preserved_list),
+        slot_active=bool(updates.get("slot_active", preserved_active)),
+        fail_reason=updates.get("fail_reason"),
     )
 
 

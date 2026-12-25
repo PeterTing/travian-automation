@@ -204,12 +204,12 @@ class TestT59CrannyObservationLock(unittest.TestCase):
         lists = [{"id": 2260, "name": "觀察", "village_id": 18268, "village": "02"}]
         slots = [{"list_id": 2260, "slot_id": 1, "x": 48, "y": 105, "active": False}]
 
-        # 1. Due for periodic rescout: queued for defense scout, fail_reason MUST stay OBS_CRANNY.
-        now = old_ts + 25 * 3600.0
+        # 1. Due for periodic rescout after 7d cranny cooldown: queued for resources directly, fail_reason MUST stay OBS_CRANNY.
+        now = old_ts + 169 * 3600.0
         out = run_observation_scouts(self.store, SERVER, lists, slots, now=now)
         self.assertIn("48|105", out["queued"])
         t1 = self.store.get_target(SERVER, vid)
-        self.assertEqual(t1["state"], STATE_SCOUT_DEF_QUEUED)
+        self.assertEqual(t1["state"], "scout_res_queued")
         self.assertTrue(is_cranny_blocked(t1))
         self.assertEqual(t1["fail_reason"], f"{OBS_CRANNY}:{old_ts:.0f}")
 

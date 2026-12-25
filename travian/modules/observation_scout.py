@@ -16,7 +16,13 @@ from typing import Any
 
 from travian.presets.roi import CAP
 
+from travian.modules.dead_farm_scout import (
+    CRANNY_RESCOUT_COOLDOWN_HOURS,
+    has_complete_defense_intel,
+)
+
 OBSERVATION_SCOUT_INTERVAL_HOURS = 24.0
+OBSERVATION_CRANNY_INTERVAL_HOURS = CRANNY_RESCOUT_COOLDOWN_HOURS
 OBS_RESTART = "observation_restart_ready"
 OBS_RESTARTED = "observation_restarted"
 OBS_CRANNY = "observation_cranny_gt_warehouse"
@@ -161,6 +167,7 @@ def observation_rows(lists: list[dict], slots: list[dict]) -> list[dict]:
 def run_observation_scouts(db, server: str, lists: list[dict], slots: list[dict], *,
                            now: float | None = None,
                            interval_hours: float = OBSERVATION_SCOUT_INTERVAL_HOURS,
+                           cranny_interval_hours: float = OBSERVATION_CRANNY_INTERVAL_HOURS,
                            own_alliance_ids: set[int] | None = None,
                            own_player_ids: set[int] | None = None,
                            locked_player_ids: set[int] | None = None) -> dict[str, Any]:
@@ -275,9 +282,10 @@ def run_observation_scouts(db, server: str, lists: list[dict], slots: list[dict]
             protected = _is_protected_alliance(t) or _is_protected_alliance(snap)
             skip, detail = cranny_exceeds_warehouse(res, ever_hauled=hauled)
             if skip:
+                cranny_cd_h = max(float(interval_hours), float(cranny_interval_hours))
                 db.update_target(server, vid, state="scout_failed_inactive",
                                  fail_reason=f"{OBS_CRANNY}:{res_at:.0f}",
-                                 next_scout_after=ts + interval_hours * 3600.0, slot_active=0, updated_at=ts)
+                                 next_scout_after=ts + cranny_cd_h * 3600.0, slot_active=0, updated_at=ts)
                 out["decisions"][f"{xy[0]}|{xy[1]}"] = f"leave:{detail}"
                 continue
             if t.get("has_defenders") == 1:
@@ -345,14 +353,38 @@ def run_observation_scouts(db, server: str, lists: list[dict], slots: list[dict]
             continue
         if reason.startswith(OBS_RESTART):
             continue
-        if ts - last >= interval_hours * 3600.0 or (reason.startswith(OBS_PREFIX) and pending is not None
-                                                    and ts >= float(pending)):
-            db.update_target(server, vid, state="scout_def_queued",
-                             fail_reason=(
-                                 reason
-                                 if (reason.startswith("zero_haul_cranny") or reason.startswith(OBS_CRANNY))
-                                 else ""
-                             ),
-                             next_scout_after=None, slot_active=0, updated_at=ts)
+        is_cranny_hold = reason.startswith("zero_haul_cranny") or reason.startswith(OBS_CRANNY)
+        effective_interval_h = (
+            max(float(interval_hours), float(cranny_interval_hours))
+            if is_cranny_hold
+            else float(interval_hours)
+        )
+        if ts - last >= effective_interval_h * 3600.0 or (
+            reason.startswith(OBS_PREFIX)
+            and not is_cranny_hold
+            and pending is not None
+            and ts >= float(pending)
+        ):
+            # When defense buildings are already known clean on a cranny-held target,
+            # recheck resources directly instead of repeating a defense+resource pair.
+            next_state = (
+                "scout_res_queued"
+                if (
+                    is_cranny_hold
+                    and t.get("has_defenders") == 0
+                    and has_complete_defense_intel(t)
+                    and res_at > 0
+                )
+                else "scout_def_queued"
+            )
+            db.update_target(
+                server,
+                vid,
+                state=next_state,
+                fail_reason=(reason if is_cranny_hold else ""),
+                next_scout_after=None,
+                slot_active=0,
+                updated_at=ts,
+            )
             out["queued"].append(f"{xy[0]}|{xy[1]}")
     return out
