@@ -1638,3 +1638,104 @@ class DeadFarmStore:
             )
             return int(cur.rowcount)
 
+    def latest_defense_scout_times(
+        self,
+        server: str,
+        village_ids: list[int] | set[int] | None = None,
+    ) -> dict[int, float]:
+        """Return {village_id: epoch_ts} for the newest defense/building scout report per village.
+
+        Resource-only scouts do not report building levels or passive defenses, so they are
+        excluded here and never refresh catapult targeting freshness.
+        """
+        base_filter = (
+            "AND (scout_type IN ('defense', 'both') "
+            "OR wall_level IS NOT NULL "
+            "OR residence_level IS NOT NULL "
+            "OR palace_level IS NOT NULL "
+            "OR command_center_level IS NOT NULL) "
+        )
+        if village_ids is not None:
+            ids = sorted({int(v) for v in village_ids})
+            if not ids:
+                return {}
+            placeholders = ",".join("?" for _ in ids)
+            sql = (
+                "SELECT village_id, MAX(COALESCE(reported_at, created_at)) AS ts "
+                "FROM scout_reports "
+                f"WHERE server = ? AND village_id IN ({placeholders}) "
+                + base_filter
+                + "GROUP BY village_id"
+            )
+            params: tuple = (server, *ids)
+        else:
+            sql = (
+                "SELECT village_id, MAX(COALESCE(reported_at, created_at)) AS ts "
+                "FROM scout_reports "
+                "WHERE server = ? "
+                + base_filter
+                + "GROUP BY village_id"
+            )
+            params = (server,)
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        out: dict[int, float] = {}
+        for r in rows:
+            if r["ts"] is not None:
+                out[int(r["village_id"])] = float(r["ts"])
+        return out
+
+    def population_drops_since(
+        self,
+        server: str,
+        defense_scout_times: dict[int, float],
+    ) -> dict[int, tuple[int, int, str]]:
+        """Return {village_id: (peak_pop, latest_pop, latest_date)} for targets whose population
+        dropped in a map snapshot fetched after their latest defense scout.
+
+        Compares the newest snapshot's population against the peak across every snapshot fetched
+        after def_ts plus the latest snapshot covering def_ts (fetched_at <= def_ts). If the
+        defense scout is newer than the latest snapshot, no drop is reported.
+        """
+        ids = sorted({int(v) for v, ts in defense_scout_times.items() if ts is not None})
+        if not ids:
+            return {}
+        placeholders = ",".join("?" for _ in ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT vs.village_id, vs.snapshot_date, vs.population, ms.fetched_at
+                FROM village_snapshots vs
+                JOIN map_snapshots ms
+                  ON ms.server = vs.server AND ms.snapshot_date = vs.snapshot_date
+                WHERE vs.server = ? AND vs.village_id IN ({placeholders})
+                  AND vs.population IS NOT NULL
+                ORDER BY vs.village_id ASC, vs.snapshot_date DESC
+                """,
+                (server, *ids),
+            ).fetchall()
+        by_vid: dict[int, list[tuple[str, int, float]]] = {}
+        for r in rows:
+            by_vid.setdefault(int(r["village_id"]), []).append(
+                (str(r["snapshot_date"]), int(r["population"]), float(r["fetched_at"]))
+            )
+        drops: dict[int, tuple[int, int, str]] = {}
+        for vid, snaps in by_vid.items():
+            def_ts = float(defense_scout_times[vid])
+            latest_date, latest_pop, latest_fetched = snaps[0]
+            if latest_fetched <= def_ts:
+                continue
+            relevant_pops: list[int] = []
+            for _, pop, fetched in snaps:
+                if fetched > def_ts:
+                    relevant_pops.append(pop)
+                else:
+                    relevant_pops.append(pop)
+                    break
+            if len(relevant_pops) < 2:
+                continue
+            peak = max(relevant_pops)
+            if latest_pop < peak:
+                drops[vid] = (peak, latest_pop, latest_date)
+        return drops
+

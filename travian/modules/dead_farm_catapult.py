@@ -67,6 +67,43 @@ ELIGIBLE_CATAPULT_STATES: frozenset[str] = frozenset({
     STATE_ACTIVE,
 })
 
+DEFAULT_MAX_DEFENSE_INTEL_AGE_HOURS: float = 24.0
+
+
+def defense_intel_block_reason(
+    target: dict,
+    *,
+    now: float,
+    max_intel_age_hours: float | None = DEFAULT_MAX_DEFENSE_INTEL_AGE_HOURS,
+    require_fresh_intel: bool = False,
+) -> str | None:
+    """Return a short block reason if target's defense/building intel is stale or invalidated.
+
+    Prevents launching catapults at buildings that were already demolished or upgraded since
+    the last defense scout (e.g. live 2026-12-25 111|110 #130: 34.2h-old defense scout,
+    pop dropped 192->177, residence gone -> random hit on lumber mill).
+    """
+    pop_drop = target.get("_pop_drop")
+    if pop_drop:
+        if isinstance(pop_drop, tuple) and len(pop_drop) >= 2:
+            return f"population_drop:{pop_drop[0]}->{pop_drop[1]}"
+        return "population_drop"
+    if max_intel_age_hours is None or float(max_intel_age_hours) <= 0:
+        return None
+    if "_defense_scout_at" not in target and not require_fresh_intel:
+        return None
+    def_at = target.get("_defense_scout_at")
+    if def_at is None:
+        return "missing_defense_scout"
+    try:
+        def_ts = float(def_at)
+    except (TypeError, ValueError):
+        return "missing_defense_scout"
+    age_h = (float(now) - def_ts) / 3600.0
+    if age_h > float(max_intel_age_hours):
+        return f"stale_defense_scout:{age_h:.1f}h>{float(max_intel_age_hours):.1f}h"
+    return None
+
 # Prefer non-oasis-clearing units for catapult escort first; t4 last (often oasis-shared)
 _ESCORT_PREFERENCE: tuple[str, ...] = ("t2", "t5", "t6", "t1", "t3", "t4")
 
@@ -369,12 +406,16 @@ def plan_catapult_demolitions(
     max_per_cycle: int = 2,
     map_radius: int = 200,
     max_expected_loss: float = DEFAULT_MAX_EXPECTED_LOSS,
+    now: float | None = None,
+    max_intel_age_hours: float | None = DEFAULT_MAX_DEFENSE_INTEL_AGE_HOURS,
+    require_fresh_intel: bool = False,
 ) -> list[CatapultPlan]:
     """Select verified defender-free dead farms needing Residence/Palace/CC demolition."""
     limit = max(0, int(max_per_cycle))
     if limit == 0 or not villages:
         return []
 
+    ts = time.time() if now is None else float(now)
     busy = {int(v) for v in (busy_target_ids or set())}
     locked_pids = {int(p) for p in (locked_player_ids or set())}
     locked_xy = {(int(a), int(b)) for a, b in (locked_coords or set())}
@@ -425,6 +466,13 @@ def plan_catapult_demolitions(
             continue
         binfo = select_target_building(t)
         if binfo is None:
+            continue
+        if defense_intel_block_reason(
+            t,
+            now=ts,
+            max_intel_age_hours=max_intel_age_hours,
+            require_fresh_intel=require_fresh_intel,
+        ):
             continue
         btype, gid, lvl = binfo
         tx, ty = int(t["x"]), int(t["y"])
@@ -626,6 +674,7 @@ def send_catapult_attack(
     excluded_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
     allowed_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
     own_player_ids: set[int] | None = None,
+    max_intel_age_hours: float | None = None,
 ) -> dict[str, Any]:
     """Execute one catapult demolition wave as a strict Normal Attack (eventType=3 / c=3).
 
@@ -667,6 +716,23 @@ def send_catapult_attack(
     if plan.attack_type != "normal":
         result["error"] = "catapult_must_be_normal_attack"
         return result
+
+    # Defense-in-depth freshness & pop-drop guard before launching a siege wave.
+    if store is not None and server and max_intel_age_hours is not None and float(max_intel_age_hours) > 0:
+        _def_map = store.latest_defense_scout_times(server, {int(plan.target_village_id)})
+        _drop_map = store.population_drops_since(server, _def_map) if _def_map else {}
+        _intel_block = defense_intel_block_reason(
+            {
+                "_defense_scout_at": _def_map.get(int(plan.target_village_id)),
+                "_pop_drop": _drop_map.get(int(plan.target_village_id)),
+            },
+            now=ts,
+            max_intel_age_hours=float(max_intel_age_hours),
+            require_fresh_intel=True,
+        )
+        if _intel_block:
+            result["error"] = f"stale_defense_intel:{_intel_block}"
+            return result
 
     if dry_run or page is None:
         result["ok"] = True

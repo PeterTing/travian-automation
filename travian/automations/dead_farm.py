@@ -4717,6 +4717,7 @@ def run_dead_farm_cycle(
             db.expire_past_eta_catapult_missions(server, now=ts)
             cata_dry_run = bool(effective_dry_run or get_param(config, "dead_farm.catapult_dry_run"))
             cata_cooldown = float(get_param(config, "dead_farm.catapult_cooldown_hours"))
+            cata_max_intel_age = float(get_param(config, "dead_farm.catapult_max_intel_age_hours"))
             cata_max_dist = float(get_param(config, "dead_farm.catapult_max_distance"))
             cata_max_cycle = int(get_param(config, "dead_farm.catapult_max_per_cycle"))
             cata_villages = get_param(config, "dead_farm.catapult_villages")
@@ -4780,11 +4781,19 @@ def run_dead_farm_cycle(
                 else:
                     cata_village_supplies.append(_v)
 
+            _cata_def_scout_at = db.latest_defense_scout_times(server)
+            _cata_pop_drops = db.population_drops_since(server, _cata_def_scout_at)
             _cata_targets = db.list_targets(server)
             # Observation targets whose residence/palace/CC are gone may have their wall demolished
             # (Peter 2026-12-23: 判斷是不是要拆行宮/城牆). Only rows marked observation_wall_target.
+            # Attach defense-scout freshness and post-scout population drops so stale intel never launches.
             _cata_targets = [
-                dict(_t, _allow_wall=True) if str(_t.get("fail_reason") or "") == "observation_wall_target" else _t
+                dict(
+                    _t,
+                    _allow_wall=(str(_t.get("fail_reason") or "") == "observation_wall_target"),
+                    _defense_scout_at=_cata_def_scout_at.get(int(_t["village_id"])),
+                    _pop_drop=_cata_pop_drops.get(int(_t["village_id"])),
+                )
                 for _t in _cata_targets
             ]
             _cata_locked_pids: set[int] = set()
@@ -4815,22 +4824,69 @@ def run_dead_farm_cycle(
                 max_distance=cata_max_dist,
                 max_per_cycle=cata_max_cycle,
                 map_radius=map_radius,
+                now=ts,
+                max_intel_age_hours=cata_max_intel_age,
+                require_fresh_intel=True,
             )
+            # Re-queue non-busy eligible targets whose defense intel is missing, stale, or saw a pop drop
+            # so they get a fresh defense scout before the next catapult cycle rather than stalling forever.
+            from travian.modules.dead_farm_catapult import (
+                ELIGIBLE_CATAPULT_STATES as _CATA_STATES,
+                defense_intel_block_reason as _cata_intel_block,
+                is_alliance_catapult_allowed as _cata_allow_fn,
+                select_target_building as _cata_sel_bldg,
+            )
+            from travian.modules.dead_farm_map import toroidal_distance as _cata_tdist
+            from travian.modules.dead_farm_scout import STATE_SCOUT_DEF_QUEUED as _CATA_DEF_Q
+            _elig_v_all = [
+                v for v in cata_village_supplies
+                if int((v.available_troops or {}).get("t8", 0) or 0) >= 4
+                or int((v.available_troops or {}).get("t7", 0) or 0) >= 10
+            ]
+            _stale_requeued: list[str] = []
+            for _ct in _cata_targets:
+                _vid_q = int(_ct["village_id"])
+                if _vid_q in busy_cata:
+                    continue
+                if _cata_locked_pids or _cata_locked_xy:
+                    try:
+                        _pid_q = int(_ct.get("player_id") or 0)
+                    except (TypeError, ValueError):
+                        _pid_q = 0
+                    if (_pid_q and _pid_q in _cata_locked_pids) or (int(_ct["x"]), int(_ct["y"])) in _cata_locked_xy:
+                        continue
+                if _ct.get("has_defenders") != 0 or str(_ct.get("state") or "") not in _CATA_STATES:
+                    continue
+                _fr_q = str(_ct.get("fail_reason") or "").strip()
+                if _fr_q and not (_fr_q == "observation_wall_target" and _ct.get("_allow_wall")):
+                    continue
+                if not _cata_allow_fn(_ct, alliance_policies=alliance_policies, excluded_alliances=cata_excl, allowed_alliances=cata_allow, own_player_ids=own_player_ids):
+                    continue
+                if _cata_sel_bldg(_ct) is None:
+                    continue
+                if _elig_v_all and min(_cata_tdist(v.x, v.y, int(_ct["x"]), int(_ct["y"]), map_radius=map_radius) for v in _elig_v_all) > float(cata_max_dist):
+                    continue
+                _blk_q = _cata_intel_block(_ct, now=ts, max_intel_age_hours=cata_max_intel_age, require_fresh_intel=True)
+                if not _blk_q:
+                    continue
+                if not cata_dry_run:
+                    db.update_target(
+                        server,
+                        _vid_q,
+                        state=_CATA_DEF_Q,
+                        fail_reason="",
+                        next_scout_after=None,
+                        updated_at=ts,
+                    )
+                _stale_requeued.append(f"{_ct['x']}|{_ct['y']}:{_blk_q}")
+            if _stale_requeued:
+                print(f"dead_farm: catapult intel stale -> queued defense rescout={_stale_requeued}", flush=True)
             if not cata_plans:
-                from travian.modules.dead_farm_catapult import (
-                    ELIGIBLE_CATAPULT_STATES as _CATA_STATES,
-                    is_alliance_catapult_allowed as _cata_allow_fn,
-                    select_target_building as _cata_sel_bldg,
-                )
-                from travian.modules.dead_farm_map import toroidal_distance as _cata_tdist
-                _elig_v = [
-                    v for v in cata_village_supplies
-                    if int((v.available_troops or {}).get("t8", 0) or 0) >= 4
-                    or int((v.available_troops or {}).get("t7", 0) or 0) >= 10
-                ]
-                _sk = {"busy": 0, "alliance": 0, "dist": 0, "eligible": 0}
+                _elig_v = _elig_v_all
+                _sk = {"busy": 0, "alliance": 0, "dist": 0, "stale": 0, "eligible": 0}
                 for _ct in _cata_targets:
-                    if _ct.get("has_defenders") != 0 or str(_ct.get("state") or "") not in _CATA_STATES or str(_ct.get("fail_reason") or "").strip():
+                    _fr_d = str(_ct.get("fail_reason") or "").strip()
+                    if _ct.get("has_defenders") != 0 or str(_ct.get("state") or "") not in _CATA_STATES or (_fr_d and not (_fr_d == "observation_wall_target" and _ct.get("_allow_wall"))):
                         continue
                     if _cata_sel_bldg(_ct) is None:
                         continue
@@ -4840,12 +4896,14 @@ def run_dead_farm_cycle(
                         _sk["alliance"] += 1
                     elif not _elig_v or min(_cata_tdist(v.x, v.y, int(_ct["x"]), int(_ct["y"]), map_radius=map_radius) for v in _elig_v) > float(cata_max_dist):
                         _sk["dist"] += 1
+                    elif _cata_intel_block(_ct, now=ts, max_intel_age_hours=cata_max_intel_age, require_fresh_intel=True):
+                        _sk["stale"] += 1
                     else:
                         _sk["eligible"] += 1
                 print(
                     f"dead_farm: catapult no_dispatch t8_villages={len(_elig_v)} "
                     f"busy={_sk['busy']} alliance_blocked={_sk['alliance']} "
-                    f"beyond_max_dist={_sk['dist']} remaining_eligible={_sk['eligible']}",
+                    f"beyond_max_dist={_sk['dist']} stale_intel={_sk['stale']} remaining_eligible={_sk['eligible']}",
                     flush=True,
                 )
             for cplan in cata_plans:
@@ -4861,6 +4919,7 @@ def run_dead_farm_cycle(
                     excluded_alliances=cata_excl,
                     allowed_alliances=cata_allow,
                     own_player_ids=own_player_ids,
+                    max_intel_age_hours=cata_max_intel_age,
                 )
                 catapult_dispatches.append(cres)
                 if cres.get("sent"):
