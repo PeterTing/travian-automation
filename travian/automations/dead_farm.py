@@ -1801,6 +1801,8 @@ def apply_tiered_sync_plan(
             if to_lid is None:
                 continue
             try:
+                from_still_present = False
+                from_deleted_slot: tuple[int, str] | None = None
                 if act.from_list and act.from_list != act.to_list:
                     from_lid = list_id_by_name.get(act.from_list)
                     from_key = (act.from_list, act.x, act.y)
@@ -1814,14 +1816,19 @@ def apply_tiered_sync_plan(
                                     summary["deactivated"] += 1
                                     from_meta["active"] = False
                             summary["deferred_running"] = int(summary.get("deferred_running", 0)) + 1
+                            from_still_present = True
                         else:
                             del_ok = _delete_slot_from_managed_list_ui(
                                 page, from_lid, from_sid, act.from_list, list_prefix=list_prefix
                             )
                             if del_ok:
                                 summary["deleted"] = int(summary.get("deleted", 0)) + 1
+                                from_deleted_slot = (int(from_lid), str(from_sid))
+                                slot_id_by_key.pop(from_key, None)
+                                slot_meta_by_key.pop(from_key, None)
                             else:
                                 deactivate_slot(page, from_lid, from_sid)
+                                from_still_present = True
                 existing_to_sid = slot_id_by_key.get((act.to_list, act.x, act.y))
                 if existing_to_sid is not None:
                     # Target already sits in to_list: update troops & active state in-place instead of duplicate add
@@ -1853,6 +1860,29 @@ def apply_tiered_sync_plan(
                     else:
                         summary["errors"].append(f"move_update:{act.to_list}:{act.x}|{act.y}:ui_returned_false")
                     continue
+                if not act.active:
+                    # Never create a duplicate row on a standby/inactive list while the source slot
+                    # still exists (in-flight waves or failed delete) or another list already owns coord.
+                    has_other_live_slot = any(
+                        sl.get("x") is not None
+                        and sl.get("y") is not None
+                        and (int(sl["x"]), int(sl["y"])) == coord
+                        and sl.get("list_id") is not None
+                        and sl.get("slot_id") is not None
+                        and (int(sl["list_id"]), str(sl["slot_id"])) != from_deleted_slot
+                        for sl in (slots or [])
+                    )
+                    if from_still_present or has_other_live_slot or (from_deleted_slot is None and coord in existing_coords):
+                        summary["skipped_dedupe"] = int(summary.get("skipped_dedupe", 0)) + 1
+                        if from_still_present:
+                            if store is not None and server and act.from_list:
+                                store.update_target(server, act.village_id, farm_list_name=act.from_list, slot_active=0)
+                            print(
+                                f"dead_farm: deferred inactive move {act.from_list}->{act.to_list} "
+                                f"{act.x}|{act.y} (kept source inactive; skipped duplicate add)",
+                                flush=True,
+                            )
+                        continue
                 ok = _add_slot_to_managed_list_ui(
                     page,
                     to_lid,
@@ -1878,6 +1908,7 @@ def apply_tiered_sync_plan(
                         list_prefix=list_prefix,
                     )
                 if ok:
+                    existing_coords.add(coord)
                     summary["added"] += 1
                     applied += 1
                     if store is not None and server:
