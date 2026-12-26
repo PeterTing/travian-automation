@@ -110,8 +110,11 @@ class GreenGraceConsumptionRoundTests(FarmRound):
             "clear_meta": {key: {"animals": {}, "travel_s": 3600.0, "at": old_arrive - 3600}},
         }
         self.run_round(state=initial_state, now=NOW)
-        # Must clear with fast wave (pure t4), NOT close_red!
-        self.assertEqual(self.calls["close"], [])
+        # Must clear with fast wave (pure t4) and hold closed in clearing_wait (NOT close_red / NOT fire early)!
+        self.assertEqual(self.calls["close"], ["s211"])
+        self.assertEqual(self.saved_state["closed"][key]["reason"], "clearing_wait")
+        self.assertIn(key, self.saved_state["follow_after"])
+        self.assertEqual(self.calls["single"], [])
         self.assertEqual(len(self.calls["clear"]), 1)
         self.assertEqual(self.calls["clear"][0][0], 11)
         self.assertEqual(self.calls["clear"][0][1]["units"], {"t4": 200})

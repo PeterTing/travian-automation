@@ -118,6 +118,17 @@ def _wall_left(t: dict) -> int:
     return int(t.get("wall_level") or 0)
 
 
+def is_demolished_zero_defense(target: dict | None) -> bool:
+    """True when residence/palace/CC and wall are known to be 0 and no defenders are present."""
+    if not target:
+        return False
+    if target.get("has_defenders"):
+        return False
+    if target.get("residence_level") is None or target.get("wall_level") is None:
+        return False
+    return _defense_left(target) == 0 and _wall_left(target) == 0
+
+
 OBS_WALL = "observation_wall_target"
 
 

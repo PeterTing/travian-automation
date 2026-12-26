@@ -150,17 +150,20 @@ class FarmRound(RoundCase):
         self.assertEqual(sorted(cleared), [11, 12])
         self.assertEqual(self.calls["clear"][0][1]["units"], {"t4": 200})
         self.assertEqual(self.calls["clear"][1][1]["units"], {"t4": 200, "t6": 1})
+        # Green closed row s212 opens immediately; red row s211 stays closed in clearing_wait until its wave lands.
         self.assertIn("s212", self.calls["open"])
-        self.assertNotIn("s211", self.calls["close"])
+        self.assertIn("s211", self.calls["close"])
+        self.assertEqual(self.saved_state["closed"][rules.row_key(self.slots[4])]["reason"], "clearing_wait")
 
     def test_after_clearing_only_that_row_is_sent(self):
         self.run_round()
-        # One send per cleared row, each naming that one row, never the whole list.
-        self.assertEqual(sorted(self.calls["single"]), [(2, ["s211"], False), (2, ["s212"], False)])
+        # Green closed row s212 sends single immediately; red row s211 waits in follow_after until clear lands.
+        self.assertEqual(self.calls["single"], [(2, ["s212"], False)])
         self.assertEqual(self.calls["whole"], [])
-        # Its clock and grace are set; nothing is still held from the send lane.
-        self.assertIn(rules.row_key(self.slots[4]), self.saved_state["row_sent"])
-        self.assertIn(rules.row_key(self.slots[5]), self.saved_state["grace"])
+        k4, k5 = rules.row_key(self.slots[4]), rules.row_key(self.slots[5])
+        self.assertIn(k4, self.saved_state["follow_after"])
+        self.assertIn(k5, self.saved_state["row_sent"])
+        self.assertIn(k5, self.saved_state["grace"])
         self.assertEqual(self.lane.blocked(), set())
 
     def test_failed_single_send_waits_with_pending_grace(self):
@@ -176,7 +179,8 @@ class FarmRound(RoundCase):
         self.run_round()
         state = dict(self.saved_state)
         self.calls = {key: ([] if isinstance(value, list) else 0) for key, value in self.calls.items()}
-        # Next round: same old red report, the follow-up has not landed yet.
+        # Next round: s211 is closed in clearing_wait; same old red report does not re-close or re-clear.
+        self.slots[4]["active"] = False
         self.run_round(state, now=NOW + 120)
         self.assertNotIn("s211", self.calls["close"])
         self.assertNotIn(11, [x for x, _ in self.calls["clear"]])
@@ -764,8 +768,9 @@ class DynamicOasisClearing(RoundCase):
         sent = {x: dec for x, dec in self.calls["clear"]}
         self.assertGreater(sent[11]["units"]["t4"], 200)
         self.assertGreater(sent[12]["units"]["t4"], 200)
-        # x=11 was already open (red) and stays open; closed candidate x=12 reopens after its wave.
-        self.assertNotIn("s211", self.calls["close"])
+        # x=11 (red) waits off in clearing_wait until its wave lands; green closed candidate x=12 reopens.
+        self.assertIn("s211", self.calls["close"])
+        self.assertEqual(self.saved_state["closed"][rules.row_key(self.slots[1])]["reason"], "clearing_wait")
         self.assertIn("s212", self.calls["open"])
         self.assertNotIn("超過清兵上限", res["alert_text"])
 
@@ -928,8 +933,10 @@ class ZeroOpenOasisAutoOpenTests(DynamicOasisClearing):
         self.home = {"t4": 500, "t5": 500, "t6": 500}
         state = {"closed": {rules.row_key(self.slots[0]): {"reason": "sword", "at": NOW - 300, "color": "red"}}}
         self.run_round(state=state)
-        self.assertEqual(self.calls["open"], ["s70710", "s70711"])
+        # Still-red row 10 is cleared and held in follow_after; clean row 11 opens immediately.
+        self.assertEqual(self.calls["open"], ["s70711"])
         self.assertIn(10, [x for x, _ in self.calls["clear"]])
+        self.assertIn(rules.row_key(self.slots[0]), self.saved_state["follow_after"])
 
     def test_sword_closed_row_with_later_green_report_returns_to_plan(self):
         # Peter 2026-12-23: oasis rows closed by a red sword whose latest report is green again

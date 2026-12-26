@@ -181,7 +181,8 @@ class TestT57RepeatScoutAndRestartLoop(unittest.TestCase):
         )
         self.assertEqual(decisions[0]["reason"], "green_awaiting_surplus_reopen")
 
-        # After 3 NEW zero-haul raids post-restart, it goes back to observation.
+        # After 3 NEW zero-haul raids post-restart, a fully demolished target (w=0, r=0, p=0, cc=0)
+        # stays disabled on the formal list for cooldown instead of returning to observation.
         for i in range(3):
             self.store.record_raid(
                 SERVER, vid, farm_list_name="dead", source_village_id=18268,
@@ -193,7 +194,8 @@ class TestT57RepeatScoutAndRestartLoop(unittest.TestCase):
             [{"id": 1181, "name": "dead", "village_id": 18268}],
             [slot], {}, {}, ctx2, self.db_path, SERVER,
         )
-        self.assertEqual(decisions2[0]["reason"], "zero_haul_observation")
+        self.assertEqual(decisions2[0]["disposition"], "special")
+        self.assertEqual(decisions2[0]["reason"], "demolished_zero_haul_cooldown")
 
     def test_manual_optimizer_reopens_observation_restarted_row_with_old_zero_haul(self):
         vid = 6769

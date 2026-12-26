@@ -2407,9 +2407,16 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 clear_table_leg = one_way_seconds(
                     slot.get("distance"), clear_wave_speed(follow_tribe, clear_units), world_speed, factor_, level_
                 )
-                if key in reused_clear:
-                    # Reopened on an earlier in-flight wave: always wait until that wave has
-                    # actually landed (+ FOLLOW_MARGIN_SECONDS) before activating/sending follow-up.
+                _closed_reason = ((state.get("closed") or {}).get(key) or {}).get("reason")
+                if (
+                    key in reused_clear
+                    or slot_color(slot) in ("red", "yellow")
+                    or _closed_reason == "clear_incomplete"
+                ):
+                    # Wait until the clearing wave has actually landed (+ FOLLOW_MARGIN_SECONDS)
+                    # and send_due_follows verifies the oasis is safe before activating or sending
+                    # the follow-up raid, even when follow_leg >= clear_leg (e.g. Teuton t1 clear
+                    # followed by t1+t6 against an oasis where elephants spawn in flight).
                     not_before = follow_delay_until(departed, clear_leg, follow_leg, reused=True)
                 elif follow_leg is None or clear_table_leg is None:
                     not_before = follow_delay_until(departed, clear_leg, None)

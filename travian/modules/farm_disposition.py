@@ -34,6 +34,8 @@ REASON_LABELS = {
     "oasis_occupied_or_village": "綠洲已被佔領或變成村莊 → 刪除",
     "zero_haul_observation": "零收成／山洞保護，移至觀察列觀察",
     "observation_restored_haul": "最新一波有收成，離開觀察列回到原羊單",
+    "observation_demolished_leave": "行宮與城牆皆已拆除且非山洞大於倉庫，離開觀察列回到正式清單",
+    "demolished_zero_haul_cooldown": "行宮與城牆皆已拆除，零收成冷卻中留在正式清單停用（不放回觀察）",
     "dead_farm_candidate": "死村候選（玩家村莊未鎖定），留在待命清單",
     "sword_pending_clear": "紅／黃劍關閉，等待偵查／拆行宮後重開",
     "duplicate_pending_delete": "跨清單重複列（效率較低），在途波落地後刪除",
@@ -168,7 +170,7 @@ def load_context(db_path: Path | str, server: str, own_village_ids=()) -> dict[s
             pass
         try:
             for r in conn.execute(
-                "SELECT village_id, state, fail_reason, has_defenders, residence_level, palace_level, "
+                "SELECT village_id, state, fail_reason, has_defenders, wall_level, residence_level, palace_level, "
                 "command_center_level, last_scout_at FROM dead_farm_targets WHERE server = ?",
                 (server,),
             ):
@@ -319,7 +321,7 @@ def classify_rows(
             continue
         by_xy.setdefault((int(sl["x"]), int(sl["y"])), []).append(sl)
 
-    from travian.modules.observation_scout import is_cranny_blocked
+    from travian.modules.observation_scout import is_cranny_blocked, is_demolished_zero_defense
 
     # Coordinates already active on any non-observation, non-oasis list, plus observation rows
     # marked ready to restart (so the matching original row is kept instead of bounced back).
@@ -336,7 +338,15 @@ def classify_rows(
             if svid is not None:
                 obs_coords.add((svid, xy[0], xy[1]))
                 _obs_tg = _target_for_slot(ctx, sl)
-                if _obs_tg is not None and str(_obs_tg.get("fail_reason") or "").startswith("observation_restart_ready"):
+                _obs_reason = str((_obs_tg or {}).get("fail_reason") or "")
+                if _obs_tg is not None and (
+                    _obs_reason.startswith("observation_restart_ready")
+                    or (
+                        _obs_reason.startswith("zero_haul_cranny")
+                        and not is_cranny_blocked(_obs_tg)
+                        and is_demolished_zero_defense(_obs_tg)
+                    )
+                ):
                     obs_restart_coords.add((svid, xy[0], xy[1]))
         elif not is_oasis_list(lid) and bool(sl.get("active")):
             active_non_obs_xy.add(xy)
@@ -403,6 +413,18 @@ def classify_rows(
                 decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation",
                                   "detail": f"cranny_blocked {str((_tg or {}).get('fail_reason') or '')[:60]}"})
                 continue
+            if (
+                _tg is not None
+                and str(_tg.get("fail_reason") or "").startswith("zero_haul_cranny")
+                and is_demolished_zero_defense(_tg)
+            ):
+                decisions.append({
+                    **d,
+                    "disposition": "restore",
+                    "reason": "observation_demolished_leave",
+                    "detail": f"demolished w=0 r=0; leave observation ({str(_tg.get('fail_reason'))[:60]})",
+                })
+                continue
             if (int(sl["x"]), int(sl["y"])) in active_non_obs_xy:
                 # Target is already active on a normal farm list; never keep a stale observation copy.
                 decisions.append({**d, "disposition": "delete", "reason": "duplicate_in_active_list",
@@ -466,6 +488,14 @@ def classify_rows(
         if kind == "natars":
             tgt = ctx["targets"].get(tvid) or {}
             if _zero_haul(slot=sl, ctx=ctx, db_path=db_path, server=server):
+                if not is_cranny_blocked(tgt) and is_demolished_zero_defense(tgt):
+                    decisions.append({
+                        **d,
+                        "disposition": "special",
+                        "reason": "demolished_zero_haul_cooldown",
+                        "detail": f"last_haul={sl.get('last_raid_haul')} fail={tgt.get('fail_reason') or '-'}",
+                    })
+                    continue
                 decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation",
                                   "detail": f"last_haul={sl.get('last_raid_haul')} fail={tgt.get('fail_reason') or '-'}"})
                 continue
