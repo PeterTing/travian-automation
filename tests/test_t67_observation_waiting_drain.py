@@ -184,10 +184,11 @@ class ObservationAndWaitingDrainTests(unittest.TestCase):
 
     def test_dead_farm_source_includes_waiting_subtract_and_clean_def_scout_release(self):
         src = (Path(__file__).resolve().parents[1] / "travian" / "automations" / "dead_farm.py").read_text(encoding="utf-8")
-        self.assertIn(
-            "excluded_coords=all_existing_coords - manual_sword_coords - observation_coords - waiting_coords,",
-            src,
-        )
+        self.assertIn("all_existing_coords", src)
+        self.assertIn("- manual_sword_coords", src)
+        self.assertIn("- observation_coords", src)
+        self.assertIn("- waiting_coords", src)
+        self.assertIn("- demolished_wall_res_coords", src)
         self.assertIn("latest_defense_scout_status(server)", src)
         self.assertIn("_obs_clean_released.add(tvid)", src)
         self.assertIn("skipped_growing", src)

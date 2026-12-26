@@ -118,6 +118,34 @@ def _wall_left(t: dict) -> int:
     return int(t.get("wall_level") or 0)
 
 
+def is_residence_demolished(
+    target: dict | None,
+    *,
+    demolished_vids: set[int] | None = None,
+) -> bool:
+    """True when residence/palace/CC are gone (0) and no defenders are present, regardless of wall.
+
+    Peter 2026-12-25: once residence/palace has been demolished, a target must not stay in or
+    re-enter 「觀察」 even if its wall is still standing.
+    """
+    if not target:
+        return False
+    if target.get("has_defenders"):
+        return False
+    if _defense_left(target) != 0:
+        return False
+    if target.get("residence_level") is not None:
+        return True
+    if demolished_vids:
+        raw_vid = target.get("village_id")
+        try:
+            if raw_vid is not None and int(raw_vid) in demolished_vids:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
 def is_demolished_zero_defense(target: dict | None) -> bool:
     """True when residence/palace/CC and wall are known to be 0 and no defenders are present."""
     if not target:

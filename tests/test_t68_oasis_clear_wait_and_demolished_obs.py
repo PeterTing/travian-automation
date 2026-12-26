@@ -187,7 +187,8 @@ class DemolishedTargetsNeverReturnToObservationTests(unittest.TestCase):
         self.assertEqual(by_sid[3], ("restore", "observation_demolished_leave"))
         self.assertEqual(by_sid[4], ("special", "demolished_zero_haul_cooldown"))
         self.assertEqual(by_sid[5], ("move_cranny", "cranny_gt_warehouse_hold"))
-        self.assertEqual(by_sid[6], ("observation", "zero_haul_observation"))
+        # Residence already demolished (r=0, w=1): stays on formal list awaiting wall handling, never enters observation.
+        self.assertEqual(by_sid[6], ("special", "demolished_wall_pending"))
 
 
 if __name__ == "__main__":

@@ -1208,7 +1208,9 @@ def build_manual_optimization_plan(
                 if (lid, sid) in deleted_keys or (lid, sid) in deactivated_keys or (lid, sid) in dedupe_losers:
                     continue
                 xy = (int(sl["x"]), int(sl["y"]))
-                if (svid, xy[0], xy[1]) in obs_coords and (svid, xy[0], xy[1]) not in obs_haul_back:
+                # Invariant: a coordinate present in 「觀察」 must never be active on another
+                # farm list. Wait for farm_disposition to remove the observation copy first.
+                if (svid, xy[0], xy[1]) in obs_coords:
                     continue
                 snap = snaps.get(xy)
                 # If snapshot_by_coord was provided and this coord is missing, target village is gone

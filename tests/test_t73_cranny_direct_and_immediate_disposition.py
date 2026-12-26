@@ -154,7 +154,10 @@ class T73CrannyDirectAndImmediateDispositionTests(unittest.TestCase):
         ctx = fd.load_context(self.db_path, SERVER)
         decs = fd.classify_rows(lists, slots, {}, {}, ctx, self.db_path, SERVER)
         self.assertEqual(len(decs), 1)
-        self.assertEqual(decs[0]["disposition"], "observation")
+        self.assertNotEqual(decs[0]["disposition"], "move_cranny")
+        # Residence already demolished (r=0, w=1): stays on formal list pending wall handling, never enters observation.
+        self.assertEqual(decs[0]["disposition"], "special")
+        self.assertEqual(decs[0]["reason"], "demolished_wall_pending")
 
     def test_dead_farm_triggers_immediate_disposition_on_obs_cranny_or_restart(self) -> None:
         src = Path(__file__).resolve().parents[1].joinpath("travian/automations/dead_farm.py").read_text(encoding="utf-8")

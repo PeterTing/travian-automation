@@ -120,8 +120,8 @@ class TestT64CrannyRepeatScoutLoop(unittest.TestCase):
         for vid, reason, expected_cd_h in (
             (18210, f"zero_haul_cranny:{base:.0f}", CRANNY_RESCOUT_COOLDOWN_HOURS),
             (11157, f"{OBS_CRANNY}:{base - 3600:.0f}", CRANNY_RESCOUT_COOLDOWN_HOURS),
-            (15407, "raid_yellow_sword", 24.0),
-            (6311, "raid_red_sword", 24.0),
+            (15407, "raid_yellow_sword", 168.0),
+            (6311, "raid_red_sword", 168.0),
         ):
             self._seed_target(
                 vid, vid % 100, vid % 50,

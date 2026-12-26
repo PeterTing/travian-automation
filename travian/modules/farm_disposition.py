@@ -38,7 +38,9 @@ REASON_LABELS = {
     "cranny_gt_warehouse_hold": "山洞大於倉庫，移至專屬羊單存放（永不搶劫、永不拆）",
     "observation_restored_haul": "最新一波有收成，離開觀察列回到原羊單",
     "observation_demolished_leave": "行宮與城牆皆已拆除且非山洞大於倉庫，離開觀察列回到正式清單",
+    "observation_demolished_wall": "行宮已拆除（城牆仍在），離開觀察列回到正式清單待拆牆／判斷山洞",
     "demolished_zero_haul_cooldown": "行宮與城牆皆已拆除，零收成冷卻中留在正式清單停用（不放回觀察）",
+    "demolished_wall_pending": "行宮已拆除但城牆仍在，留在正式清單停用待拆牆（不放回觀察）",
     "dead_farm_candidate": "死村候選（玩家村莊未鎖定），留在待命清單",
     "sword_pending_clear": "紅／黃劍關閉，等待偵查／拆行宮後重開",
     "duplicate_pending_delete": "跨清單重複列（效率較低），在途波落地後刪除",
@@ -157,7 +159,8 @@ def load_context(db_path: Path | str, server: str, own_village_ids=()) -> dict[s
     server = server.rstrip("/")
     ctx: dict[str, Any] = {
         "owners": {}, "locked": set(), "targets": {}, "koala_pids": set(),
-        "own_aids": set(), "own_pids": set(), "cata_inflight": set(), "zero_streak": {}, "ever_hauled": set(),
+        "own_aids": set(), "own_pids": set(), "cata_inflight": set(), "cata_wall_inflight": set(),
+        "demolished_vids": set(), "zero_streak": {}, "ever_hauled": set(),
     }
     try:
         ctx["owners"] = effective_owners(db_path, server)
@@ -192,11 +195,25 @@ def load_context(db_path: Path | str, server: str, own_village_ids=()) -> dict[s
             pass
         try:
             for r in conn.execute(
-                "SELECT DISTINCT target_village_id FROM catapult_missions WHERE server = ? AND status = 'in_flight'",
+                "SELECT DISTINCT target_village_id, building_type FROM catapult_missions "
+                "WHERE server = ? AND status = 'in_flight'",
                 (server,),
             ):
                 if r[0] is not None:
                     ctx["cata_inflight"].add(int(r[0]))
+                    if str(r[1] or "") == "wall":
+                        ctx["cata_wall_inflight"].add(int(r[0]))
+        except sqlite3.Error:
+            pass
+        try:
+            for r in conn.execute(
+                "SELECT DISTINCT target_village_id FROM catapult_missions "
+                "WHERE server = ? AND status = 'completed' AND result_level = 0 "
+                "AND building_type IN ('residence', 'palace', 'command_center')",
+                (server,),
+            ):
+                if r[0] is not None:
+                    ctx["demolished_vids"].add(int(r[0]))
         except sqlite3.Error:
             pass
         try:
@@ -372,10 +389,19 @@ def classify_rows(
             continue
         by_xy.setdefault((int(sl["x"]), int(sl["y"])), []).append(sl)
 
-    from travian.modules.observation_scout import is_cranny_blocked, is_demolished_zero_defense
+    from travian.modules.observation_scout import (
+        is_cranny_blocked,
+        is_demolished_zero_defense,
+        is_residence_demolished,
+    )
+
+    demolished_vids = ctx.get("demolished_vids") or set()
+
+    def _is_demolished_res(tg: dict | None) -> bool:
+        return is_residence_demolished(tg, demolished_vids=demolished_vids)
 
     # Coordinates already active on any non-observation, non-oasis list, plus observation rows
-    # marked ready to restart (so the matching original row is kept instead of bounced back).
+    # leaving observation (so the matching original row is kept instead of bounced back).
     active_non_obs_xy: set[tuple[int, int]] = set()
     obs_coords: set[tuple[int, int, int]] = set()
     obs_restart_coords: set[tuple[int, int, int]] = set()
@@ -390,13 +416,9 @@ def classify_rows(
                 obs_coords.add((svid, xy[0], xy[1]))
                 _obs_tg = _target_for_slot(ctx, sl)
                 _obs_reason = str((_obs_tg or {}).get("fail_reason") or "")
-                if _obs_tg is not None and (
+                if _obs_tg is not None and not _is_cranny_exceeded(_obs_tg, ctx)[0] and (
                     _obs_reason.startswith("observation_restart_ready")
-                    or (
-                        _obs_reason.startswith("zero_haul_cranny")
-                        and not _is_cranny_exceeded(_obs_tg, ctx)[0]
-                        and is_demolished_zero_defense(_obs_tg)
-                    )
+                    or _is_demolished_res(_obs_tg)
                 ):
                     obs_restart_coords.add((svid, xy[0], xy[1]))
         elif not is_oasis_list(lid) and bool(sl.get("active")):
@@ -475,22 +497,29 @@ def classify_rows(
                 decisions.append({**d, "disposition": "move_cranny", "reason": "cranny_gt_warehouse_hold",
                                   "detail": _cr_detail})
                 continue
-            if (
-                _tg is not None
-                and str(_tg.get("fail_reason") or "").startswith("zero_haul_cranny")
-                and is_demolished_zero_defense(_tg)
-            ):
-                decisions.append({
-                    **d,
-                    "disposition": "restore",
-                    "reason": "observation_demolished_leave",
-                    "detail": f"demolished w=0 r=0; leave observation ({str(_tg.get('fail_reason'))[:60]})",
-                })
-                continue
             if (int(sl["x"]), int(sl["y"])) in active_non_obs_xy:
                 # Target is already active on a normal farm list; never keep a stale observation copy.
                 decisions.append({**d, "disposition": "delete", "reason": "duplicate_in_active_list",
                                   "detail": "active on another farm list"})
+                continue
+            if _is_demolished_res(_tg):
+                _wall_now = _int((_tg or {}).get("wall_level"), 0) or 0
+                _tg_vid = _int((_tg or {}).get("village_id"), 0) or 0
+                if is_demolished_zero_defense(_tg):
+                    decisions.append({
+                        **d,
+                        "disposition": "restore",
+                        "reason": "observation_demolished_leave",
+                        "detail": f"demolished w=0 r=0; leave observation ({str((_tg or {}).get('fail_reason') or '-')[:60]})",
+                    })
+                else:
+                    _wtag = " catapult_wall_in_flight" if _tg_vid in (ctx.get("cata_wall_inflight") or set()) else ""
+                    decisions.append({
+                        **d,
+                        "disposition": "restore",
+                        "reason": "observation_demolished_wall",
+                        "detail": f"residence demolished wall={_wall_now}{_wtag}; leave observation ({str((_tg or {}).get('fail_reason') or '-')[:60]})",
+                    })
                 continue
             haul_now = _latest_haul(sl)
             if haul_now is not None and haul_now > 0 and _sword(sl) not in ("red", "yellow"):
@@ -561,6 +590,17 @@ def classify_rows(
                         "disposition": "special",
                         "reason": "demolished_zero_haul_cooldown",
                         "detail": f"last_haul={sl.get('last_raid_haul')} fail={tgt.get('fail_reason') or '-'}",
+                    })
+                    continue
+                if _is_demolished_res(tgt):
+                    _wall_now = _int(tgt.get("wall_level"), 0) or 0
+                    _tg_vid = _int(tgt.get("village_id"), 0) or 0
+                    _wtag = " catapult_wall_in_flight" if _tg_vid in (ctx.get("cata_wall_inflight") or set()) else ""
+                    decisions.append({
+                        **d,
+                        "disposition": "special",
+                        "reason": "demolished_wall_pending",
+                        "detail": f"residence demolished wall={_wall_now}{_wtag} last_haul={sl.get('last_raid_haul')} fail={tgt.get('fail_reason') or '-'}",
                     })
                     continue
                 decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation",
@@ -713,15 +753,33 @@ def _add_row(page, list_id: int, x: int, y: int, troops: dict) -> bool:
         return False
     page.wait_for_timeout(800)
     _dismiss_open_dialogs(page)
-    _, slots = _read_lists(page)
-    found = False
-    for sl in slots:
-        if _int(sl.get("list_id")) == int(list_id) and _int(sl.get("x")) == int(x) and _int(sl.get("y")) == int(y):
-            found = True
-            if sl.get("active") and sl.get("slot_id") is not None:
-                deactivate_slot(page, int(list_id), sl["slot_id"])
-            break
-    return found
+    def _find_added():
+        _, cur_slots = _read_lists(page)
+        for sl in cur_slots:
+            if _int(sl.get("list_id")) == int(list_id) and _int(sl.get("x")) == int(x) and _int(sl.get("y")) == int(y):
+                return sl
+        return None
+
+    added = _find_added()
+    if added is None:
+        return False
+    if added.get("active") and added.get("slot_id") is not None:
+        for _ in range(2):
+            ok = deactivate_slot(page, int(list_id), added["slot_id"])
+            check = _find_added()
+            if check is None:
+                return False
+            if not check.get("active"):
+                return True
+            added = check
+            if not ok:
+                page.wait_for_timeout(400)
+        print(
+            f"farm disposition add_row failed to deactivate list={list_id} ({x}|{y}) slot={added.get('slot_id')}",
+            flush=True,
+        )
+        return False
+    return True
 
 
 def _ensure_off(page, lid: int, sid) -> bool:
@@ -900,7 +958,12 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
                 continue
             if _delete(page, d["list_id"], d["slot_id"]):
                 restored_xy.add((d["source_village_id"], d["x"], d["y"]))
-                summary["moved"].append(f"{_label(d)} 觀察#{d['list_id']} -> {originals[0].get('list_id')} ({'scout restart' if d.get('reason') == 'observation_scout_restart' else 'latest haul>0'})")
+                _rm_tag = {
+                    "observation_scout_restart": "scout restart",
+                    "observation_demolished_leave": "demolished leave",
+                    "observation_demolished_wall": "demolished wall pending",
+                }.get(str(d.get("reason") or ""), "latest haul>0")
+                summary["moved"].append(f"{_label(d)} 觀察#{d['list_id']} -> {originals[0].get('list_id')} ({_rm_tag})")
                 actions += 1
                 mutated = True
                 print(f"farm disposition restored {_label(d)} from 觀察#{d['list_id']} reason={d.get('reason')} "

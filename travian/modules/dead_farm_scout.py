@@ -559,11 +559,18 @@ SCOUT_SEND_FAIL_BACKOFF_AFTER = 3
 # Longer recheck interval for targets whose cranny fully hides their lootable resources
 # (zero_haul_cranny / observation_cranny_gt_warehouse), avoiding daily defense+resource loops.
 CRANNY_RESCOUT_COOLDOWN_HOURS = 168.0
+# Longer recheck interval for red/yellow sword-locked targets that already have complete
+# defense + resource intel, avoiding daily repeat defense scouts (e.g. 26|88, 4|29, -94|56, -82|69).
+SWORD_LOCK_RESCOUT_COOLDOWN_HOURS = 168.0
 
 
 def is_cranny_hold_reason(reason: str | None) -> bool:
     r = str(reason or "")
     return r.startswith("zero_haul_cranny") or r.startswith("observation_cranny_gt_warehouse")
+
+
+def is_sword_lock_reason(reason: str | None) -> bool:
+    return str(reason or "").startswith(("raid_red_sword", "raid_yellow_sword"))
 
 
 def has_complete_defense_intel(target: dict | None) -> bool:
@@ -577,6 +584,10 @@ def has_complete_defense_intel(target: dict | None) -> bool:
 
 def cranny_rescout_cooldown_seconds(rescout_cooldown_hours: float = 24.0) -> float:
     return max(1.0, float(rescout_cooldown_hours), CRANNY_RESCOUT_COOLDOWN_HOURS) * 3600.0
+
+
+def sword_lock_rescout_cooldown_seconds(rescout_cooldown_hours: float = 24.0) -> float:
+    return max(1.0, float(rescout_cooldown_hours), SWORD_LOCK_RESCOUT_COOLDOWN_HOURS) * 3600.0
 
 
 def plan_next_scouts(
@@ -649,6 +660,14 @@ def plan_next_scouts(
         elif state == STATE_SCOUT_FAILED_INACTIVE:
             reason = str(target.get("fail_reason") or "")
             if reason.startswith("observation_restarted"):
+                continue
+            if (
+                is_sword_lock_reason(reason)
+                and has_complete_defense_intel(target)
+                and target.get("resources_json")
+                and target.get("last_scout_at") is not None
+                and ts < float(target["last_scout_at"]) + sword_lock_rescout_cooldown_seconds()
+            ):
                 continue
             next_after = target.get("next_scout_after")
             if next_after is not None and ts >= float(next_after):
@@ -861,7 +880,7 @@ def apply_scout_report(
         cooldown_s = (
             cranny_rescout_cooldown_seconds(rescout_cooldown_hours)
             if is_cranny_hold
-            else max(1.0, float(rescout_cooldown_hours)) * 3600.0
+            else sword_lock_rescout_cooldown_seconds(rescout_cooldown_hours)
         )
         new_state = STATE_SCOUT_FAILED_INACTIVE
         next_mode = None

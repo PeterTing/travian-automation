@@ -2951,12 +2951,28 @@ def run_dead_farm_cycle(
     except Exception as _wc_exc:
         print(f"dead_farm: waiting scout enrollment skipped {type(_wc_exc).__name__}: {_wc_exc}", flush=True)
 
+    demolished_wall_res_coords = {
+        (int(t["x"]), int(t["y"]))
+        for t in db.list_targets(server)
+        if str(t.get("state") or "") == "scout_res_queued"
+        and t.get("has_defenders") == 0
+        and not t.get("resources_json")
+        and t.get("residence_level") == 0
+        and int(t.get("wall_level") or 0) > 0
+        and max(int(t.get("palace_level") or 0), int(t.get("command_center_level") or 0)) == 0
+    }
     scout_actions = plan_next_scouts(
         db,
         server,
         now=ts,
         limit=40,
-        excluded_coords=all_existing_coords - manual_sword_coords - observation_coords - waiting_coords,
+        excluded_coords=(
+            all_existing_coords
+            - manual_sword_coords
+            - observation_coords
+            - waiting_coords
+            - demolished_wall_res_coords
+        ),
         excluded_alliances=excl_alliances,
         excluded_players=excl_players,
         locked_player_ids=_scout_locked_pids,
@@ -3313,6 +3329,16 @@ def run_dead_farm_cycle(
                 or str(t.get("fail_reason") or "") != reason
                 or int(t.get("slot_active") or 0) != 0
             ):
+                from travian.modules.dead_farm_scout import (
+                    has_complete_defense_intel as _sw_has_def,
+                    sword_lock_rescout_cooldown_seconds as _sw_cd_s,
+                )
+                _sw_base_cd = float(get_param(config, "dead_farm.rescout_cooldown_hours"))
+                _sw_cd = (
+                    _sw_cd_s(_sw_base_cd)
+                    if (_sw_has_def(t) and t.get("resources_json"))
+                    else _sw_base_cd * 3600.0
+                )
                 db.update_target(
                     server,
                     tvid,
@@ -3321,7 +3347,7 @@ def run_dead_farm_cycle(
                     slot_active=0,
                     fail_reason=reason,
                     has_defenders=1,
-                    next_scout_after=float(ts) + float(get_param(config, "dead_farm.rescout_cooldown_hours")) * 3600.0,
+                    next_scout_after=float(ts) + _sw_cd,
                     updated_at=ts,
                 )
         # A target locked earlier for a red/yellow raid whose newest report (live lastRaid on any
