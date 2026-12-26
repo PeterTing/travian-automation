@@ -838,7 +838,7 @@ def oasis_bad_sword_keys(
     state: dict,
     now: float,
 ) -> set[str]:
-    """Active oasis row keys whose latest report is red/yellow and not awaiting a pending first send."""
+    """Active oasis row keys whose latest report is red/yellow and not awaiting a pending/in-flight follow-up."""
     held: set[str] = set()
     grace_map = (state.get("grace") or {}) if isinstance(state, dict) else {}
     for list_id, rows in (rows_by_list or {}).items():
@@ -853,7 +853,7 @@ def oasis_bad_sword_keys(
                 continue
             key = row_key(slot)
             grace = grace_map.get(key)
-            if isinstance(grace, dict) and grace.get("pending"):
+            if isinstance(grace, dict) and (grace.get("pending") or grace_status(slot, grace, now) == "waiting"):
                 continue
             held.add(key)
     return held

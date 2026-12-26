@@ -30,9 +30,11 @@ from travian.modules.farm_rules import (
     cranny_blocked_keys,
     disabled_farm_list_ids,
     disabled_village_row_keys,
+    grace_status,
     grace_wait_keys,
     late_rows,
     oasis_bad_sword_keys,
+    outbound_clearing_wave,
     live_rows,
     merge_clocks,
     next_send_at,
@@ -41,8 +43,11 @@ from travian.modules.farm_rules import (
     row_key,
     schedule_sends,
     seed_row_clock,
+    slot_color,
     smithy_inputs,
     stamp_grace_sends,
+    sword_event_mark,
+    sword_event_seen,
 )
 
 SEND_API = "**/api/v1/farm-list/send"
@@ -257,6 +262,7 @@ def save_send_state(
     *,
     closed_updates: dict | None = None,
     ownership_updates: dict | None = None,
+    notified_updates: dict | None = None,
 ) -> None:
     """Write this lane's part only: row clocks (the later send wins), grace clocks, and pre-send oasis guards."""
     from travian.store import update
@@ -287,6 +293,10 @@ def save_send_state(
             ownership = dict(current.get("ownership") or {})
             ownership.update(ownership_updates)
             current["ownership"] = ownership
+        if notified_updates:
+            notified = dict(current.get("notified") or {})
+            notified.update(notified_updates)
+            current["notified"] = notified
         auto["rules"] = current
         auto["send_notes"] = {name: notes[name] for name in ("notified", "alerted", "pending_alerts")}
 
@@ -407,6 +417,91 @@ def _guard_fragile_oasis_rows(
         )
     return kept
 
+
+
+def _close_bad_sword_oasis_rows(
+    page,
+    farm,
+    rows_by_list: dict,
+    lists: dict,
+    bad_sword_blocked: set[str],
+    *,
+    state: dict,
+    notes: dict,
+    alerts: Alerts,
+    lane: SendLane,
+    stamped: set[str],
+    clock,
+) -> None:
+    """Deactivate active red/yellow oasis rows right away on the send lane.
+
+    The check lane can be busy clearing dozens of oasis rows in another village; closing
+    here keeps bad-sword oasis rows off in the game UI immediately and notifies once.
+    """
+    if not bad_sword_blocked or not hasattr(farm, "deactivate_slot"):
+        return
+    index: dict[str, tuple[str, dict, dict]] = {}
+    for list_id, rows in (rows_by_list or {}).items():
+        fl = (lists or {}).get(str(list_id)) or {"id": list_id}
+        for slot in rows or ():
+            index[row_key(slot)] = (str(list_id), fl, slot)
+    closed_updates: dict = {}
+    notified_updates: dict = {}
+    check_now = clock()
+    grace_map = state.get("grace") or {}
+    for key in sorted(bad_sword_blocked):
+        if key in lane.row_retry:
+            continue
+        item = index.get(key)
+        if not item:
+            continue
+        list_id, farm_list, slot = item
+        if not slot.get("active") or slot.get("slot_id") is None or not list_id.isdigit():
+            continue
+        col = slot_color(slot)
+        if col not in ("red", "yellow"):
+            continue
+        grace = grace_map.get(key)
+        if isinstance(grace, dict) and (grace.get("pending") or grace_status(slot, grace, check_now) == "waiting"):
+            continue
+        name = farm_list.get("name") or list_id
+        wave = outbound_clearing_wave(state, key, check_now)
+        reason = "clearing_wait" if wave is not None else "sword"
+        try:
+            outcome = farm.deactivate_slot(page, int(list_id), slot["slot_id"])
+        except Exception as error:
+            outcome = ""
+            print(
+                f"send close_failed {reason} {name} {slot.get('x')}|{slot.get('y')} err={type(error).__name__}",
+                flush=True,
+            )
+        if not outcome:
+            lane.row_retry[key] = check_now + OASIS_PRECHECK_RETRY_SECONDS
+            print(f"send close_failed {reason} {name} {slot.get('x')}|{slot.get('y')}", flush=True)
+            continue
+        slot["active"] = False
+        record = {"reason": reason, "at": check_now, "color": col, "raid_at": slot.get("raid_at")}
+        closed_updates[key] = record
+        state.setdefault("closed", {})[key] = record
+        if reason == "sword":
+            kind = "oasis_yellow" if col == "yellow" else "oasis_red"
+            if not sword_event_seen(state, kind, key, slot.get("raid_at")):
+                note = "（本來就關著）" if outcome == "already" else ""
+                alerts.once(kind, f"{key}:{slot.get('raid_at') or ''}", farm._describe(farm_list, slot, col) + note)
+                before_notified = set((state.get("notified") or {}).keys())
+                sword_event_mark(state, kind, key, slot.get("raid_at"), check_now)
+                for nkey in set((state.get("notified") or {}).keys()) - before_notified:
+                    notified_updates[nkey] = state["notified"][nkey]
+        print(f"send close {reason} {name} {slot.get('x')}|{slot.get('y')} -> {outcome}", flush=True)
+    if closed_updates or notified_updates:
+        save_send_state(
+            state,
+            notes,
+            stamped,
+            False,
+            closed_updates=closed_updates,
+            notified_updates=notified_updates,
+        )
 
 
 OASIS_GUARD_SECONDS = 120.0
@@ -623,6 +718,19 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     )
     grace_blocked = grace_wait_keys(rows_by_list, state, now)
     bad_sword_blocked = oasis_bad_sword_keys(rows_by_list, lists, state, now)
+    _close_bad_sword_oasis_rows(
+        page,
+        farm,
+        rows_by_list,
+        lists,
+        bad_sword_blocked,
+        state=state,
+        notes=notes,
+        alerts=alerts,
+        lane=lane,
+        stamped=stamped,
+        clock=clock,
+    )
     from travian.config import SERVER
     from travian.modules.dead_farm_map import DEFAULT_DB_PATH
     from travian.modules.observation_scout import load_cranny_blocked_coords

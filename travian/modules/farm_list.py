@@ -1080,6 +1080,24 @@ def _save_rules(state: dict) -> None:
         for key in refused_handled:
             marks.pop(key, None)
         out["refused_rows"] = marks
+        # Preserve bad-sword closes and notifications written by the send lane mid-round.
+        merged_notified = dict(current.get("notified") or {})
+        merged_notified.update(state.get("notified") or {})
+        out["notified"] = merged_notified
+        merged_closed = dict(state.get("closed") or {})
+        opened_map = state.get("row_opened_at") or {}
+        for key, theirs in (current.get("closed") or {}).items():
+            if not isinstance(theirs, dict):
+                continue
+            theirs_at = float(theirs.get("at") or 0)
+            opened_at = float(opened_map.get(key) or 0)
+            mine = merged_closed.get(key)
+            if mine is None:
+                if theirs_at > opened_at:
+                    merged_closed[key] = theirs
+            elif isinstance(mine, dict) and theirs_at > float(mine.get("at") or 0):
+                merged_closed[key] = theirs
+        out["closed"] = merged_closed
         auto["rules"] = out
 
     update(mutate)
@@ -1858,7 +1876,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         # Saved before the row leaves the hold, so the send lane sees its clock.
         _save_rules(state)
 
-    def oasis_rows(farm_list, rows) -> None:
+    def oasis_rows(farm_list, rows, *, closes_only: bool = False) -> None:
         """Apply the oasis rules to one list."""
         list_id = str(farm_list["id"])
         village_id = farm_list.get("village_id")
@@ -1915,7 +1933,6 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 if not sword_event_seen(state, "oasis_yellow", ykey, slot.get("raid_at")):
                     alerts.once("oasis_yellow", f"{ykey}:{slot.get('raid_at') or ''}", _describe(farm_list, slot, "yellow"))
                     sword_event_mark(state, "oasis_yellow", ykey, slot.get("raid_at"), now)
-        plan = village_plan(village_id, village_key) if village_id else None
         for slot in rows:
             if actions[row_key(slot)] == "close_red":
                 ckey = row_key(slot)
@@ -1937,6 +1954,9 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                         flush=True,
                     )
                 close_row(farm_list, slot, "sword", "oasis_yellow" if col == "yellow" else "oasis_red", col)
+        if closes_only:
+            return
+        plan = village_plan(village_id, village_key) if village_id else None
         # Troops short: every row over the limit closes now. Fewer open rows is fine; too many is not.
         plan_close = {row_key(slot) for slot in (plan or {}).get("close", []) if str(slot["list_id"]) == list_id}
         # Plan closes that failed in an earlier round are tried again until they go through.
@@ -2507,6 +2527,13 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         enforce_disabled_villages(disabled_lists)
 
     send_due_follows()
+
+    # Fast close pass across all oasis lists before any slow clearing/opening waves run.
+    for farm_list in lists:
+        key = str(farm_list["id"])
+        if key in disabled_lists or kinds.get(key) != "oasis":
+            continue
+        oasis_rows(farm_list, by_list.get(key, []), closes_only=True)
 
     for farm_list in lists:
         key = str(farm_list["id"])
