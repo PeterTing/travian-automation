@@ -42,6 +42,7 @@ _SKIP_LIST_SUBSTRINGS = (
     "wait-scout",
     "wait scout",
     "觀察",
+    "山洞大於倉庫",
 )
 
 
@@ -140,6 +141,22 @@ def _raiding_units_map(troops: dict[str, Any]) -> tuple[dict[str, int], bool, bo
     return pos, False, False
 
 
+def _dedupe_raid_rows(rows: list[Any]) -> list[Any]:
+    """Collapse duplicate whole-second game raid_history rows for the same raid timestamp."""
+    out: list[Any] = []
+    seen: set[tuple[float, int]] = set()
+    for r in rows:
+        raided_at = float(r["raided_at"] or 0)
+        haul = int(r["haul_total"] or 0)
+        if raided_at > 0 and raided_at == int(raided_at):
+            sig = (raided_at, haul)
+            if sig in seen:
+                continue
+            seen.add(sig)
+        out.append(r)
+    return out
+
+
 def _consecutive_zero_raids(
     store: DeadFarmStore | None,
     server: str,
@@ -147,24 +164,24 @@ def _consecutive_zero_raids(
     *,
     limit: int = 5,
 ) -> int:
-    """Count consecutive 0-haul raids from most recent raid_history rows."""
+    """Count consecutive 0-haul raids from most recent deduplicated raid_history rows."""
     if store is None or not server or target_village_id <= 0:
         return 0
     try:
         with store._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT haul_total FROM raid_history
+                SELECT haul_total, raided_at FROM raid_history
                 WHERE server = ? AND village_id = ?
                 ORDER BY raided_at DESC, id DESC
                 LIMIT ?
                 """,
-                (server, int(target_village_id), int(limit)),
+                (server, int(target_village_id), int(limit) * 4),
             ).fetchall()
     except Exception:
         return 0
     streak = 0
-    for r in rows:
+    for r in _dedupe_raid_rows(rows)[: int(limit)]:
         if int(r["haul_total"] or 0) == 0:
             streak += 1
         else:
@@ -321,18 +338,29 @@ def ingest_manual_slot_raids(
                         r_ts = float(raid_at) if float(raid_at) > 1_000_000_000 else ts
                     except (TypeError, ValueError):
                         r_ts = ts
-                    store.record_raid(
-                        server,
-                        tvid,
-                        haul_total=max(0, int(last_haul)),
-                        carry_capacity=max(0, int(booty_max)),
-                        sword_color=sword,
-                        farm_list_name=lname,
-                        source_village_id=svid,
-                        raided_at=r_ts,
-                    )
-                    store.mark_scout_report_processed(server, key, target_village_id=tvid, now=ts)
-                    recorded += 1
+                    haul_val = max(0, int(last_haul))
+                    with store._connect() as _dconn:
+                        _dup = _dconn.execute(
+                            "SELECT 1 FROM raid_history "
+                            "WHERE server = ? AND village_id = ? AND raided_at = ? AND haul_total = ? AND sword_color = ? "
+                            "LIMIT 1",
+                            (server, int(tvid), float(r_ts), haul_val, sword),
+                        ).fetchone()
+                    if _dup:
+                        store.mark_scout_report_processed(server, key, target_village_id=tvid, now=ts)
+                    else:
+                        store.record_raid(
+                            server,
+                            tvid,
+                            haul_total=haul_val,
+                            carry_capacity=max(0, int(booty_max)),
+                            sword_color=sword,
+                            farm_list_name=lname,
+                            source_village_id=svid,
+                            raided_at=r_ts,
+                        )
+                        store.mark_scout_report_processed(server, key, target_village_id=tvid, now=ts)
+                        recorded += 1
                 if last_haul == 0 and icon == "1":
                     m = store.get_raid_metrics(server, tvid, window_hours=168.0, now=ts)
                     if m.raid_count < 5:
@@ -494,20 +522,21 @@ def build_manual_optimization_plan(
             if store is None or tvid <= 0:
                 return False, "observation_restarted_grace"
             with store._connect() as _rc:
-                _post_rows = _rc.execute(
-                    "SELECT haul_total FROM raid_history WHERE server = ? AND village_id = ? "
-                    "AND raided_at > ? ORDER BY raided_at DESC, id DESC LIMIT 40",
+                _post_rows_raw = _rc.execute(
+                    "SELECT haul_total, raided_at FROM raid_history WHERE server = ? AND village_id = ? "
+                    "AND raided_at > ? ORDER BY raided_at DESC, id DESC LIMIT 80",
                     (server, int(tvid), restarted_at),
                 ).fetchall()
+            _post_rows = _dedupe_raid_rows(_post_rows_raw)[:40]
             if not _post_rows:
                 return False, "observation_restarted_grace"
             _post_streak = 0
             for _pr in _post_rows:
-                if int(_pr[0] or 0) == 0:
+                if int(_pr["haul_total"] or 0) == 0:
                     _post_streak += 1
                 else:
                     break
-            _post_avg = sum(int(_pr[0] or 0) for _pr in _post_rows) / len(_post_rows)
+            _post_avg = sum(int(_pr["haul_total"] or 0) for _pr in _post_rows) / len(_post_rows)
             if (
                 _extract_last_raid_haul(sl) == 0
                 and _post_streak >= 1
@@ -1285,54 +1314,94 @@ def build_manual_optimization_plan(
             x, y = int(sl["x"]), int(sl["y"])
             vbud = rem_budget.get(svid) or {}
             if not all(int(vbud.get(u, 0)) >= cnt for u, cnt in req_map.items()):
-                # An inactive green row can keep an oversized wave from an earlier loss
-                # (live dead-h@07-1C 16|101 t6=90, latest haul 29). Downsizing only touches
-                # active rows, so the oversized count never shrinks and the row stays off
-                # while the village surplus could staff a correctly sized wave.
-                if reason != "surplus_reopen" or len(req_map) != 1:
-                    continue
-                u_only, cur_cnt = next(iter(req_map.items()))
-                avail = int(vbud.get(u_only, 0))
-                tribe_r = int(tribes.get(svid) or 0)
-                stats_r = get_unit_stats(tribe_r, u_only) if tribe_r else None
-                carry_r = int((stats_r or {}).get("carry") or 0)
-                if avail <= 0 or carry_r <= 0:
-                    continue
-                snap_r = snaps.get((x, y)) or {}
-                tgt_r = targets.get((x, y)) or {}
-                n_min_r = _zero_loss_floor(
-                    attacker_tribe=tribe_r,
-                    unit=u_only,
-                    defender_tribe=int(tgt_r.get("tribe_id") or snap_r.get("tribe_id") or 1),
-                    wall_level=int(tgt_r.get("wall_level") or 0),
-                    residence_level=max(
-                        int(tgt_r.get("residence_level") or 0),
-                        int(tgt_r.get("palace_level") or 0),
-                        int(tgt_r.get("command_center_level") or 0),
-                    ),
-                    attacker_pop=float(sum(float(v or 0.0) for v in vpops.values()) or 500.0),
-                    defender_pop=float(tgt_r.get("population") or snap_r.get("population") or 50.0),
-                )
-                haul_r = _extract_last_raid_haul(sl)
-                sized = max(n_min_r, int(math.ceil(max(1.0, float(haul_r or 0)) / carry_r * 1.25)))
-                sized = min(sized, cur_cnt, avail)
-                if sized < n_min_r or sized >= cur_cnt:
-                    continue
-                actions.append(ManualSlotAction(
-                    action="update_troops",
-                    list_id=lid,
-                    list_name=lname,
-                    village_id=svid,
-                    slot_id=sid,
-                    x=x,
-                    y=y,
-                    unit=u_only,
-                    from_troops=cur_cnt,
-                    to_troops=sized,
-                    reason="surplus_reopen_downsize",
-                    detail=f"cur={cur_cnt} sized={sized} n_min={n_min_r} budget={avail} last_haul={haul_r}",
-                ))
-                req_map = {u_only: sized}
+                # A legacy row can include a zero-carry scout unit (e.g. Teuton t4=1 with t6=1 on
+                # dead-tk#2080) even when the owning village has 0 scouts. Drop unavailable scouts
+                # whenever raiding units with carry > 0 remain so demolished targets can reopen.
+                tribe_s = int(tribes.get(svid) or 0)
+                dropped_scouts: list[str] = []
+                if tribe_s and len(req_map) > 1:
+                    kept_map: dict[str, int] = {}
+                    for u_k, cnt_k in req_map.items():
+                        st_k = get_unit_stats(tribe_s, u_k)
+                        is_scout_u = bool(st_k) and (
+                            str(st_k.get("category") or "") == "scout" or int(st_k.get("carry") or 0) <= 0
+                        )
+                        if is_scout_u and int(vbud.get(u_k, 0)) < int(cnt_k):
+                            dropped_scouts.append(u_k)
+                        else:
+                            kept_map[u_k] = int(cnt_k)
+                    if dropped_scouts and kept_map and all(
+                        int((get_unit_stats(tribe_s, u_k) or {}).get("carry") or 0) > 0
+                        for u_k in kept_map
+                    ) and all(int(vbud.get(u_k, 0)) >= cnt_k for u_k, cnt_k in kept_map.items()):
+                        single_k = len(kept_map) == 1
+                        unit_k = next(iter(kept_map)) if single_k else ",".join(sorted(kept_map))
+                        actions.append(ManualSlotAction(
+                            action="update_troops",
+                            list_id=lid,
+                            list_name=lname,
+                            village_id=svid,
+                            slot_id=sid,
+                            x=x,
+                            y=y,
+                            unit=unit_k,
+                            from_troops=sum(req_map.values()),
+                            to_troops=sum(kept_map.values()),
+                            reason="surplus_reopen_drop_scout",
+                            detail=f"dropped={','.join(sorted(dropped_scouts))} kept={kept_map}",
+                            from_troops_map=dict(req_map),
+                            to_troops_map=dict(kept_map),
+                        ))
+                        req_map = kept_map
+                if not all(int(vbud.get(u, 0)) >= cnt for u, cnt in req_map.items()):
+                    # An inactive green row can keep an oversized wave from an earlier loss
+                    # (live dead-h@07-1C 16|101 t6=90, latest haul 29). Downsizing only touches
+                    # active rows, so the oversized count never shrinks and the row stays off
+                    # while the village surplus could staff a correctly sized wave.
+                    if reason != "surplus_reopen" or len(req_map) != 1:
+                        continue
+                    u_only, cur_cnt = next(iter(req_map.items()))
+                    avail = int(vbud.get(u_only, 0))
+                    tribe_r = int(tribes.get(svid) or 0)
+                    stats_r = get_unit_stats(tribe_r, u_only) if tribe_r else None
+                    carry_r = int((stats_r or {}).get("carry") or 0)
+                    if avail <= 0 or carry_r <= 0:
+                        continue
+                    snap_r = snaps.get((x, y)) or {}
+                    tgt_r = targets.get((x, y)) or {}
+                    n_min_r = _zero_loss_floor(
+                        attacker_tribe=tribe_r,
+                        unit=u_only,
+                        defender_tribe=int(tgt_r.get("tribe_id") or snap_r.get("tribe_id") or 1),
+                        wall_level=int(tgt_r.get("wall_level") or 0),
+                        residence_level=max(
+                            int(tgt_r.get("residence_level") or 0),
+                            int(tgt_r.get("palace_level") or 0),
+                            int(tgt_r.get("command_center_level") or 0),
+                        ),
+                        attacker_pop=float(sum(float(v or 0.0) for v in vpops.values()) or 500.0),
+                        defender_pop=float(tgt_r.get("population") or snap_r.get("population") or 50.0),
+                    )
+                    haul_r = _extract_last_raid_haul(sl)
+                    sized = max(n_min_r, int(math.ceil(max(1.0, float(haul_r or 0)) / carry_r * 1.25)))
+                    sized = min(sized, cur_cnt, avail)
+                    if sized < n_min_r or sized >= cur_cnt:
+                        continue
+                    actions.append(ManualSlotAction(
+                        action="update_troops",
+                        list_id=lid,
+                        list_name=lname,
+                        village_id=svid,
+                        slot_id=sid,
+                        x=x,
+                        y=y,
+                        unit=u_only,
+                        from_troops=cur_cnt,
+                        to_troops=sized,
+                        reason="surplus_reopen_downsize",
+                        detail=f"cur={cur_cnt} sized={sized} n_min={n_min_r} budget={avail} last_haul={haul_r}",
+                    ))
+                    req_map = {u_only: sized}
             for u, cnt in req_map.items():
                 vbud[u] = max(0, int(vbud.get(u, 0)) - cnt)
             single = len(req_map) == 1
@@ -1384,7 +1453,7 @@ def build_manual_optimization_plan(
             return (p, -a.from_troops, a.list_id, f"{a.x}|{a.y}")
         if a.action == "delete":
             return (3, 0, a.list_id, f"{a.x}|{a.y}")
-        if a.action == "update_troops" and a.reason in ("restore_inactive_below_n_min", "post_clear_upsize_nmin", "surplus_reopen_downsize"):
+        if a.action == "update_troops" and a.reason in ("restore_inactive_below_n_min", "post_clear_upsize_nmin", "surplus_reopen_downsize", "surplus_reopen_drop_scout"):
             return (4, 0, a.list_id, f"{a.x}|{a.y}")
         if a.action == "activate":
             p = 0 if a.reason == "cleared_sword_reopen" else 1

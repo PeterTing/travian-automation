@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any
 
 OBSERVATION_LIST_NAME = "觀察"
+CRANNY_LIST_NAME = "山洞大於倉庫"
+CRANNY_LIST_OWNER_VILLAGE_ID = 18268  # 02 (enabled village hosting the single centralized list)
 KOALA_ALLIANCE_ID = 29
 KOALA_ALLIANCE_NAME = "KOALA"
 
@@ -32,7 +34,8 @@ REASON_LABELS = {
     "living_player_locked": "目標玩家已是活人（鎖定）→ 刪除",
     "own_alliance_asi": "目標已屬自己聯盟 ASI → 刪除",
     "oasis_occupied_or_village": "綠洲已被佔領或變成村莊 → 刪除",
-    "zero_haul_observation": "零收成／山洞保護，移至觀察列觀察",
+    "zero_haul_observation": "零收成／待偵查，移至觀察列觀察",
+    "cranny_gt_warehouse_hold": "山洞大於倉庫，移至專屬羊單存放（永不搶劫、永不拆）",
     "observation_restored_haul": "最新一波有收成，離開觀察列回到原羊單",
     "observation_demolished_leave": "行宮與城牆皆已拆除且非山洞大於倉庫，離開觀察列回到正式清單",
     "demolished_zero_haul_cooldown": "行宮與城牆皆已拆除，零收成冷卻中留在正式清單停用（不放回觀察）",
@@ -71,6 +74,14 @@ CREATE TABLE IF NOT EXISTS farm_row_disposition (
 
 def is_observation_list(name: Any) -> bool:
     return str(name or "").strip() == OBSERVATION_LIST_NAME
+
+
+def is_cranny_list(name: Any) -> bool:
+    return str(name or "").strip() == CRANNY_LIST_NAME
+
+
+def is_holding_list(name: Any) -> bool:
+    return is_observation_list(name) or is_cranny_list(name)
 
 
 def _conn(db_path: Path | str):
@@ -249,20 +260,29 @@ def _zero_haul(slot: dict, ctx: dict, db_path, server: str) -> bool:
             with _conn(db_path) as conn:
                 if restarted_at > 0:
                     rows = conn.execute(
-                        "SELECT haul_total FROM raid_history WHERE server = ? AND village_id = ? "
-                        "AND raided_at > ? ORDER BY raided_at DESC, id DESC LIMIT 40",
+                        "SELECT haul_total, raided_at FROM raid_history WHERE server = ? AND village_id = ? "
+                        "AND raided_at > ? ORDER BY raided_at DESC, id DESC LIMIT 80",
                         (server.rstrip("/"), tvid, restarted_at),
                     ).fetchall()
                 else:
                     rows = conn.execute(
-                        "SELECT haul_total FROM raid_history WHERE server = ? AND village_id = ? "
-                        "ORDER BY raided_at DESC, id DESC LIMIT 40",
+                        "SELECT haul_total, raided_at FROM raid_history WHERE server = ? AND village_id = ? "
+                        "ORDER BY raided_at DESC, id DESC LIMIT 80",
                         (server.rstrip("/"), tvid),
                     ).fetchall()
+            seen_game: set[tuple[float, int]] = set()
             broke = False
             for r in rows:
-                count += 1
+                rat = float(r["raided_at"] or 0)
                 h = int(r["haul_total"] or 0)
+                if rat > 0 and rat == int(rat):
+                    sig = (rat, h)
+                    if sig in seen_game:
+                        continue
+                    seen_game.add(sig)
+                if count >= 40:
+                    break
+                count += 1
                 total += h
                 if not broke and h == 0:
                     streak += 1
@@ -294,6 +314,7 @@ def classify_rows(
     info = {int(fl["id"]): fl for fl in lists or [] if fl.get("id") is not None}
     names = {lid: str(fl.get("name") or "").strip() for lid, fl in info.items()}
     obs_lists = {lid for lid, n in names.items() if is_observation_list(n)}
+    cranny_lists = {lid for lid, n in names.items() if is_cranny_list(n)}
     standby_names = {lid for lid, n in names.items() if n.lower().startswith("auto-dead-") and any(
         m in n.lower() for m in ("waiting", "pending", "failed"))}
 
@@ -304,6 +325,8 @@ def classify_rows(
     oasis_name_tokens = ("oasis", "wood-crop", "brick-iron", "brick-icon", "綠洲")
 
     def is_oasis_list(lid: int) -> bool:
+        if lid in obs_lists or lid in cranny_lists:
+            return False
         if kinds.get(str(lid)) == "oasis":
             return True
         low = names.get(lid, "").lower()
@@ -313,11 +336,11 @@ def classify_rows(
         oasis_like = sum(1 for r in rows if _target_kind(r) in ("oasis", "occupied_oasis"))
         return bool(rows) and oasis_like * 2 > len(rows)
 
-    # duplicates: same coordinate on several non-oasis, non-observation lists
+    # duplicates: same coordinate on several non-oasis, non-holding lists
     by_xy: dict[tuple[int, int], list[dict]] = {}
     for sl in slots or []:
         lid = _int(sl.get("list_id"))
-        if lid is None or lid in obs_lists or is_oasis_list(lid) or sl.get("x") is None:
+        if lid is None or lid in obs_lists or lid in cranny_lists or is_oasis_list(lid) or sl.get("x") is None:
             continue
         by_xy.setdefault((int(sl["x"]), int(sl["y"])), []).append(sl)
 
@@ -391,10 +414,10 @@ def classify_rows(
                 continue
 
         _tg = _target_for_slot(ctx, sl)
-        if not oasis_list and lid not in obs_lists and is_cranny_blocked(_tg):
-            # Cranny > warehouse targets must stay parked in observation and disabled even if a
-            # wave brings loot (e.g. crop overflow); only a fresh scout can clear the block.
-            decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation",
+        if not oasis_list and lid not in cranny_lists and is_cranny_blocked(_tg):
+            # Peter 2026-12-26: targets whose cranny exceeds warehouse live in the dedicated
+            # 「山洞大於倉庫」 list (never raided, never catapulted), not in 「觀察」.
+            decisions.append({**d, "disposition": "move_cranny", "reason": "cranny_gt_warehouse_hold",
                               "detail": f"cranny_blocked fail={str((_tg or {}).get('fail_reason') or '')[:60]}"})
             continue
 
@@ -402,6 +425,16 @@ def classify_rows(
             continue
 
         # --- inactive rows ---------------------------------------------------
+        if lid in cranny_lists:
+            _detail = (
+                f"cranny_blocked fail={str((_tg or {}).get('fail_reason') or '')[:60]}"
+                if is_cranny_blocked(_tg)
+                else f"held_in_cranny_list fail={str((_tg or {}).get('fail_reason') or '-')[:60]}"
+            )
+            decisions.append({**d, "disposition": "cranny_hold", "reason": "cranny_gt_warehouse_hold",
+                              "detail": _detail})
+            continue
+
         if lid in obs_lists:
             if _tg is not None and str(_tg.get("fail_reason") or "").startswith("observation_restart_ready"):
                 # Periodic observation scout: cranny is not above the warehouse and residence/palace/CC
@@ -410,7 +443,7 @@ def classify_rows(
                                   "detail": f"scout decision {str(_tg.get('fail_reason'))[:60]}"})
                 continue
             if is_cranny_blocked(_tg):
-                decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation",
+                decisions.append({**d, "disposition": "move_cranny", "reason": "cranny_gt_warehouse_hold",
                                   "detail": f"cranny_blocked {str((_tg or {}).get('fail_reason') or '')[:60]}"})
                 continue
             if (
@@ -566,8 +599,8 @@ def _read_lists(page) -> tuple[list[dict], list[dict]]:
     return lists, slots
 
 
-def _create_observation_list(page, village_id: int) -> bool:
-    """Create a farm list named 觀察 for one source village, with onlyLosses enabled."""
+def _create_named_farm_list(page, village_id: int, list_name: str) -> bool:
+    """Create a farm list with the given name on one village, with onlyLosses enabled."""
     from travian.automations.dead_farm import _dismiss_open_dialogs
     from travian.modules.patrol import _click_locator, _set_input
 
@@ -583,7 +616,7 @@ def _create_observation_list(page, village_id: int) -> bool:
     if name_inp.count() == 0 or vid_sel.count() == 0 or save_btn.count() == 0:
         page.keyboard.press("Escape")
         return False
-    _set_input(name_inp.first, OBSERVATION_LIST_NAME)
+    _set_input(name_inp.first, str(list_name))
     vid_sel.first.select_option(str(int(village_id)))
     only_losses = dlg.locator('input[name="onlyLosses"]')
     if only_losses.count() > 0:
@@ -597,6 +630,16 @@ def _create_observation_list(page, village_id: int) -> bool:
         return False
     page.wait_for_timeout(900)
     return True
+
+
+def _create_observation_list(page, village_id: int) -> bool:
+    """Create a farm list named 觀察 for one source village, with onlyLosses enabled."""
+    return _create_named_farm_list(page, village_id, OBSERVATION_LIST_NAME)
+
+
+def _create_cranny_list(page, village_id: int) -> bool:
+    """Create the single dedicated farm list named 山洞大於倉庫, with onlyLosses enabled."""
+    return _create_named_farm_list(page, village_id, CRANNY_LIST_NAME)
 
 
 def _add_row(page, list_id: int, x: int, y: int, troops: dict) -> bool:
@@ -784,22 +827,22 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
 
             originals = [sl for sl in cur_slots
                          if _same_target(sl) and _int(sl.get("list_id")) in vid_now
-                         and not is_observation_list(names_now.get(_int(sl.get("list_id")), ""))
+                         and not is_holding_list(names_now.get(_int(sl.get("list_id")), ""))
                          and vid_now.get(_int(sl.get("list_id"))) == svid
                          and not names_now.get(_int(sl.get("list_id")), "").lower().startswith("auto-dead-")]
             if not originals:
                 cands = [sl for sl in cur_slots
                          if _same_target(sl) and _int(sl.get("list_id")) in vid_now
-                         and not is_observation_list(names_now.get(_int(sl.get("list_id")), ""))
+                         and not is_holding_list(names_now.get(_int(sl.get("list_id")), ""))
                          and vid_now.get(_int(sl.get("list_id"))) == svid]
                 originals = cands
             if not originals:
                 dest = [lid for lid, n in names_now.items()
-                        if vid_now.get(lid) == svid and not is_observation_list(n)
+                        if vid_now.get(lid) == svid and not is_holding_list(n)
                         and n.lower().startswith("dead")]
                 if not dest:
                     dest = [lid for lid, n in names_now.items()
-                            if vid_now.get(lid) == svid and not is_observation_list(n)
+                            if vid_now.get(lid) == svid and not is_holding_list(n)
                             and not n.lower().startswith("auto-dead-")
                             and not any(tok in n.lower() for tok in ("oasis", "wood-crop", "brick", "scout"))]
                 if not dest:
@@ -845,14 +888,94 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
         except Exception as exc:
             summary["errors"].append(f"restore:{_label(d)}:{type(exc).__name__}:{exc}"[:200])
 
+    # 1c. cranny > warehouse moves -> single dedicated 「山洞大於倉庫」 list (never raided/catapulted)
+    cranny_moves = [
+        d for d in decisions
+        if d["disposition"] == "move_cranny"
+        and not is_cranny_list(d["list_name"])
+    ]
+    cur_lists, cur_slots = (lists, slots)
+    if cranny_moves and mutated:
+        cur_lists, cur_slots = _read_lists(page)
+    for d in cranny_moves:
+        if actions >= max_actions:
+            break
+        try:
+            cranny_fl = next(
+                (fl for fl in cur_lists if is_cranny_list(fl.get("name"))
+                 and _int(fl.get("village_id")) == CRANNY_LIST_OWNER_VILLAGE_ID),
+                None,
+            ) or next((fl for fl in cur_lists if is_cranny_list(fl.get("name"))), None)
+            if cranny_fl is None:
+                enabled_vids = [
+                    _int(fl.get("village_id"))
+                    for fl in cur_lists
+                    if fl.get("id") is not None and str(fl["id"]) not in _disabled_lists
+                    and _int(fl.get("village_id")) is not None
+                ]
+                owner_vid = (
+                    CRANNY_LIST_OWNER_VILLAGE_ID
+                    if CRANNY_LIST_OWNER_VILLAGE_ID in enabled_vids
+                    else (enabled_vids[0] if enabled_vids else None)
+                )
+                if owner_vid is None or not _create_cranny_list(page, int(owner_vid)):
+                    summary["errors"].append(f"create_cranny_list:{owner_vid}")
+                    break
+                actions += 1
+                cur_lists, cur_slots = _read_lists(page)
+                cranny_fl = next((fl for fl in cur_lists if is_cranny_list(fl.get("name"))), None)
+                if cranny_fl is None:
+                    summary["errors"].append("cranny_list_missing_after_create")
+                    break
+                summary["created_lists"].append(f"{CRANNY_LIST_NAME}@{owner_vid} id={cranny_fl['id']}")
+                print(f"farm disposition created cranny list {CRANNY_LIST_NAME}@{owner_vid} id={cranny_fl['id']}", flush=True)
+            cranny_id = int(cranny_fl["id"])
+            if cranny_fl.get("only_losses") is False:
+                from travian.automations.dead_farm import _enable_only_losses_on_managed_list_ui
+                _enable_only_losses_on_managed_list_ui(page, cranny_id, CRANNY_LIST_NAME, managed_only=False)
+            present = [s for s in cur_slots if _int(s.get("list_id")) == cranny_id
+                       and _int(s.get("x")) == d["x"] and _int(s.get("y")) == d["y"]]
+            if not present:
+                if not _add_row(page, cranny_id, d["x"], d["y"], {"t1": 1}):
+                    summary["errors"].append(f"add_cranny:{_label(d)}")
+                    continue
+                actions += 1
+                cur_lists, cur_slots = _read_lists(page)
+                present = [s for s in cur_slots if _int(s.get("list_id")) == cranny_id
+                           and _int(s.get("x")) == d["x"] and _int(s.get("y")) == d["y"]]
+            if not present:
+                summary["errors"].append(f"cranny_row_unverified:{_label(d)}")
+                continue
+            if present[0].get("active"):
+                _ensure_off(page, cranny_id, present[0]["slot_id"])
+                mutated = True
+            orig = find_slot(cur_slots, d["list_id"], d["slot_id"])
+            if orig is None:
+                continue
+            if orig.get("active"):
+                _ensure_off(page, d["list_id"], d["slot_id"])
+                continue
+            if running_attacks(orig):
+                continue
+            if _delete(page, d["list_id"], d["slot_id"]):
+                summary["moved"].append(f"{_label(d)} -> {CRANNY_LIST_NAME}#{cranny_id}")
+                actions += 1
+                mutated = True
+                print(f"farm disposition moved {_label(d)} -> {CRANNY_LIST_NAME}#{cranny_id} reason=cranny_gt_warehouse_hold", flush=True)
+                cur_slots = [s for s in cur_slots if not (_int(s.get("list_id")) == d["list_id"]
+                                                          and str(s.get("slot_id")) == str(d["slot_id"]))]
+            else:
+                summary["errors"].append(f"delete_original:{_label(d)}")
+        except Exception as exc:
+            summary["errors"].append(f"move_cranny:{_label(d)}:{type(exc).__name__}:{exc}"[:200])
+
     # 2. observation moves: Natars zero-haul rows -> 觀察 of the same source village
     moves = [
         d for d in decisions
         if d["disposition"] == "observation"
-        and not is_observation_list(d["list_name"])
+        and not is_holding_list(d["list_name"])
         and (d["source_village_id"], d["x"], d["y"]) not in restored_xy
     ]
-    cur_lists, cur_slots = (lists, slots)
     if moves and mutated:
         cur_lists, cur_slots = _read_lists(page)
     for d in moves:
@@ -980,12 +1103,13 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
     # 4. observation / standby rows must never be active
     if mutated:
         cur_lists, cur_slots = _read_lists(page)
-    hold_ids = {int(fl["id"]) for fl in cur_lists if fl.get("id") is not None and (
-        is_observation_list(fl.get("name")))}
+    hold_names = {int(fl["id"]): str(fl.get("name") or "").strip() for fl in cur_lists
+                  if fl.get("id") is not None and is_holding_list(fl.get("name"))}
     for s in cur_slots:
-        if _int(s.get("list_id")) in hold_ids and s.get("active") and s.get("slot_id") is not None:
-            if _ensure_off(page, int(s["list_id"]), s["slot_id"]):
-                summary["deactivated"].append(f"觀察 {s.get('x')}|{s.get('y')}")
+        _lid = _int(s.get("list_id"))
+        if _lid in hold_names and s.get("active") and s.get("slot_id") is not None:
+            if _ensure_off(page, _lid, s["slot_id"]):
+                summary["deactivated"].append(f"{hold_names[_lid]} {s.get('x')}|{s.get('y')}")
 
     if mutated:
         # refresh stored reasons after changes
@@ -999,7 +1123,7 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
             for fl in cur_lists:
                 k = str(fl["id"])
                 if k not in new_kinds or new_kinds.get(k) == "empty":
-                    new_kinds[k] = "farm" if is_observation_list(fl.get("name")) else classify_list(by_list.get(k, []))[0]
+                    new_kinds[k] = "farm" if is_holding_list(fl.get("name")) else classify_list(by_list.get(k, []))[0]
             decisions = classify_rows(cur_lists, cur_slots, new_kinds, rules_state, ctx, db_path, server)
             save_reasons(db_path, server, decisions, time.time())
         except Exception as exc:

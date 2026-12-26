@@ -611,7 +611,7 @@ def _is_raid_history_list(list_name: str | None) -> bool:
     low = str(list_name or "").strip().lower()
     if not low or low.startswith("auto-dead"):
         return False
-    if "觀察" in low or "scout" in low or low in {"auto-dead-waiting"}:
+    if "觀察" in low or "山洞大於倉庫" in low or "scout" in low or low in {"auto-dead-waiting"}:
         return False
     if any(tok in low for tok in ("oasis", "wood-crop", "brick-iron", "brick-icon", "spawn", "timer")):
         return False

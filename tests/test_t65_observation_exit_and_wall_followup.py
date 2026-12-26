@@ -111,8 +111,8 @@ class T65ObservationExitAndWallFollowupTests(unittest.TestCase):
         ]
         decs = fd.classify_rows(lists, slots, {}, {}, ctx, self.db_path, SERVER)
         by_lid = {d["list_id"]: d for d in decs}
-        self.assertEqual(by_lid[2261]["disposition"], "observation")
-        self.assertEqual(by_lid[2056]["disposition"], "observation")
+        self.assertEqual(by_lid[2261]["disposition"], "move_cranny")
+        self.assertEqual(by_lid[2056]["disposition"], "move_cranny")
 
     def test_observation_restart_ready_does_not_bounce_original_back_to_obs(self) -> None:
         self._seed_target(

@@ -186,7 +186,7 @@ class DemolishedTargetsNeverReturnToObservationTests(unittest.TestCase):
         self.assertEqual(by_sid[2], ("special", "demolished_zero_haul_cooldown"))
         self.assertEqual(by_sid[3], ("restore", "observation_demolished_leave"))
         self.assertEqual(by_sid[4], ("special", "demolished_zero_haul_cooldown"))
-        self.assertEqual(by_sid[5], ("observation", "zero_haul_observation"))
+        self.assertEqual(by_sid[5], ("move_cranny", "cranny_gt_warehouse_hold"))
         self.assertEqual(by_sid[6], ("observation", "zero_haul_observation"))
 
 

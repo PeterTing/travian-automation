@@ -107,9 +107,9 @@ class TestT59CrannyObservationLock(unittest.TestCase):
         }
         decisions = fd.classify_rows(lists, [obs_slot, active_orig, inactive_orig], {}, {}, ctx, self.db_path, SERVER)
         by_sid = {d["slot_id"]: (d["disposition"], d["reason"]) for d in decisions}
-        self.assertEqual(by_sid[11], ("observation", "zero_haul_observation"))
-        self.assertEqual(by_sid[10], ("observation", "zero_haul_observation"))
-        self.assertEqual(by_sid[12], ("observation", "zero_haul_observation"))
+        self.assertEqual(by_sid[11], ("move_cranny", "cranny_gt_warehouse_hold"))
+        self.assertEqual(by_sid[10], ("move_cranny", "cranny_gt_warehouse_hold"))
+        self.assertEqual(by_sid[12], ("move_cranny", "cranny_gt_warehouse_hold"))
 
     def test_disposition_asi_delete_still_beats_cranny_observation(self):
         vid = 9999

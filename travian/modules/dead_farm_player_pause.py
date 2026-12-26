@@ -56,7 +56,7 @@ NATURE_PLAYER_IDS = {1}
 NATURE_PLAYER_NAMES = {"natars", "nature"}
 
 _OASIS_NAME_TOKENS = ("oasis", "wood-crop", "brick-iron", "brick-icon")
-_NON_RAID_NAME_TOKENS = ("timer", "spawn", "wait-scout", "wait scout", "觀察")
+_NON_RAID_NAME_TOKENS = ("timer", "spawn", "wait-scout", "wait scout", "觀察", "山洞大於倉庫")
 
 # notify_status values meaning this player's lock was already handled (alert sent or
 # deliberately kept silent); a later incident with no newly paused row must not re-alert.

@@ -685,6 +685,27 @@ def plan_next_scouts(
     return actions
 
 
+def _has_fresh_resource_scout(
+    store: DeadFarmStore,
+    server: str,
+    village_id: int,
+    now_ts: float,
+    rescout_cooldown_hours: float,
+) -> bool:
+    try:
+        with store._connect() as conn:
+            row = conn.execute(
+                "SELECT MAX(created_at) FROM scout_reports "
+                "WHERE server = ? AND village_id = ? AND scout_type IN ('resources', 'both')",
+                (server, int(village_id)),
+            ).fetchone()
+    except Exception:
+        return False
+    if not row or not row[0]:
+        return False
+    return (float(now_ts) - float(row[0])) < max(1.0, float(rescout_cooldown_hours)) * 3600.0
+
+
 def apply_scout_report(
     store: DeadFarmStore,
     server: str,
@@ -850,6 +871,15 @@ def apply_scout_report(
         updates["slot_active"] = 0
     elif prev_state in {STATE_SCOUTED_READY, STATE_ACTIVE} and target.get("resources_json"):
         new_state = prev_state
+        next_mode = None
+    elif (
+        report.scout_type in {SCOUT_MODE_DEFENSE, "both"}
+        and target.get("resources_json")
+        and _has_fresh_resource_scout(store, server, village_id, ts, rescout_cooldown_hours)
+    ):
+        # Defense scout arrived and a fresh resource report already exists (e.g. observation
+        # village 65|122): advance to scouted_ready instead of queueing a redundant res scout.
+        new_state = STATE_SCOUTED_READY
         next_mode = None
     else:
         new_state = STATE_SCOUT_RES_QUEUED

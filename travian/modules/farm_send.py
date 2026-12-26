@@ -420,8 +420,8 @@ _STANDBY_MARKERS = ("waiting", "standby", "parked")
 
 def is_standby_farm_list(name) -> bool:
     low = str(name or "").strip().lower()
-    if str(name or "").strip() == "觀察":
-        # Observation lists hold rows kept for observation and are never sent.
+    if str(name or "").strip() in ("觀察", "山洞大於倉庫"):
+        # Observation and cranny>warehouse holding lists are never sent.
         return True
     if low in _STANDBY_EXACT:
         return True
