@@ -2552,6 +2552,29 @@ def run_dead_farm_cycle(
             page, db, server, config=config, now=ts, limit=50
         )
 
+    # 0a-cata. Ingest catapult reports (and expire past-ETA missions) before observation
+    # decisions run so completed demolitions (e.g. 36|78, 108|112) update wall/residence
+    # and trigger observation restart in the same cycle instead of lagging one full round.
+    _pre_cata_reports: list[dict[str, Any]] = []
+    _pre_cata_ingested = False
+    try:
+        if bool(get_param(config, "dead_farm.catapult_enabled")):
+            if page is not None and not effective_dry_run:
+                from travian.modules.dead_farm_catapult import (
+                    fetch_and_ingest_catapult_reports as _pre_fetch_cata,
+                )
+
+                _pre_cata_reports = _pre_fetch_cata(
+                    page, db, server, own_player_ids=own_player_ids, now=ts
+                )
+                _pre_cata_ingested = True
+            db.expire_past_eta_catapult_missions(server, now=ts)
+    except Exception as _pre_cata_exc:
+        print(
+            f"dead_farm: early catapult report ingest skipped {type(_pre_cata_exc).__name__}: {_pre_cata_exc}",
+            flush=True,
+        )
+
     # 0b. Record player-wide troop lockouts from the freshly ingested scout reports BEFORE any
     # scout is planned, so villages of a player that just showed troops are never scouted again
     # in this same cycle (the UI pause itself still runs later in step 3d/4c).
@@ -4830,9 +4853,12 @@ def run_dead_farm_cycle(
             from travian.modules.farm_send import _list_kind_for_priority as _cata_list_kind
 
             if page is not None and not effective_dry_run:
-                cata_reports = fetch_and_ingest_catapult_reports(
-                    page, db, server, own_player_ids=own_player_ids, now=ts
-                )
+                if _pre_cata_ingested:
+                    cata_reports = _pre_cata_reports
+                else:
+                    cata_reports = fetch_and_ingest_catapult_reports(
+                        page, db, server, own_player_ids=own_player_ids, now=ts
+                    )
                 if cata_reports:
                     print(
                         f"dead_farm: catapult reports ingested={len(cata_reports)} "

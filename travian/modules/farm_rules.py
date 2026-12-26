@@ -375,16 +375,27 @@ def grace_status(slot: dict, grace: dict | None, now: float) -> str:
     """"none", "waiting" (old swords are ignored), or "landed" (a new report exists)."""
     if not grace:
         return "none"
-    if grace.get("pending"):
-        # Opened, but its own send has not gone out yet.
-        return "waiting" if now - float(grace.get("sent_at") or 0) <= GRACE_MAX_SECONDS else "none"
-    arrive = unix_time(grace.get("arrive"))
+    report_at = unix_time(slot.get("raid_at"))
     sent_at = float(grace.get("sent_at") or 0)
+    arrive = unix_time(grace.get("arrive"))
     if arrive is None:
         arrive = sent_at
+    if (
+        report_at is not None
+        and slot_color(slot) in ("red", "yellow")
+        and report_at > sent_at + GRACE_SLACK_SECONDS
+        and (grace.get("pending") or report_at < arrive - GRACE_SLACK_SECONDS)
+    ):
+        # A red/yellow report landed well after clearing/reopening departed (e.g. an
+        # earlier in-flight wave hitting respawned animals like 159|140 at 17:22:42).
+        # Stop ignoring it so the send lane closes the row immediately and the check
+        # lane can re-clear instead of waiting up to hours for follow-up arrival.
+        return "none"
+    if grace.get("pending"):
+        # Opened, but its own send has not gone out yet.
+        return "waiting" if now - sent_at <= GRACE_MAX_SECONDS else "none"
     if now > arrive + GRACE_MAX_SECONDS:
         return "none"
-    report_at = unix_time(slot.get("raid_at"))
     if report_at is not None and report_at >= arrive - GRACE_SLACK_SECONDS:
         if report_at > arrive + GRACE_LANDING_WINDOW:
             return "none"
@@ -853,7 +864,7 @@ def oasis_bad_sword_keys(
                 continue
             key = row_key(slot)
             grace = grace_map.get(key)
-            if isinstance(grace, dict) and (grace.get("pending") or grace_status(slot, grace, now) == "waiting"):
+            if isinstance(grace, dict) and grace_status(slot, grace, now) == "waiting":
                 continue
             held.add(key)
     return held

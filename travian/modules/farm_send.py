@@ -462,7 +462,7 @@ def _close_bad_sword_oasis_rows(
         if col not in ("red", "yellow"):
             continue
         grace = grace_map.get(key)
-        if isinstance(grace, dict) and (grace.get("pending") or grace_status(slot, grace, check_now) == "waiting"):
+        if isinstance(grace, dict) and grace_status(slot, grace, check_now) == "waiting":
             continue
         name = farm_list.get("name") or list_id
         wave = outbound_clearing_wave(state, key, check_now)

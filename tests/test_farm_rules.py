@@ -140,9 +140,10 @@ class OasisRows(unittest.TestCase):
         old = slot(icon="3", raid_at=sent - 600)
         rules.start_grace(state, old, sent, sent + 1800)
         self.assertEqual(rules.oasis_row_action(old, state, sent + 60), "grace")
-        # An earlier raid landing before the follow-up wave is still ignored.
+        # A red raid landing well after clearing/follow-up departed (e.g. 159|140 at 17:22:42)
+        # fought the post-clear oasis and proved animals are present; break grace so it closes/clears.
         early = slot(icon="3", raid_at=sent + 900)
-        self.assertEqual(rules.oasis_row_action(early, state, sent + 1000), "grace")
+        self.assertEqual(rules.oasis_row_action(early, state, sent + 1000), "clear")
         landed_red = slot(icon="3", raid_at=sent + 1800)
         self.assertEqual(rules.oasis_row_action(landed_red, state, sent + 1900), "close_red")
         landed_green = slot(icon="1", raid_at=sent + 1800)
