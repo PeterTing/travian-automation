@@ -3085,10 +3085,19 @@ def run_dead_farm_cycle(
                         live_sword_by_tvid[tvid] = colour
                         live_sword_active[tvid] = is_act
                         live_sword_at[tvid] = at
+        from travian.modules.observation_scout import observation_restarted_at as _sw_restarted_at
         for t in all_targets:
             tvid = int(t["village_id"])
-            latest = (raid_summary.get(tvid) or {}).get("latest_sword")
+            _sw_restart = _sw_restarted_at(t)
+            _sw_item = raid_summary.get(tvid) or {}
+            latest = _sw_item.get("latest_sword")
             colour = live_sword_by_tvid.get(tvid)
+            if _sw_restart > 0:
+                if colour is not None and live_sword_at.get(tvid, -1.0) <= _sw_restart:
+                    colour = None
+                _sw_hist_at = _sw_item.get("last_raid_at")
+                if _sw_hist_at is None or float(_sw_hist_at) <= _sw_restart:
+                    latest = None
             if colour == "green":
                 # The live lastRaid is newer than anything in raid_history: a later green raid
                 # means the earlier red/yellow report no longer describes the target.
@@ -3276,6 +3285,7 @@ def run_dead_farm_cycle(
                 continue
             item = raid_summary.get(tvid) or {}
             reason = str(t.get("fail_reason") or "")
+            restarted_at = 0.0
             if reason.startswith("observation_restarted:"):
                 from travian.modules.observation_scout import observation_restarted_at
 
@@ -3298,17 +3308,24 @@ def run_dead_farm_cycle(
                 last_at = item.get("last_raid_at")
                 if until is None or last_at is None or float(last_at) <= until:
                     continue
-            live_zero = live_zero_booty.get(tvid)
-            by_history = int(item.get("trailing_green_zero") or 0) >= ZERO_HAUL_LOCK_RAIDS
-            # Safety net: the slot's in-game totalBooty counts every raid on that row. A row with
-            # >= ZERO_HAUL_LOCK_RAIDS raids and 0 total booty whose latest raid was green is
-            # cranny-protected even when report history lagged or never got ingested
-            # (live v=18256 auto-dead-probe 6|-20: 15 raids, 0 booty, still active).
-            by_live = live_zero is not None
+            if restarted_at > 0:
+                zero_streak = db.trailing_green_zero_since(server, tvid, restarted_at)
+                live_zero = None
+                by_history = zero_streak >= ZERO_HAUL_LOCK_RAIDS
+                by_live = False
+            else:
+                zero_streak = int(item.get("trailing_green_zero") or 0)
+                live_zero = live_zero_booty.get(tvid)
+                by_history = zero_streak >= ZERO_HAUL_LOCK_RAIDS
+                # Safety net: the slot's in-game totalBooty counts every raid on that row. A row with
+                # >= ZERO_HAUL_LOCK_RAIDS raids and 0 total booty whose latest raid was green is
+                # cranny-protected even when report history lagged or never got ingested
+                # (live v=18256 auto-dead-probe 6|-20: 15 raids, 0 booty, still active).
+                by_live = live_zero is not None
             if by_history or by_live:
                 zero_haul_locked.add(tvid)
                 zero_notes.append(
-                    f"{t['x']}|{t['y']}:{item.get('trailing_green_zero') or 0}"
+                    f"{t['x']}|{t['y']}:{zero_streak}"
                     + (f"/tb{live_zero}" if by_live else "")
                 )
                 db.update_target(
@@ -4786,16 +4803,19 @@ def run_dead_farm_cycle(
 
             _cata_def_scout_at = db.latest_defense_scout_times(server)
             _cata_pop_drops = db.population_drops_since(server, _cata_def_scout_at)
+            _cata_ever_hauled = db.villages_with_positive_wci_haul(server)
             _cata_targets = db.list_targets(server)
             # Observation targets whose residence/palace/CC are gone may have their wall demolished
             # (Peter 2026-12-23: 判斷是不是要拆行宮/城牆). Only rows marked observation_wall_target.
-            # Attach defense-scout freshness and post-scout population drops so stale intel never launches.
+            # Attach defense-scout freshness, post-scout pop drops, and prior WCI haul so stale or
+            # cranny-blocked targets never launch catapults.
             _cata_targets = [
                 dict(
                     _t,
                     _allow_wall=(str(_t.get("fail_reason") or "") == "observation_wall_target"),
                     _defense_scout_at=_cata_def_scout_at.get(int(_t["village_id"])),
                     _pop_drop=_cata_pop_drops.get(int(_t["village_id"])),
+                    _ever_hauled=(int(_t["village_id"]) in _cata_ever_hauled),
                 )
                 for _t in _cata_targets
             ]
@@ -4831,17 +4851,22 @@ def run_dead_farm_cycle(
                 now=ts,
                 max_intel_age_hours=cata_max_intel_age,
                 require_fresh_intel=True,
+                require_cranny_intel=True,
             )
             # Re-queue non-busy eligible targets whose defense intel is missing, stale, or saw a pop drop
-            # so they get a fresh defense scout before the next catapult cycle rather than stalling forever.
+            # (or whose cranny/resource intel is still missing) before the next catapult cycle.
             from travian.modules.dead_farm_catapult import (
                 ELIGIBLE_CATAPULT_STATES as _CATA_STATES,
+                cranny_intel_block_reason as _cata_cranny_block,
                 defense_intel_block_reason as _cata_intel_block,
                 is_alliance_catapult_allowed as _cata_allow_fn,
                 select_target_building as _cata_sel_bldg,
             )
             from travian.modules.dead_farm_map import toroidal_distance as _cata_tdist
-            from travian.modules.dead_farm_scout import STATE_SCOUT_DEF_QUEUED as _CATA_DEF_Q
+            from travian.modules.dead_farm_scout import (
+                STATE_SCOUT_DEF_QUEUED as _CATA_DEF_Q,
+                STATE_SCOUT_RES_QUEUED as _CATA_RES_Q,
+            )
             _elig_v_all = [
                 v for v in cata_village_supplies
                 if int((v.available_troops or {}).get("t8", 0) or 0) >= 4
@@ -4873,19 +4898,31 @@ def run_dead_farm_cycle(
                     continue
                 if _elig_v_all and min(_cata_tdist(v.x, v.y, int(_ct["x"]), int(_ct["y"]), map_radius=map_radius) for v in _elig_v_all) > float(cata_max_dist):
                     continue
-                _blk_q = _cata_intel_block(_ct, now=ts, max_intel_age_hours=cata_max_intel_age, require_fresh_intel=True)
-                if not _blk_q:
+                _cblk_q = _cata_cranny_block(_ct, require_cranny_intel=True)
+                if _cblk_q == "cranny_gt_warehouse":
                     continue
-                if not cata_dry_run:
-                    db.update_target(
-                        server,
-                        _vid_q,
-                        state=_CATA_DEF_Q,
-                        fail_reason="",
-                        next_scout_after=None,
-                        updated_at=ts,
-                    )
-                _stale_requeued.append(f"{_ct['x']}|{_ct['y']}:{_blk_q}")
+                _blk_q = _cata_intel_block(_ct, now=ts, max_intel_age_hours=cata_max_intel_age, require_fresh_intel=True)
+                if _blk_q:
+                    if not cata_dry_run:
+                        db.update_target(
+                            server,
+                            _vid_q,
+                            state=_CATA_DEF_Q,
+                            fail_reason="",
+                            next_scout_after=None,
+                            updated_at=ts,
+                        )
+                    _stale_requeued.append(f"{_ct['x']}|{_ct['y']}:{_blk_q}")
+                elif _cblk_q == "missing_cranny_intel":
+                    if not cata_dry_run:
+                        db.update_target(
+                            server,
+                            _vid_q,
+                            state=_CATA_RES_Q,
+                            next_scout_after=None,
+                            updated_at=ts,
+                        )
+                    _stale_requeued.append(f"{_ct['x']}|{_ct['y']}:{_cblk_q}")
             if _stale_requeued:
                 print(f"dead_farm: catapult intel stale -> queued defense rescout={_stale_requeued}", flush=True)
             if not cata_plans:

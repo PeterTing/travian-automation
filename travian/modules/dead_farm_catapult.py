@@ -61,9 +61,10 @@ BUILDING_LABELS: dict[str, tuple[str, ...]] = {
     "wall": ("城牆", "城墙", "Wall", "Palisade", "Earth Wall", "Makeshift Wall", "Stone Wall"),
 }
 
+# Never launch catapults during STATE_SCOUT_RES_QUEUED: wait until the resource/cranny
+# scout returns so cranny > warehouse targets remain untouched (Peter 2026-12-23).
 ELIGIBLE_CATAPULT_STATES: frozenset[str] = frozenset({
     STATE_SCOUTED_READY,
-    STATE_SCOUT_RES_QUEUED,
     STATE_ACTIVE,
 })
 
@@ -102,6 +103,36 @@ def defense_intel_block_reason(
     age_h = (float(now) - def_ts) / 3600.0
     if age_h > float(max_intel_age_hours):
         return f"stale_defense_scout:{age_h:.1f}h>{float(max_intel_age_hours):.1f}h"
+    return None
+
+
+def cranny_intel_block_reason(
+    target: dict,
+    *,
+    require_cranny_intel: bool = False,
+) -> str | None:
+    """Return a short block reason if cranny capacity rules forbid/defer demolition.
+
+    Always blocks when scouted cranny capacity exceeds the warehouse lower bound with no
+    prior wood/clay/iron haul. When require_cranny_intel=True (production launches), also
+    defers demolition while resource/cranny intel is missing so we never demolish before
+    learning whether cranny > warehouse.
+    """
+    import json
+    from travian.modules.observation_scout import cranny_exceeds_warehouse
+
+    raw = target.get("resources_json")
+    res = None
+    if raw:
+        try:
+            res = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        except (TypeError, ValueError):
+            res = None
+    if res and res.get("cranny") is not None:
+        skip, _ = cranny_exceeds_warehouse(res, ever_hauled=bool(target.get("_ever_hauled")))
+        return "cranny_gt_warehouse" if skip else None
+    if require_cranny_intel:
+        return "missing_cranny_intel"
     return None
 
 # Prefer non-oasis-clearing units for catapult escort first; t4 last (often oasis-shared)
@@ -410,6 +441,7 @@ def plan_catapult_demolitions(
     now: float | None = None,
     max_intel_age_hours: float | None = DEFAULT_MAX_DEFENSE_INTEL_AGE_HOURS,
     require_fresh_intel: bool = False,
+    require_cranny_intel: bool = False,
 ) -> list[CatapultPlan]:
     """Select verified defender-free dead farms needing Residence/Palace/CC demolition."""
     limit = max(0, int(max_per_cycle))
@@ -470,6 +502,8 @@ def plan_catapult_demolitions(
         if binfo is None:
             continue
         if vid in (busy_wall if binfo[0] == "wall" else busy):
+            continue
+        if cranny_intel_block_reason(t, require_cranny_intel=require_cranny_intel):
             continue
         if defense_intel_block_reason(
             t,

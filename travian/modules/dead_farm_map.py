@@ -1334,6 +1334,58 @@ class DeadFarmStore:
                 item["confirmed_green_haul"] = True
         return out
 
+    def trailing_green_zero_since(
+        self,
+        server: str,
+        village_id: int,
+        since_ts: float,
+    ) -> int:
+        """Count trailing consecutive green zero-haul raids strictly after since_ts.
+
+        Uses the same whole-second game-time deduplication as raid_history_summary so
+        duplicate rows from multiple farm lists never inflate the streak.
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT sword_color, haul_total, raided_at, carry_capacity
+                FROM raid_history
+                WHERE server = ? AND village_id = ? AND raided_at > ?
+                ORDER BY raided_at ASC, id ASC
+                """,
+                (server, int(village_id), float(since_ts)),
+            ).fetchall()
+        seen_game_raids: set[tuple] = set()
+        streak = 0
+        for r in rows:
+            sword = str(r["sword_color"] or "").lower()
+            raided_at = float(r["raided_at"] or 0)
+            haul_total = int(r["haul_total"] or 0)
+            carry = int(r["carry_capacity"] or 0)
+            if raided_at == int(raided_at):
+                sig = (raided_at, sword, haul_total, carry)
+                if sig in seen_game_raids:
+                    continue
+                seen_game_raids.add(sig)
+            if sword == "green" and haul_total == 0 and carry > 0:
+                streak += 1
+            else:
+                streak = 0
+        return streak
+
+    def villages_with_positive_wci_haul(self, server: str) -> set[int]:
+        """Return village_ids with any recorded wood/clay/iron loot (excluding crop-only)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT village_id
+                FROM raid_history
+                WHERE server = ? AND (haul_wood + haul_clay + haul_iron) > 0
+                """,
+                (server,),
+            ).fetchall()
+        return {int(r[0]) for r in rows}
+
     def get_raid_metrics(
         self,
         server: str,

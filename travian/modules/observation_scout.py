@@ -271,13 +271,17 @@ def run_observation_scouts(db, server: str, lists: list[dict], slots: list[dict]
             return True
 
         # Decide once a resource scout newer than the last decision exists.
+        # A target locked for zero_haul_cranny or a raid sword loss must wait for a fresh
+        # scout after its cooldown (apply_scout_report clears zero_haul_cranny on fresh intel);
+        # treating its stale pre-lockout res_at as a fresh decision caused observation ping-pong.
+        skip_stale_decision = reason.startswith(("zero_haul_cranny", "raid_red_sword", "raid_yellow_sword"))
         decided_at = 0.0
         if reason.startswith(OBS_PREFIX) and ":" in reason:
             try:
                 decided_at = float(reason.rsplit(":", 1)[1])
             except ValueError:
                 decided_at = 0.0
-        if res_at > 0 and res_at > decided_at:
+        if not skip_stale_decision and res_at > 0 and res_at > decided_at:
             res = _resources(t)
             protected = _is_protected_alliance(t) or _is_protected_alliance(snap)
             skip, detail = cranny_exceeds_warehouse(res, ever_hauled=hauled)
