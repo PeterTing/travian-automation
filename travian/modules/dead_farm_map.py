@@ -1751,6 +1751,51 @@ class DeadFarmStore:
                 out[int(r["village_id"])] = float(r["ts"])
         return out
 
+    def latest_defense_scout_status(
+        self,
+        server: str,
+        village_ids: list[int] | set[int] | None = None,
+    ) -> dict[int, tuple[float, int | None]]:
+        """Return {village_id: (epoch_ts, has_defenders)} for the newest defense/building scout report."""
+        base_filter = (
+            "AND (scout_type IN ('defense', 'both') "
+            "OR wall_level IS NOT NULL "
+            "OR residence_level IS NOT NULL "
+            "OR palace_level IS NOT NULL "
+            "OR command_center_level IS NOT NULL) "
+        )
+        if village_ids is not None:
+            ids = sorted({int(v) for v in village_ids})
+            if not ids:
+                return {}
+            placeholders = ",".join("?" for _ in ids)
+            sql = (
+                "SELECT village_id, COALESCE(reported_at, created_at) AS ts, has_defenders, id "
+                "FROM scout_reports "
+                f"WHERE server = ? AND village_id IN ({placeholders}) "
+                + base_filter
+                + "ORDER BY village_id ASC, COALESCE(reported_at, created_at) DESC, id DESC"
+            )
+            params: tuple = (server, *ids)
+        else:
+            sql = (
+                "SELECT village_id, COALESCE(reported_at, created_at) AS ts, has_defenders, id "
+                "FROM scout_reports "
+                "WHERE server = ? "
+                + base_filter
+                + "ORDER BY village_id ASC, COALESCE(reported_at, created_at) DESC, id DESC"
+            )
+            params = (server,)
+        out: dict[int, tuple[float, int | None]] = {}
+        with self._connect() as conn:
+            for r in conn.execute(sql, params):
+                vid = int(r["village_id"])
+                if vid in out or r["ts"] is None:
+                    continue
+                hd = r["has_defenders"]
+                out[vid] = (float(r["ts"]), None if hd is None else int(hd))
+        return out
+
     def population_drops_since(
         self,
         server: str,

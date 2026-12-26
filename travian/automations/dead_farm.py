@@ -2768,12 +2768,128 @@ def run_dead_farm_cycle(
     except Exception as _obs_exc:
         print(f"dead_farm: observation scout skipped {type(_obs_exc).__name__}: {_obs_exc}", flush=True)
 
+    # Waiting-list rows (auto-dead-waiting) must also be scouted so queued rows never stall forever.
+    # Rows moved into auto-dead-waiting by farm_disposition without a dead_farm_targets record are
+    # enrolled when they are unlocked, non-ASI, non-excluded, and not actively growing population.
+    waiting_coords: set[tuple[int, int]] = set()
+    try:
+        from travian.modules.dead_farm_map import DeadFarmCandidate as _WaitCand
+        from travian.modules.dead_farm_planner import is_target_excluded as _wait_is_excl
+        from travian.modules.dead_farm_scout import STATE_SCOUT_DEF_QUEUED as _WAIT_DEF_Q
+
+        _wait_names = {str(pending_list_name or "").strip().lower(), "auto-dead-waiting"}
+        _wait_lids = {
+            int(fl["id"])
+            for fl in (live_farm_lists or [])
+            if fl.get("id") is not None and str(fl.get("name") or "").strip().lower() in _wait_names
+        }
+        _wait_rows = [
+            sl for sl in (live_slots or [])
+            if sl.get("list_id") is not None
+            and int(sl["list_id"]) in _wait_lids
+            and sl.get("x") is not None
+            and sl.get("y") is not None
+        ]
+        if _wait_rows:
+            _wait_snaps: dict[tuple[int, int], dict[str, Any]] = {}
+            _wait_growing: set[tuple[int, int]] = set()
+            with db._connect() as _wconn:
+                _w_dates = [
+                    r[0] for r in _wconn.execute(
+                        "SELECT DISTINCT snapshot_date FROM village_snapshots WHERE server = ? "
+                        "ORDER BY snapshot_date DESC LIMIT 5",
+                        (server,),
+                    ).fetchall()
+                ]
+                if _w_dates:
+                    _w_ld = _w_dates[0]
+                    for _sr in _wconn.execute(
+                        "SELECT village_id, x, y, tribe_id, village_name, player_id, player_name, "
+                        "alliance_id, alliance_name, population "
+                        "FROM village_snapshots WHERE server = ? AND snapshot_date = ?",
+                        (server, _w_ld),
+                    ):
+                        _wait_snaps[(int(_sr["x"]), int(_sr["y"]))] = dict(_sr)
+                    _w_xy_list = sorted({(int(sl["x"]), int(sl["y"])) for sl in _wait_rows})
+                    for _wx, _wy in _w_xy_list:
+                        _pvals = [
+                            int(r[0] or 0) for r in _wconn.execute(
+                                "SELECT population FROM village_snapshots "
+                                "WHERE server = ? AND x = ? AND y = ? "
+                                "ORDER BY snapshot_date DESC LIMIT 3",
+                                (server, _wx, _wy),
+                            ).fetchall()
+                        ]
+                        if len(_pvals) >= 2 and _pvals[0] > _pvals[-1]:
+                            _wait_growing.add((_wx, _wy))
+            _w_enrolled: list[str] = []
+            _w_skipped_growing: list[str] = []
+            for _sl in _wait_rows:
+                _xy = (int(_sl["x"]), int(_sl["y"]))
+                _snap = _wait_snaps.get(_xy)
+                if not _snap:
+                    continue
+                _aid = _snap.get("alliance_id")
+                _pid = _snap.get("player_id")
+                _aname = str(_snap.get("alliance_name") or "").strip().upper()
+                if (
+                    (_aid is not None and int(_aid) in own_alliance_ids)
+                    or (_pid is not None and int(_pid) in own_player_ids)
+                    or _aname == "ASI"
+                ):
+                    continue
+                if (_pid is not None and int(_pid) in _scout_locked_pids) or _xy in _scout_locked_xy:
+                    continue
+                if _wait_is_excl(_snap, excl_alliances, excl_players):
+                    continue
+                _tvid = int(_snap["village_id"])
+                _existing = db.get_target(server, _tvid)
+                if _existing is None:
+                    if _xy in _wait_growing:
+                        _w_skipped_growing.append(f"{_xy[0]}|{_xy[1]}")
+                        continue
+                    _cand = _WaitCand(
+                        village_id=_tvid,
+                        x=_xy[0],
+                        y=_xy[1],
+                        tribe_id=int(_snap.get("tribe_id") or 1),
+                        village_name=str(_snap.get("village_name") or ""),
+                        player_id=int(_pid) if _pid is not None else None,
+                        player_name=str(_snap.get("player_name") or ""),
+                        alliance_id=int(_aid) if _aid is not None else None,
+                        alliance_name=str(_snap.get("alliance_name") or ""),
+                        population=int(_snap.get("population") or 0),
+                        inactive_days=inactive_days,
+                        distance=float(_sl.get("distance") or 0.0),
+                    )
+                    db.upsert_candidate(server, _cand, pending_list_name=pending_list_name, now=ts)
+                    db.update_target(
+                        server,
+                        _tvid,
+                        state=_WAIT_DEF_Q,
+                        farm_list_name=pending_list_name,
+                        fail_reason="",
+                        next_scout_after=None,
+                        slot_active=0,
+                        updated_at=ts,
+                    )
+                    _w_enrolled.append(f"{_xy[0]}|{_xy[1]}")
+                waiting_coords.add(_xy)
+            if _w_enrolled or _w_skipped_growing:
+                print(
+                    f"dead_farm: waiting scout enrollment enrolled={_w_enrolled} "
+                    f"skipped_growing={_w_skipped_growing} total_waiting_coords={len(waiting_coords)}",
+                    flush=True,
+                )
+    except Exception as _wc_exc:
+        print(f"dead_farm: waiting scout enrollment skipped {type(_wc_exc).__name__}: {_wc_exc}", flush=True)
+
     scout_actions = plan_next_scouts(
         db,
         server,
         now=ts,
         limit=40,
-        excluded_coords=all_existing_coords - manual_sword_coords - observation_coords,
+        excluded_coords=all_existing_coords - manual_sword_coords - observation_coords - waiting_coords,
         excluded_alliances=excl_alliances,
         excluded_players=excl_players,
         locked_player_ids=_scout_locked_pids,
@@ -3086,12 +3202,19 @@ def run_dead_farm_cycle(
                         live_sword_active[tvid] = is_act
                         live_sword_at[tvid] = at
         from travian.modules.observation_scout import observation_restarted_at as _sw_restarted_at
+        _def_status_by_tvid = db.latest_defense_scout_status(server)
+        _obs_clean_released: set[int] = set()
         for t in all_targets:
             tvid = int(t["village_id"])
             _sw_restart = _sw_restarted_at(t)
             _sw_item = raid_summary.get(tvid) or {}
             latest = _sw_item.get("latest_sword")
             colour = live_sword_by_tvid.get(tvid)
+            _sw_raid_at = -1.0
+            if colour in {"red", "yellow"}:
+                _sw_raid_at = float(live_sword_at.get(tvid, -1.0))
+            elif latest in {"red", "yellow"}:
+                _sw_raid_at = float(_sw_item.get("last_raid_at") or -1.0)
             if _sw_restart > 0:
                 if colour is not None and live_sword_at.get(tvid, -1.0) <= _sw_restart:
                     colour = None
@@ -3106,6 +3229,16 @@ def run_dead_farm_cycle(
                 colour = latest
             if colour is None:
                 continue
+            # An observation target whose newest defense scout strictly post-dates the red/yellow
+            # raid and proved has_defenders == 0 lost troops to passive wall/residence defense (or
+            # troops that are now gone). Do not keep re-locking it as raid_red/yellow_sword so
+            # observation_scout can finish catapulting or restart it once demolished.
+            _xy_t = (int(t["x"]), int(t["y"]))
+            if _xy_t in observation_coords and _sw_raid_at > 0.0:
+                _d_ts, _d_has_def = _def_status_by_tvid.get(tvid, (0.0, None))
+                if _d_has_def == 0 and _d_ts > _sw_raid_at:
+                    _obs_clean_released.add(tvid)
+                    continue
             sword_locked[tvid] = colour
             reason = f"raid_{colour}_sword"
             if (
@@ -3135,13 +3268,14 @@ def run_dead_farm_cycle(
                 continue
             live_c = live_sword_by_tvid.get(tvid)
             latest = (raid_summary.get(tvid) or {}).get("latest_sword")
-            if live_c == "green" or (live_c is None and latest == "green"):
+            if live_c == "green" or (live_c is None and latest == "green") or tvid in _obs_clean_released:
                 db.update_target(
                     server,
                     tvid,
                     state="scouted_ready",
                     fail_reason=None,
                     has_defenders=0,
+                    next_scout_after=None if tvid in _obs_clean_released else t.get("next_scout_after"),
                     updated_at=ts,
                 )
                 released.append(f"{t['x']}|{t['y']}")

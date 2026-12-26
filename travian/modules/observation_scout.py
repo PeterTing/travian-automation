@@ -274,14 +274,28 @@ def run_observation_scouts(db, server: str, lists: list[dict], slots: list[dict]
         # A target locked for zero_haul_cranny or a raid sword loss must wait for a fresh
         # scout after its cooldown (apply_scout_report clears zero_haul_cranny on fresh intel);
         # treating its stale pre-lockout res_at as a fresh decision caused observation ping-pong.
-        skip_stale_decision = reason.startswith(("zero_haul_cranny", "raid_red_sword", "raid_yellow_sword"))
+        is_zero_haul_lock = reason.startswith("zero_haul_cranny")
         decided_at = 0.0
         if reason.startswith(OBS_PREFIX) and ":" in reason:
             try:
                 decided_at = float(reason.rsplit(":", 1)[1])
             except ValueError:
                 decided_at = 0.0
-        if not skip_stale_decision and res_at > 0 and res_at > decided_at:
+        # For zero_haul_cranny, still classify cranny>warehouse or demolish standing defense/wall
+        # once resource intel exists; only skip restarting already-demolished zero-haul targets so
+        # stale resource reports cannot cause observation ping-pong.
+        _allow_decision = (
+            not reason.startswith(("raid_red_sword", "raid_yellow_sword"))
+            and res_at > 0
+            and res_at > decided_at
+            and (
+                not is_zero_haul_lock
+                or cranny_exceeds_warehouse(_resources(t), ever_hauled=hauled)[0]
+                or _defense_left(t) > 0
+                or _wall_left(t) > 0
+            )
+        )
+        if _allow_decision:
             res = _resources(t)
             protected = _is_protected_alliance(t) or _is_protected_alliance(snap)
             skip, detail = cranny_exceeds_warehouse(res, ever_hauled=hauled)
@@ -349,6 +363,30 @@ def run_observation_scouts(db, server: str, lists: list[dict], slots: list[dict]
             continue
         if state == "scouted_ready" and not reason and _defense_left(t) > 0:
             continue  # catapult pending
+
+        # Unblock zero_haul_cranny observation targets that still have standing residence/wall
+        # but have NEVER been resource-scouted: without resource/cranny intel neither cranny
+        # classification nor catapult demolition can run.
+        if (
+            state == "scout_failed_inactive"
+            and is_zero_haul_lock
+            and res_at <= 0
+            and t.get("has_defenders") == 0
+            and has_complete_defense_intel(t)
+            and (_defense_left(t) > 0 or _wall_left(t) > 0)
+            and (_is_protected_alliance(t) or _is_protected_alliance(snap)) != "KOALA"
+        ):
+            db.update_target(
+                server,
+                vid,
+                state="scout_res_queued",
+                fail_reason=reason,
+                next_scout_after=None,
+                slot_active=0,
+                updated_at=ts,
+            )
+            out["queued"].append(f"{xy[0]}|{xy[1]}:need_res_intel_for_demolition")
+            continue
 
         # Periodic rescout.
         last = float(t.get("last_scout_at") or 0.0)
