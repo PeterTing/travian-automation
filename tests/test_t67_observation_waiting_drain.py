@@ -183,7 +183,7 @@ class ObservationAndWaitingDrainTests(unittest.TestCase):
         self.assertEqual([(a.x, a.y, a.mode) for a in acts], [(-69, 62, "defense")])
 
     def test_dead_farm_source_includes_waiting_subtract_and_clean_def_scout_release(self):
-        src = Path("/workspace/t54-travian-automation/travian/automations/dead_farm.py").read_text(encoding="utf-8")
+        src = (Path(__file__).resolve().parents[1] / "travian" / "automations" / "dead_farm.py").read_text(encoding="utf-8")
         self.assertIn(
             "excluded_coords=all_existing_coords - manual_sword_coords - observation_coords - waiting_coords,",
             src,
