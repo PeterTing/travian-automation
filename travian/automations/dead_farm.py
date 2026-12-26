@@ -2788,6 +2788,50 @@ def run_dead_farm_cycle(
                 f"observation_targets={len(observation_coords)}",
                 flush=True,
             )
+        _obs_urgent = {
+            k: v for k, v in (_obs.get("decisions") or {}).items()
+            if isinstance(v, str) and v.startswith(("leave:cranny=", "restart:"))
+        }
+        if _obs_urgent and page is not None and not effective_dry_run and live_farm_lists and live_slots:
+            try:
+                from travian.modules.farm_disposition import run_disposition as _obs_run_disp
+                from travian.modules.farm_rules import classify_list as _obs_classify_list
+                _obs_by_lid: dict[str, list[dict]] = {}
+                for _osl in live_slots:
+                    if _osl.get("list_id") is not None:
+                        _obs_by_lid.setdefault(str(_osl["list_id"]), []).append(_osl)
+                _obs_kinds = {lid: _obs_classify_list(rows)[0] for lid, rows in _obs_by_lid.items()}
+                _obs_rules = (((config.get("automations") or {}).get("farm_list") or {}).get("rules") or {})
+                _obs_disp = _obs_run_disp(
+                    page, live_slots, live_farm_lists, _obs_kinds, _obs_rules,
+                    now=time.time(), min_interval=0.0,
+                )
+                print(
+                    f"dead_farm: observation immediate disposition trigger={_obs_urgent} "
+                    f"moved={_obs_disp.get('moved')} deleted={_obs_disp.get('deleted')} "
+                    f"errors={_obs_disp.get('errors', [])[:4]}",
+                    flush=True,
+                )
+                if _obs_disp.get("moved") or _obs_disp.get("deleted") or _obs_disp.get("deactivated"):
+                    _post_obs = load_live_dead_farm_context(
+                        page, config, db, server, managed_list_names=managed_names
+                    )
+                    live_farm_lists = _post_obs.get("farm_lists") or live_farm_lists
+                    live_slots = _post_obs.get("slots") or live_slots
+                    _post_obs_lids = {
+                        int(fl["id"]) for fl in (live_farm_lists or [])
+                        if fl.get("id") is not None and str(fl.get("name") or "").strip() == "觀察"
+                    }
+                    observation_coords = {
+                        (int(sl["x"]), int(sl["y"])) for sl in (live_slots or [])
+                        if sl.get("list_id") is not None and int(sl["list_id"]) in _post_obs_lids
+                        and sl.get("x") is not None and sl.get("y") is not None
+                    }
+            except Exception as _obs_disp_exc:
+                print(
+                    f"dead_farm: observation immediate disposition failed {type(_obs_disp_exc).__name__}: {_obs_disp_exc}",
+                    flush=True,
+                )
     except Exception as _obs_exc:
         print(f"dead_farm: observation scout skipped {type(_obs_exc).__name__}: {_obs_exc}", flush=True)
 

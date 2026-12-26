@@ -157,7 +157,7 @@ def load_context(db_path: Path | str, server: str, own_village_ids=()) -> dict[s
     server = server.rstrip("/")
     ctx: dict[str, Any] = {
         "owners": {}, "locked": set(), "targets": {}, "koala_pids": set(),
-        "own_aids": set(), "own_pids": set(), "cata_inflight": set(), "zero_streak": {},
+        "own_aids": set(), "own_pids": set(), "cata_inflight": set(), "zero_streak": {}, "ever_hauled": set(),
     }
     try:
         ctx["owners"] = effective_owners(db_path, server)
@@ -182,7 +182,7 @@ def load_context(db_path: Path | str, server: str, own_village_ids=()) -> dict[s
         try:
             for r in conn.execute(
                 "SELECT village_id, state, fail_reason, has_defenders, wall_level, residence_level, palace_level, "
-                "command_center_level, last_scout_at FROM dead_farm_targets WHERE server = ?",
+                "command_center_level, resources_json, last_scout_at FROM dead_farm_targets WHERE server = ?",
                 (server,),
             ):
                 ctx["targets"][int(r["village_id"])] = dict(r)
@@ -197,6 +197,16 @@ def load_context(db_path: Path | str, server: str, own_village_ids=()) -> dict[s
             ):
                 if r[0] is not None:
                     ctx["cata_inflight"].add(int(r[0]))
+        except sqlite3.Error:
+            pass
+        try:
+            for r in conn.execute(
+                "SELECT DISTINCT village_id FROM raid_history WHERE server = ? "
+                "AND (haul_wood + haul_clay + haul_iron) > 0",
+                (server,),
+            ):
+                if r[0] is not None:
+                    ctx["ever_hauled"].add(int(r[0]))
         except sqlite3.Error:
             pass
     for vid, o in ctx["owners"].items():
@@ -229,6 +239,24 @@ def _target_for_slot(ctx: dict, slot: dict) -> dict | None:
     if tgt is None and slot.get("x") is not None and slot.get("y") is not None:
         tgt = ctx.get("targets_by_xy", {}).get((int(slot["x"]), int(slot["y"])))
     return tgt
+
+
+def _is_cranny_exceeded(tgt: dict | None, ctx: dict | None = None) -> tuple[bool, str]:
+    """True when a target is already stamped observation_cranny_gt_warehouse OR its
+    stored resource scout proves cranny > warehouse_lower_bound without prior W/C/I haul."""
+    if not tgt:
+        return False, ""
+    from travian.modules.observation_scout import _resources, cranny_exceeds_warehouse, is_cranny_blocked
+
+    if is_cranny_blocked(tgt):
+        return True, f"cranny_blocked fail={str(tgt.get('fail_reason') or '')[:60]}"
+    res = _resources(tgt)
+    if not res or res.get("cranny") is None:
+        return False, ""
+    tvid = _int(tgt.get("village_id"), 0) or 0
+    ever_hauled = tvid in ((ctx or {}).get("ever_hauled") or set())
+    skip, detail = cranny_exceeds_warehouse(res, ever_hauled=ever_hauled)
+    return (True, detail) if skip else (False, "")
 
 
 def _zero_haul(slot: dict, ctx: dict, db_path, server: str) -> bool:
@@ -366,7 +394,7 @@ def classify_rows(
                     _obs_reason.startswith("observation_restart_ready")
                     or (
                         _obs_reason.startswith("zero_haul_cranny")
-                        and not is_cranny_blocked(_obs_tg)
+                        and not _is_cranny_exceeded(_obs_tg, ctx)[0]
                         and is_demolished_zero_defense(_obs_tg)
                     )
                 ):
@@ -442,9 +470,10 @@ def classify_rows(
                 decisions.append({**d, "disposition": "restore", "reason": "observation_scout_restart",
                                   "detail": f"scout decision {str(_tg.get('fail_reason'))[:60]}"})
                 continue
-            if is_cranny_blocked(_tg):
+            _cr_exc, _cr_detail = _is_cranny_exceeded(_tg, ctx)
+            if _cr_exc:
                 decisions.append({**d, "disposition": "move_cranny", "reason": "cranny_gt_warehouse_hold",
-                                  "detail": f"cranny_blocked {str((_tg or {}).get('fail_reason') or '')[:60]}"})
+                                  "detail": _cr_detail})
                 continue
             if (
                 _tg is not None
@@ -478,13 +507,13 @@ def classify_rows(
             and (int(d["source_village_id"]), int(sl["x"]), int(sl["y"])) in obs_coords
         ):
             _obs_key = (int(d["source_village_id"]), int(sl["x"]), int(sl["y"]))
-            if not is_cranny_blocked(_tg) and _obs_key in obs_restart_coords:
+            if not _is_cranny_exceeded(_tg, ctx)[0] and _obs_key in obs_restart_coords:
                 # The observation copy is being restored right now; keep this original row out of
                 # the observation move queue so step #2 never bounces it straight back into 觀察.
                 pass
             else:
                 haul_now = _latest_haul(sl)
-                if is_cranny_blocked(_tg) or not (haul_now is not None and haul_now > 0 and _sword(sl) not in ("red", "yellow")):
+                if _is_cranny_exceeded(_tg, ctx)[0] or not (haul_now is not None and haul_now > 0 and _sword(sl) not in ("red", "yellow")):
                     decisions.append({**d, "disposition": "observation", "reason": "zero_haul_observation",
                                       "detail": "observation copy exists; remove original once running == 0"})
                     continue
@@ -519,9 +548,14 @@ def classify_rows(
             continue
         colour = _sword(sl)
         if kind == "natars":
-            tgt = ctx["targets"].get(tvid) or {}
+            tgt = _target_for_slot(ctx, sl) or {}
             if _zero_haul(slot=sl, ctx=ctx, db_path=db_path, server=server):
-                if not is_cranny_blocked(tgt) and is_demolished_zero_defense(tgt):
+                _cr_exc, _cr_detail = _is_cranny_exceeded(tgt, ctx)
+                if _cr_exc:
+                    decisions.append({**d, "disposition": "move_cranny", "reason": "cranny_gt_warehouse_hold",
+                                      "detail": _cr_detail})
+                    continue
+                if is_demolished_zero_defense(tgt):
                     decisions.append({
                         **d,
                         "disposition": "special",
@@ -949,6 +983,27 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
             if present[0].get("active"):
                 _ensure_off(page, cranny_id, present[0]["slot_id"])
                 mutated = True
+            _mc_tgt = _target_for_slot(ctx, d["slot"])
+            if _mc_tgt is not None:
+                from travian.modules.observation_scout import (
+                    OBS_CRANNY, OBSERVATION_CRANNY_INTERVAL_HOURS, is_cranny_blocked as _mc_is_cb,
+                )
+                if not _mc_is_cb(_mc_tgt):
+                    _ref_ts = float(_mc_tgt.get("last_scout_at") or now)
+                    _mark_reason = f"{OBS_CRANNY}:{_ref_ts:.0f}"
+                    _cd_until = now + float(OBSERVATION_CRANNY_INTERVAL_HOURS) * 3600.0
+                    try:
+                        with _conn(db_path) as conn:
+                            conn.execute(
+                                "UPDATE dead_farm_targets SET state = 'scout_failed_inactive', "
+                                "fail_reason = ?, next_scout_after = MAX(COALESCE(next_scout_after, 0), ?), "
+                                "slot_active = 0, updated_at = ? WHERE server = ? AND village_id = ?",
+                                (_mark_reason, _cd_until, now, server, int(_mc_tgt["village_id"])),
+                            )
+                        _mc_tgt["state"] = "scout_failed_inactive"
+                        _mc_tgt["fail_reason"] = _mark_reason
+                    except sqlite3.Error as exc:
+                        summary["errors"].append(f"cranny_mark_target:{_label(d)}:{exc}"[:200])
             orig = find_slot(cur_slots, d["list_id"], d["slot_id"])
             if orig is None:
                 continue
