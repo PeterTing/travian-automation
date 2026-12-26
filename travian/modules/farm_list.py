@@ -1053,6 +1053,23 @@ def _remember_gap(next_due: dict, key: str, sent_at: float) -> int:
 refused_handled: set[str] = set()
 
 
+def _refresh_clocks_from_store(state: dict) -> None:
+    """Merge send-lane clocks persisted since round start so planning matches live home troops."""
+    try:
+        from travian.store import load as _store_load
+        data = _store_load()
+        current = (((data or {}).get("automations") or {}).get("farm_list") or {}).get("rules") or {}
+    except Exception:
+        return
+    if not isinstance(current, dict):
+        return
+    clocks = merge_clocks(current, state)
+    state["row_sent"] = clocks["row_sent"]
+    state["row_target"] = clocks["row_target"]
+    state["row_sends"] = clocks["row_sends"]
+    state["meta"] = clocks["meta"]
+
+
 def _save_rules(state: dict) -> None:
     """Write the check lane's rules state without undoing what the send lane wrote meanwhile."""
 
@@ -1202,14 +1219,15 @@ def start_due_farm_lists(
     except Exception:
         pass
     lane = LANE if lane is None else lane
-    now = time.time() if now is None else now
+    live_clock = now is None
+    now = time.time() if live_clock else now
     state = normalize_rules(rules)
     prune_rules(state, now)
     refused_handled.clear()
     alerts = Alerts(state, now)
     held: set[str] = set()
     try:
-        result = _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held)
+        result = _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held, live_clock=live_clock)
         result["alert_text"] = alerts.render()
         _save_rules(state)
     except Exception:
@@ -1289,7 +1307,7 @@ def _rewrite_unavailable_oasis_units(page, village_key, oasis_rows, owned) -> in
 
 
 
-def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held) -> dict:
+def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held, *, live_clock: bool = False) -> dict:
     last_sent = {str(key): float(value) for key, value in (last_sent or {}).items()}
 
     def hold(keys) -> None:
@@ -1411,16 +1429,19 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         )
         return measured
 
-    def speed_for(village_id, village_key: str, tribe, home: dict, rows: list) -> tuple[float, int]:
+    def speed_for(village_id, village_key: str, tribe, home: dict, rows: list) -> tuple[float, int, bool]:
         """Artefact factor and Tournament Square level. Anything unread counts as no speed-up."""
         saved = (state.get("speed") or {}).get(village_key) or {}
+        navigated = False
         if now - float(saved.get("ts_at") or 0) > TOURNAMENT_LEVEL_MAX_AGE_SECONDS:
+            navigated = True
             try:
                 level = max([item["level"] for item in list_buildings(page) if item.get("gid") == 14] or [0])
                 remember_speed(state, village_key, now, ts_level=level)
             except Exception as error:
                 print(f"farm tournament square unread village={village_key}: {type(error).__name__}", flush=True)
         if now - float(saved.get("factor_at") or 0) > SPEED_MAX_AGE_SECONDS:
+            navigated = True
             try:
                 measured = probe_speed(village_id, tribe, home, rows)
             except Exception as error:
@@ -1428,7 +1449,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 print(f"farm speed probe failed village={village_key}: {type(error).__name__}", flush=True)
             if measured is not None:
                 remember_speed(state, village_key, now, factor=measured)
-        return speed_inputs(state, village_key, now)
+        factor, level = speed_inputs(state, village_key, now)
+        return factor, level, navigated
 
     def smithy_for(village_id, village_key: str, tribe) -> tuple[dict[str, int], bool]:
         """Cached per-unit Smithy upgrade levels (6-hour TTL). Returns (levels, navigated)."""
@@ -1512,26 +1534,53 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         )
         if not startup and not refused_here and since_plan < PLAN_INTERVAL_SECONDS and not retry_soon:
             return None
-        lane.yield_to_send()
-        learned = learn_village(page, village_id)
+        def _read_home_and_clocks():
+            for _attempt in range(2):
+                lane.yield_to_send()
+                seq_before = getattr(lane, "send_seq", None)
+                _learned = learn_village(page, village_id)
+                _home = _home_troops(page) if _learned.get("player") else {}
+                _plan_now = time.time() if live_clock else now
+                _refresh_clocks_from_store(state)
+                if (
+                    _attempt == 0
+                    and seq_before is not None
+                    and (getattr(lane, "busy", False) or getattr(lane, "send_seq", seq_before) != seq_before)
+                ):
+                    continue
+                return _learned, _home, _plan_now
+            return _learned, _home, _plan_now
+
+        learned, home, plan_now = _read_home_and_clocks()
         if learned.get("player"):
             remember_villages(patrol_state, learned["player"])
         tribe = learned.get("tribe") if learned.get("tribe") in UNITS else tribe_of(village_key)
-        home = _home_troops(page) if learned.get("player") else {}
         if not startup:
-            state["planned_at"][village_key] = now
+            state["planned_at"][village_key] = plan_now
         if not home or tribe is None:
             open_farm_lists(page, fresh=True)
             alerts.every("plan_unread", village_key, f"{village_name(village_key)}：讀不到在家兵力或種族")
             return None
-        factor, level = speed_for(village_id, village_key, tribe, home, rows)
+        factor, level, speed_navigated = speed_for(village_id, village_key, tribe, home, rows)
+        if speed_navigated:
+            # speed_for() navigated away and may have yielded to farm_send (e.g. a 93-row oasis send).
+            # Re-read live home troops and sync persisted send clocks so total = home + inflight stays exact.
+            learned, home, plan_now = _read_home_and_clocks()
+            if learned.get("player"):
+                remember_villages(patrol_state, learned["player"])
+            if not startup:
+                state["planned_at"][village_key] = plan_now
+            if not home:
+                open_farm_lists(page, fresh=True)
+                alerts.every("plan_unread", village_key, f"{village_name(village_key)}：讀不到在家兵力或種族")
+                return None
         open_farm_lists(page, fresh=True)
         inflight = village_inflight_troops(
             all_oasis_rows,
             state,
             village_key,
             tribe,
-            now,
+            plan_now,
             world_speed=world_speed,
             artifact=factor,
             ts_level=level,
@@ -1547,6 +1596,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             owned_now[str(unit)] = max(owned_now.get(str(unit), 0), int(value or 0))
         if _rewrite_unavailable_oasis_units(page, village_key, all_oasis_rows, owned_now):
             lane.yield_to_send()
+            _refresh_clocks_from_store(state)
+            plan_now = time.time() if live_clock else now
         plan = plan_village(
             rows,
             tribe,
@@ -1557,7 +1608,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             open_limit=0 if startup else None,
             inflight=inflight,
             state=state,
-            now=now,
+            now=plan_now,
         )
         if plan.get("unread"):
             alerts.every("plan_unread", village_key, f"{village_name(village_key)}：有列讀不到兵數或距離，暫不規劃")
@@ -1568,7 +1619,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         if plan.get("close"):
             # Troops were short: no reopening for 20 minutes.
             state.setdefault("reopen_after", {})[village_key] = max(
-                float((state.get("reopen_after") or {}).get(village_key) or 0), now + PLAN_INTERVAL_SECONDS
+                float((state.get("reopen_after") or {}).get(village_key) or 0), plan_now + PLAN_INTERVAL_SECONDS
             )
         last = plan.get("last") or {}
         print(

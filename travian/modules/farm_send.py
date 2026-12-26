@@ -79,6 +79,7 @@ class SendLane:
         self._busy = False
         self._blocked: set[str] = set()
         self.heartbeat = 0.0
+        self.send_seq = 0
         self.running = False
         self.init_done = threading.Event()
         # Set once the start-up round has planned every village and held its excess rows.
@@ -95,6 +96,7 @@ class SendLane:
     def end_send(self) -> None:
         with self._cond:
             self._busy = False
+            self.send_seq += 1
             self.heartbeat = self._clock()
             self._cond.notify_all()
 
@@ -878,75 +880,78 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
             rows, whole_ok = every_open, True
         lane.begin_send()
         try:
-            result = send_rows(
-                page, list_id, [slot["slot_id"] for slot in rows], allow_whole_list=whole_ok,
-                timeout_ms=SEND_REQUEST_TIMEOUT_MS,
-            )
-        except Exception as error:
-            result = {"ok": False, "reason": type(error).__name__, "not_sent": True}
-        finally:
-            lane.end_send()
-        sent_at = clock()
-        if not result.get("ok"):
-            if "arrivals" in result:
-                # The game answered and refused the whole request: these rows wait, the rest of the list does not.
-                for slot in rows:
-                    lane.row_retry[row_key(slot)] = sent_at + rng.uniform(*RETRY_SECONDS)
-                if classify_list(rows_by_list.get(list_id, []))[0] == "oasis" and "足夠" in str(result.get("reason") or ""):
-                    # A whole refusal does not say which rows are too many: note what this batch needed, and
-                    # the troop plan closes from the tail as many rows as the shortfall takes.
-                    need: dict = {}
+            try:
+                result = send_rows(
+                    page, list_id, [slot["slot_id"] for slot in rows], allow_whole_list=whole_ok,
+                    timeout_ms=SEND_REQUEST_TIMEOUT_MS,
+                )
+            except Exception as error:
+                result = {"ok": False, "reason": type(error).__name__, "not_sent": True}
+            sent_at = clock()
+            if not result.get("ok"):
+                if "arrivals" in result:
+                    # The game answered and refused the whole request: these rows wait, the rest of the list does not.
                     for slot in rows:
+                        lane.row_retry[row_key(slot)] = sent_at + rng.uniform(*RETRY_SECONDS)
+                    if classify_list(rows_by_list.get(list_id, []))[0] == "oasis" and "足夠" in str(result.get("reason") or ""):
+                        # A whole refusal does not say which rows are too many: note what this batch needed, and
+                        # the troop plan closes from the tail as many rows as the shortfall takes.
+                        need: dict = {}
+                        for slot in rows:
+                            for unit, value in (slot.get("troops") or {}).items():
+                                need[unit] = need.get(unit, 0) + int(value or 0)
+                        state.setdefault("refused_rows", {})[f"list:{list_id}"] = {"at": sent_at, "need": need, "rows": len(rows)}
+                        refused_saved = True
+                else:
+                    wait = TIMEOUT_RETRY_SECONDS if result.get("not_sent") else RETRY_SECONDS
+                    lane.backoff[list_id] = sent_at + rng.uniform(*wait)
+                if result.get("whole") and not lane.whole_list_only:
+                    lane.whole_list_only = True
+                    alerts.always(
+                        "skipped",
+                        "開始鍵只會整張送：之後整張一起送（同一張的列一起計時），清兵後的單列送出改等例行送單",
+                    )
+                if "arrivals" in result and "足夠" in str(result.get("reason") or ""):
+                    # The game refused the whole request for lack of troops: every row in it was skipped.
+                    # One line per row, each row at most once per 30 minutes, all in this round's one message.
+                    for slot in rows:
+                        alerts.every("skipped", row_key(slot), f"{farm._describe(farm_list, slot)}：兵不夠，這列被跳過")
+                else:
+                    alerts.every("skipped", f"{list_id}:send", f"{name}：送出失敗（{result.get('reason')}）")
+                if refused_saved:
+                    save_send_state(state, notes, stamped, True)
+                    refused_saved = False
+                print(f"send {name} failed {result.get('reason')}", flush=True)
+                continue
+            times, refused = arrivals_by_key(rows, result.get("arrivals"))
+            done = [row_key(slot) for slot in rows if row_key(slot) not in refused]
+            for key in refused:
+                # No troops for this row now; try it again on its own clock, like the next list click would.
+                lane.row_retry[key] = sent_at + rng.uniform(*ROW_REFUSED_RETRY_SECONDS)
+            if refused and classify_list(rows_by_list.get(list_id, []))[0] == "oasis":
+                # Rows refused one by one: note what the refused rows needed. The troop plan then closes from
+                # the tail of the village's oasis rows until that shortfall is covered, as for a whole refusal.
+                need: dict = {}
+                for slot in rows:
+                    if row_key(slot) in refused:
                         for unit, value in (slot.get("troops") or {}).items():
                             need[unit] = need.get(unit, 0) + int(value or 0)
-                    state.setdefault("refused_rows", {})[f"list:{list_id}"] = {"at": sent_at, "need": need, "rows": len(rows)}
-                    refused_saved = True
-            else:
-                wait = TIMEOUT_RETRY_SECONDS if result.get("not_sent") else RETRY_SECONDS
-                lane.backoff[list_id] = sent_at + rng.uniform(*wait)
-            if result.get("whole") and not lane.whole_list_only:
-                lane.whole_list_only = True
-                alerts.always(
-                    "skipped",
-                    "開始鍵只會整張送：之後整張一起送（同一張的列一起計時），清兵後的單列送出改等例行送單",
-                )
-            if "arrivals" in result and "足夠" in str(result.get("reason") or ""):
-                # The game refused the whole request for lack of troops: every row in it was skipped.
-                # One line per row, each row at most once per 30 minutes, all in this round's one message.
-                for slot in rows:
-                    alerts.every("skipped", row_key(slot), f"{farm._describe(farm_list, slot)}：兵不夠，這列被跳過")
-            else:
-                alerts.every("skipped", f"{list_id}:send", f"{name}：送出失敗（{result.get('reason')}）")
-            if refused_saved:
-                save_send_state(state, notes, stamped, True)
-                refused_saved = False
-            print(f"send {name} failed {result.get('reason')}", flush=True)
-            continue
-        times, refused = arrivals_by_key(rows, result.get("arrivals"))
-        done = [row_key(slot) for slot in rows if row_key(slot) not in refused]
-        for key in refused:
-            # No troops for this row now; try it again on its own clock, like the next list click would.
-            lane.row_retry[key] = sent_at + rng.uniform(*ROW_REFUSED_RETRY_SECONDS)
-        if refused and classify_list(rows_by_list.get(list_id, []))[0] == "oasis":
-            # Rows refused one by one: note what the refused rows needed. The troop plan then closes from
-            # the tail of the village's oasis rows until that shortfall is covered, as for a whole refusal.
-            need: dict = {}
+                state.setdefault("refused_rows", {})[f"list:{list_id}"] = {
+                    "at": sent_at, "need": need, "rows": len(refused), "partial": True,
+                }
+                refused_saved = True
+            record_sent(state, done, sent_at, rng)
+            stamp_grace_sends(state, done, sent_at, times)
+            stamped.update(done)
             for slot in rows:
                 if row_key(slot) in refused:
-                    for unit, value in (slot.get("troops") or {}).items():
-                        need[unit] = need.get(unit, 0) + int(value or 0)
-            state.setdefault("refused_rows", {})[f"list:{list_id}"] = {
-                "at": sent_at, "need": need, "rows": len(refused), "partial": True,
-            }
-            refused_saved = True
-        record_sent(state, done, sent_at, rng)
-        stamp_grace_sends(state, done, sent_at, times)
-        stamped.update(done)
-        for slot in rows:
-            if row_key(slot) in refused:
-                alerts.every("row_failed", row_key(slot), f"{farm._describe(farm_list, slot)}：遊戲沒有發出")
-        save_send_state(state, notes, stamped, refused_saved)
-        refused_saved = False
+                    alerts.every("row_failed", row_key(slot), f"{farm._describe(farm_list, slot)}：遊戲沒有發出")
+            # Persist send clocks before releasing yield_to_send() so village_plan never pairs
+            # post-send home troops with pre-send row_sends.
+            save_send_state(state, notes, stamped, refused_saved)
+            refused_saved = False
+        finally:
+            lane.end_send()
         print(f"send {name} rows={len(done)}/{len(rows)} raids={result.get('raids_sent', 0)}", flush=True)
         page.wait_for_timeout(rng.randint(300, 900))
     blocked = lane.blocked() | hold_extra
