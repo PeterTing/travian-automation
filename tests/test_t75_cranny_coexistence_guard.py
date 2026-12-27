@@ -76,7 +76,7 @@ class T75CrannyCoexistenceGuardTests(unittest.TestCase):
             16537, 27, 76,
             state="scout_failed_inactive", wall_level=1, residence_level=0,
             has_defenders=0, fail_reason=f"{OBS_CRANNY}:1798277481",
-            resources_json=json.dumps({"wood": 609, "clay": 278, "iron": 410, "crop": 1558, "cranny": 1540}),
+            resources_json=json.dumps({"wood": 609, "clay": 278, "iron": 410, "crop": 1500, "cranny": 1540}),
         )
         lists = [
             {"id": 2271, "name": "山洞大於倉庫", "village_id": 18268, "village": "02"},

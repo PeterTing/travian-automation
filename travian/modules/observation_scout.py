@@ -31,15 +31,33 @@ OBS_PREFIX = "observation_"
 QUEUED = {"scout_def_queued", "scout_res_queued"}
 
 
+def lootable_above_cranny(res: dict[str, Any] | None) -> int | None:
+    """Total resources exceeding cranny across all 4 resources (wood/clay/iron/crop), or None if unknown."""
+    if not res or res.get("cranny") is None:
+        return None
+    if res.get("lootable") is not None:
+        return max(0, int(res["lootable"]))
+    vals = [res.get(k) for k in ("wood", "clay", "iron", "crop")]
+    if all(v is None for v in vals):
+        return None
+    cranny = int(res["cranny"])
+    return sum(max(0, int(v or 0) - cranny) for v in vals)
+
+
 def is_cranny_blocked(target: dict | None) -> bool:
-    """True when the latest observation decision marked cranny capacity > warehouse."""
+    """True when marked cranny > warehouse AND stored scout intel does not show lootable > 0."""
     if not target:
         return False
-    return str(target.get("fail_reason") or "").startswith(OBS_CRANNY)
+    if not str(target.get("fail_reason") or "").startswith(OBS_CRANNY):
+        return False
+    loot = lootable_above_cranny(_resources(target))
+    if loot is not None and loot > 0:
+        return False
+    return True
 
 
 def load_cranny_blocked_coords(db_path, server: str) -> set[tuple[int, int]]:
-    """Return (x, y) coordinates marked observation_cranny_gt_warehouse in dead_farm_targets."""
+    """Return (x, y) coordinates marked observation_cranny_gt_warehouse with no lootable > 0."""
     from pathlib import Path
     import sqlite3
 
@@ -52,7 +70,7 @@ def load_cranny_blocked_coords(db_path, server: str) -> set[tuple[int, int]]:
         con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
         try:
             rows = con.execute(
-                "SELECT x, y FROM dead_farm_targets WHERE server = ? AND fail_reason LIKE ? "
+                "SELECT x, y, resources_json FROM dead_farm_targets WHERE server = ? AND fail_reason LIKE ? "
                 "AND x IS NOT NULL AND y IS NOT NULL",
                 (str(server), f"{OBS_CRANNY}%"),
             ).fetchall()
@@ -60,7 +78,14 @@ def load_cranny_blocked_coords(db_path, server: str) -> set[tuple[int, int]]:
             con.close()
     except sqlite3.Error:
         return set()
-    return {(int(x), int(y)) for x, y in rows}
+    blocked: set[tuple[int, int]] = set()
+    for x, y, rj in rows:
+        res = _resources({"resources_json": rj})
+        loot = lootable_above_cranny(res)
+        if loot is not None and loot > 0:
+            continue
+        blocked.add((int(x), int(y)))
+    return blocked
 
 
 def observation_restarted_at(target: dict | None) -> float:
@@ -86,11 +111,14 @@ def warehouse_lower_bound(res: dict[str, Any]) -> int:
 
 
 def cranny_exceeds_warehouse(res: dict[str, Any] | None, *, ever_hauled: bool) -> tuple[bool, str]:
-    """(skip, detail). Cranny capacity comes from the resource scout; warehouse capacity is not
-    reported, so it is bounded below by max(800, largest scouted wood/clay/iron stock)."""
+    """(skip, detail). Any resource (including crop) strictly above cranny means the village IS
+    lootable and must never be classified as cranny > warehouse."""
     if not res or res.get("cranny") is None:
         return False, "cranny_unknown"
     cranny = int(res["cranny"])
+    loot = lootable_above_cranny(res)
+    if loot is not None and loot > 0:
+        return False, f"lootable={loot}>0 (cranny={cranny})"
     lb = warehouse_lower_bound(res)
     if cranny <= lb:
         return False, f"cranny={cranny}<=warehouse_lb={lb}"

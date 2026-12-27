@@ -249,7 +249,7 @@ class TestPlannerUpsizeAndRebalanceStability(unittest.TestCase):
         )
         haul2, src2 = estimate_raw_haul(t, m)
         self.assertEqual(src2, "raid_history_full_upsize")
-        self.assertAlmostEqual(haul2, 375.0 * 1.35, places=1)
+        self.assertAlmostEqual(haul2, 375.0 * 1.5, places=1)
 
     def test_rebalance_keeps_existing_active_holder_stable(self) -> None:
         opt = DeadFarmOption(

@@ -36,6 +36,7 @@ REASON_LABELS = {
     "oasis_occupied_or_village": "綠洲已被佔領或變成村莊 → 刪除",
     "zero_haul_observation": "零收成／待偵查，移至觀察列觀察",
     "cranny_gt_warehouse_hold": "山洞大於倉庫，移至專屬羊單存放（永不搶劫、永不拆）",
+    "cranny_release_lootable": "偵查顯示至少有一項資源高於山洞，移出山洞大於倉庫回到待命／評估流程",
     "observation_restored_haul": "最新一波有收成，離開觀察列回到原羊單",
     "observation_demolished_leave": "行宮與城牆皆已拆除且非山洞大於倉庫，離開觀察列回到正式清單",
     "observation_demolished_wall": "行宮已拆除（城牆仍在），離開觀察列回到正式清單待拆牆／判斷山洞",
@@ -263,11 +264,19 @@ def _is_cranny_exceeded(tgt: dict | None, ctx: dict | None = None) -> tuple[bool
     stored resource scout proves cranny > warehouse_lower_bound without prior W/C/I haul."""
     if not tgt:
         return False, ""
-    from travian.modules.observation_scout import _resources, cranny_exceeds_warehouse, is_cranny_blocked
+    from travian.modules.observation_scout import (
+        _resources,
+        cranny_exceeds_warehouse,
+        is_cranny_blocked,
+        lootable_above_cranny,
+    )
 
+    res = _resources(tgt)
+    loot = lootable_above_cranny(res)
+    if loot is not None and loot > 0:
+        return False, f"lootable={loot}>0"
     if is_cranny_blocked(tgt):
         return True, f"cranny_blocked fail={str(tgt.get('fail_reason') or '')[:60]}"
-    res = _resources(tgt)
     if not res or res.get("cranny") is None:
         return False, ""
     tvid = _int(tgt.get("village_id"), 0) or 0
@@ -492,9 +501,19 @@ def classify_rows(
 
         # --- inactive rows ---------------------------------------------------
         if lid in cranny_lists:
+            from travian.modules.observation_scout import _resources as _cr_res, lootable_above_cranny as _cr_loot
+            _loot_here = _cr_loot(_cr_res(_tg)) if _tg is not None else None
             _peer = active_non_cranny_by_xy.get(_xy)
             if _peer is not None and not is_cranny_blocked(_tg):
                 _peer_haul = _latest_haul(_peer)
+                if _loot_here is not None and _loot_here > 0:
+                    decisions.append({
+                        **d,
+                        "disposition": "delete",
+                        "reason": "cranny_stale_hauled",
+                        "detail": f"lootable={_loot_here}>0 and active on list {_peer.get('list_id')}; remove stale cranny copy",
+                    })
+                    continue
                 if _peer_haul is not None and _peer_haul > 0 and _sword(_peer) not in ("red", "yellow"):
                     decisions.append({
                         **d,
@@ -503,6 +522,14 @@ def classify_rows(
                         "detail": f"active haul={_peer_haul} on list {_peer.get('list_id')}; remove stale cranny copy",
                     })
                     continue
+            if _loot_here is not None and _loot_here > 0:
+                decisions.append({
+                    **d,
+                    "disposition": "standby",
+                    "reason": "cranny_release_lootable",
+                    "detail": f"lootable={_loot_here}>0 (any resource>cranny); release from cranny hold",
+                })
+                continue
             _detail = (
                 f"cranny_blocked fail={str((_tg or {}).get('fail_reason') or '')[:60]}"
                 if is_cranny_blocked(_tg)
@@ -1189,8 +1216,9 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
         except Exception as exc:
             summary["errors"].append(f"move:{_label(d)}:{type(exc).__name__}:{exc}"[:200])
 
-    # 3. dead-farm candidates sitting inactive in a raiding list -> standby list of the same village
-    cands = [d for d in decisions if d["disposition"] == "standby" and d["reason"] == "dead_farm_candidate"
+    # 3. dead-farm candidates or released lootable cranny rows -> standby list of the same village
+    cands = [d for d in decisions if d["disposition"] == "standby"
+             and d["reason"] in ("dead_farm_candidate", "cranny_release_lootable")
              and not (d["list_name"].lower().startswith("auto-dead-"))]
     if cands and mutated:
         cur_lists, cur_slots = _read_lists(page)
@@ -1239,7 +1267,22 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
                 summary["moved"].append(f"{_label(d)} -> auto-dead-waiting#{wid}")
                 actions += 1
                 mutated = True
-                print(f"farm disposition moved {_label(d)} -> auto-dead-waiting#{wid} reason=dead_farm_candidate", flush=True)
+                if d["reason"] == "cranny_release_lootable":
+                    _rel_tgt = _target_for_slot(ctx, d["slot"])
+                    if _rel_tgt is not None:
+                        _fr = str(_rel_tgt.get("fail_reason") or "")
+                        if _fr.startswith(("observation_cranny_gt_warehouse", "zero_haul_cranny")):
+                            try:
+                                with _conn(db_path) as conn:
+                                    conn.execute(
+                                        "UPDATE dead_farm_targets SET state = 'scouted_ready', "
+                                        "fail_reason = '', next_scout_after = NULL, slot_active = 0, updated_at = ? "
+                                        "WHERE server = ? AND village_id = ?",
+                                        (now, server, int(_rel_tgt["village_id"])),
+                                    )
+                            except sqlite3.Error as exc:
+                                summary["errors"].append(f"cranny_release_db:{_label(d)}:{exc}"[:200])
+                print(f"farm disposition moved {_label(d)} -> auto-dead-waiting#{wid} reason={d['reason']}", flush=True)
             else:
                 summary["errors"].append(f"delete_original:{_label(d)}")
         except Exception as exc:

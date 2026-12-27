@@ -109,7 +109,7 @@ class TestT66CatapultCrannyAndObservationPingPong(unittest.TestCase):
             12819, 96, 126,
             state=STATE_SCOUTED_READY, has_defenders=0, residence_level=6, wall_level=1,
             fail_reason="",
-            resources_json=json.dumps({"wood": 364, "clay": 843, "iron": 509, "crop": 3954, "cranny": 3900}),
+            resources_json=json.dumps({"wood": 364, "clay": 843, "iron": 509, "crop": 3800, "cranny": 3900}),
         )
         t_block["_defense_scout_at"] = 10000.0
         t_block["_ever_hauled"] = False

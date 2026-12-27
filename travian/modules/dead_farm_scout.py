@@ -819,7 +819,12 @@ def apply_scout_report(
     preserved_active = int(target.get("slot_active") or 0) if already_placed else 0
     from travian.modules.observation_scout import is_cranny_blocked
 
-    keep_cranny_reason = is_cranny_blocked(target)
+    _new_loot_pos = (
+        report.scout_type in {SCOUT_MODE_RESOURCES, "both"}
+        and report.lootable_resources is not None
+        and int(report.lootable_resources) > 0
+    )
+    keep_cranny_reason = is_cranny_blocked(target) and not _new_loot_pos
     prev_reason = str(target.get("fail_reason") or "")
     is_cranny_hold = keep_cranny_reason or prev_reason.startswith("zero_haul_cranny")
     is_sword_lock = prev_reason.startswith(("raid_red_sword", "raid_yellow_sword"))
@@ -872,7 +877,7 @@ def apply_scout_report(
     elif has_resource_intel:
         new_state = STATE_SCOUTED_READY
         next_mode = None
-        if not keep_cranny_reason and prev_reason.startswith("zero_haul_cranny"):
+        if not keep_cranny_reason and prev_reason.startswith(("zero_haul_cranny", "observation_cranny_gt_warehouse")):
             updates["fail_reason"] = None
     elif (is_cranny_hold or is_sword_lock) and target.get("resources_json"):
         # A defense-only report on a cranny-held or sword-locked target that already has resource

@@ -192,9 +192,9 @@ def estimate_raw_haul(
             steady = float(raid_metrics.last_raid_haul)
         if steady is not None:
             if float(steady) > 0.0:
-                # When recent green raids consistently return >=95% full, steady_haul is
-                # right-censored by current carry capacity. Gently upsize (+35%, bounded by
-                # max_wave_troops & eff_floor) so full rows grow instead of locking at current size.
+                # When recent green raids consistently hit capacity, steady_haul is right-censored
+                # by carry capacity. Step up meaningfully (2.0x on >=4 straight full bags, else 1.5x)
+                # so proven full rows do not stall behind the marginal crop test.
                 recent_streak = int(getattr(raid_metrics, "recent_full_streak", 0) or 0)
                 recent_avg_fill = getattr(raid_metrics, "recent_avg_fill_ratio", None)
                 last_fill = getattr(raid_metrics, "last_raid_fill_ratio", None)
@@ -206,12 +206,13 @@ def estimate_raw_haul(
                             last_fill is not None
                             and float(last_fill) >= 0.95
                             and recent_avg_fill is not None
-                            and float(recent_avg_fill) >= 0.95
+                            and float(recent_avg_fill) >= 0.80
                         )
                     )
                 )
                 if is_full_capped:
-                    return round(float(steady) * 1.35, 2), "raid_history_full_upsize"
+                    mult = 2.0 if recent_streak >= 4 else 1.5
+                    return round(float(steady) * mult, 2), "raid_history_full_upsize"
                 return float(steady), "raid_history_steady"
             return 0.0, "raid_history_zero"
         if raid_metrics.avg_haul > 0.0:
@@ -407,7 +408,13 @@ def evaluate_village_unit_option(
             marginal_yield_per_troop_hr=marginal,
             off_loss_rate=sol.off_loss_rate,
         )
-        if best_opt is None or (opt.net_resources_per_hr, opt.efficiency_ratio) > (
+        prefer_full_upsize = (
+            haul_source == "raid_history_full_upsize"
+            and best_opt is not None
+            and opt.wave_troops > best_opt.wave_troops
+            and (allow_below_efficiency_floor or opt.efficiency_ratio > eff_floor)
+        )
+        if best_opt is None or prefer_full_upsize or (opt.net_resources_per_hr, opt.efficiency_ratio) > (
             best_opt.net_resources_per_hr,
             best_opt.efficiency_ratio,
         ):

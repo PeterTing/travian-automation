@@ -426,7 +426,7 @@ def build_manual_optimization_plan(
     zero_haul_min_raids: int = 5,
     zero_haul_max_avg: float = 5.0,
     zero_haul_consecutive: int = 3,
-    max_upsize_step: int = 3,
+    max_upsize_step: int = 8,
     managed_prefix: str = "auto-dead",
     map_radius: int = 200,
 ) -> ManualOptimizationPlan:
@@ -928,12 +928,20 @@ def build_manual_optimization_plan(
                             want = cand
                             reason = "downsize_low_fill"
                             detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f} ref={ref_haul:.0f} n_min={n_min}"
-                    elif last_fill >= max(upsize_last_fill, 0.95):
-                        cand = min(cur_troops + max_upsize_step, max(cur_troops + 1, int(math.ceil(cur_troops * 1.30))))
+                    elif (
+                        not m.any_red_or_yellow
+                        and (
+                            last_fill >= max(upsize_last_fill, 0.95)
+                            or (int(getattr(m, "recent_full_streak", 0) or 0) >= 2 and last_fill >= 0.85)
+                        )
+                    ):
+                        _streak = int(getattr(m, "recent_full_streak", 0) or 0)
+                        _mult = 1.50 if _streak >= 3 else 1.30
+                        cand = min(cur_troops + max_upsize_step, max(cur_troops + 1, int(math.ceil(cur_troops * _mult))))
                         if cand > cur_troops:
                             want = cand
                             reason = "upsize_full"
-                            detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f}"
+                            detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f} streak={_streak}"
                 else:
                     if def_scouted and last_fill < downsize_avg_fill and cur_troops > n_min:
                         cand = max(n_min, int(math.ceil(max(1.0, float(last_haul)) / carry * 1.25)))
@@ -1024,20 +1032,28 @@ def build_manual_optimization_plan(
                             want_map = cand_map
                             reason = "downsize_low_fill_multi"
                             detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f} ref={ref_haul:.0f} {units_map}->{cand_map}"
-                    elif last_fill >= max(upsize_last_fill, 0.95):
+                    elif (
+                        not m.any_red_or_yellow
+                        and (
+                            last_fill >= max(upsize_last_fill, 0.95)
+                            or (int(getattr(m, "recent_full_streak", 0) or 0) >= 2 and last_fill >= 0.85)
+                        )
+                    ):
+                        _streak = int(getattr(m, "recent_full_streak", 0) or 0)
+                        _bump_pct = 0.50 if _streak >= 3 else 0.30
                         cand_map = dict(units_map)
                         added = 0
                         for u in sorted(units_map):
                             if added >= max_upsize_step:
                                 break
-                            bump = max(1, int(math.ceil(units_map[u] * 0.25)))
+                            bump = max(1, int(math.ceil(units_map[u] * _bump_pct)))
                             bump = min(bump, max_upsize_step - added)
                             cand_map[u] += bump
                             added += bump
                         if added > 0:
                             want_map = cand_map
                             reason = "upsize_full_multi"
-                            detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f} {units_map}->{cand_map}"
+                            detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f} streak={_streak} {units_map}->{cand_map}"
                 else:
                     if def_scouted and last_fill < downsize_avg_fill and cur_total > n_min_total:
                         scale = max(0.0, (max(1.0, float(last_haul)) * 1.25) / float(max(1, cur_cap)))

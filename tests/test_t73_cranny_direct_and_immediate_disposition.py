@@ -108,7 +108,7 @@ class T73CrannyDirectAndImmediateDispositionTests(unittest.TestCase):
             19002, 75, 107,
             state="scout_failed_inactive", wall_level=1, residence_level=0,
             has_defenders=0, fail_reason=f"{OBS_CRANNY}:1000",
-            resources_json=json.dumps({"wood": 400, "clay": 400, "iron": 400, "crop": 5349, "cranny": 5340}),
+            resources_json=json.dumps({"wood": 400, "clay": 400, "iron": 400, "crop": 5300, "cranny": 5340}),
         )
         lists = [{"id": 2080, "name": "dead-tk", "village_id": 18256, "village": "11-Teuton-2C"}]
         slots = [

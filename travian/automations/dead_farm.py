@@ -3471,11 +3471,31 @@ def run_dead_farm_cycle(
         except Exception as exc:
             print(f"dead_farm: live totalBooty zero-haul check skipped {type(exc).__name__}: {exc}", flush=True)
             live_zero_booty = {}
+        from travian.modules.observation_scout import (
+            OBS_CRANNY as _DF_OBS_CRANNY,
+            _resources as _df_res,
+            lootable_above_cranny as _df_loot_above,
+        )
         released_notes = []
         for t in all_targets:
             tvid = int(t["village_id"])
             reason = str(t.get("fail_reason") or "")
-            if not reason.startswith("zero_haul_cranny") or tvid in sword_locked:
+            if tvid in sword_locked:
+                continue
+            if reason.startswith(_DF_OBS_CRANNY):
+                _loot = _df_loot_above(_df_res(t))
+                if _loot is not None and _loot > 0:
+                    db.update_target(
+                        server,
+                        tvid,
+                        state="scouted_ready",
+                        fail_reason="",
+                        next_scout_after=None,
+                        updated_at=ts,
+                    )
+                    released_notes.append(f"{t['x']}|{t['y']}(loot={_loot})")
+                continue
+            if not reason.startswith("zero_haul_cranny"):
                 continue
             item = raid_summary.get(tvid) or {}
             # A cranny lock is wrong when the row's in-game totalBooty shows loot and the
