@@ -520,8 +520,15 @@ def plan_catapult_demolitions(
         )
         if best_dist > float(max_distance):
             continue
-        # Prioritize: already active/scouted_ready first, then smaller building level, then closer
-        active_rank = 0 if (t.get("slot_active") or str(t.get("state")) == STATE_SCOUTED_READY) else 1
+        # Prioritize: waiting-list targets with standing buildings first so they never stall,
+        # then already active/scouted_ready, then smaller building level, then closer.
+        _fl_low = str(t.get("farm_list_name") or "").strip().lower()
+        if "waiting" in _fl_low or "pending" in _fl_low:
+            active_rank = 0
+        elif t.get("slot_active") or str(t.get("state")) == STATE_SCOUTED_READY:
+            active_rank = 1
+        else:
+            active_rank = 2
         scored.append(((active_rank, lvl, best_dist), t, binfo))
 
     scored.sort(key=lambda item: item[0])

@@ -132,14 +132,14 @@ class T76LootableCrannyAndUpsizeTests(unittest.TestCase):
         )
         haul, src = estimate_raw_haul(target, m_streak5, min_history_raids=2)
         self.assertEqual(src, "raid_history_full_upsize")
-        self.assertAlmostEqual(haul, 240.0, places=1)
+        self.assertAlmostEqual(haul, 480.0, places=1)
         opt = evaluate_village_unit_option(
             target, village, "t1", raid_metrics=m_streak5, min_efficiency_ratio=1.05,
             world_speed=1.0, troop_speed_multiplier=1.0, wave_interval_minutes=60.0,
             min_history_raids=2, max_wave_troops=100,
         )
         self.assertIsNotNone(opt)
-        self.assertEqual(opt.wave_troops, 4)
+        self.assertEqual(opt.wave_troops, 8)
 
         # Single intermittent dip should not suppress upsize when last raid is full and recent avg >= 0.80.
         m_dip = RaidMetrics(
@@ -150,7 +150,7 @@ class T76LootableCrannyAndUpsizeTests(unittest.TestCase):
         )
         haul_d, src_d = estimate_raw_haul(target, m_dip, min_history_raids=2)
         self.assertEqual(src_d, "raid_history_full_upsize")
-        self.assertAlmostEqual(haul_d, 180.0, places=1)
+        self.assertAlmostEqual(haul_d, 480.0, places=1)
 
     def test_manual_optimizer_upsizes_fat_full_bag_past_old_step3_cap(self) -> None:
         m = RaidMetrics(

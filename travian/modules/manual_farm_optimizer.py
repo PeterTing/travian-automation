@@ -549,6 +549,20 @@ def build_manual_optimization_plan(
             return False, "observation_restarted_grace"
         last_haul = _extract_last_raid_haul(sl)
         m = metrics_map.get(tvid) if tvid > 0 else None
+        if last_haul == 0 and tgt:
+            from travian.modules.observation_scout import _resources as _mfo_res, lootable_above_cranny as _mfo_loot
+            _latest_raid_ts = max(
+                float(_parse_slot_raid_unix(sl) or 0.0),
+                float(getattr(m, "last_raid_at", 0.0) or 0.0) if m is not None else 0.0,
+            )
+            _loot_now = _mfo_loot(_mfo_res(tgt))
+            _last_sc_ts = float(tgt.get("last_scout_at") or 0.0)
+            _cata_ts = float(cata_done.get(tvid, 0.0))
+            if _latest_raid_ts > 0.0 and (
+                (_loot_now is not None and _loot_now > 0 and _last_sc_ts > _latest_raid_ts)
+                or (_cata_ts > _latest_raid_ts and (_loot_now is None or _loot_now > 0))
+            ):
+                return False, "fresh_lootable_or_demolished"
         consec_zero = _consecutive_zero_raids(store, server, tvid, limit=max(zero_haul_consecutive, 5))
         latest_history_is_zero = (
             (consec_zero >= 1) if (store is not None and m is not None and m.raid_count > 0) else True

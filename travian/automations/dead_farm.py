@@ -1791,6 +1791,20 @@ def apply_tiered_sync_plan(
                     active=act.active,
                     list_prefix=list_prefix,
                 )
+                if not ok:
+                    _dismiss_open_dialogs(page)
+                    open_farm_lists(page, fresh=True)
+                    ok = _add_slot_to_managed_list_ui(
+                        page,
+                        lid,
+                        act.to_list,
+                        x=act.x,
+                        y=act.y,
+                        unit=act.unit,
+                        troops=act.troops,
+                        active=act.active,
+                        list_prefix=list_prefix,
+                    )
                 if ok:
                     existing_coords.add(coord)
                     summary["added"] += 1
@@ -4736,12 +4750,19 @@ def run_dead_farm_cycle(
         or int(manual_opt_summary.get("deleted") or 0) > 0
         or int(manual_opt_summary.get("activated") or 0) > 0
     ):
-        try:
-            _post_safety = load_live_dead_farm_context(page, config, db, server)
-            live_farm_lists = _post_safety.get("farm_lists") or live_farm_lists
-            live_slots = _post_safety.get("slots") or live_slots
-        except Exception:
-            pass
+        for _rl_try in range(2):
+            try:
+                if _rl_try > 0:
+                    from travian.modules.farm_list import open_farm_lists as _rl_open
+                    page.wait_for_timeout(2000)
+                    _rl_open(page, fresh=True)
+                _post_safety = load_live_dead_farm_context(page, config, db, server)
+                live_farm_lists = _post_safety.get("farm_lists") or live_farm_lists
+                live_slots = _post_safety.get("slots") or live_slots
+                break
+            except Exception as _rl_exc:
+                if _rl_try == 1:
+                    print(f"dead_farm: post-safety reload skipped {type(_rl_exc).__name__}: {_rl_exc}", flush=True)
 
     # 4. Apply tiered sync plans to bot-managed auto-dead-* lists (never touches non-auto-dead-* lists).
     # Pass 4a: execute all deactivate actions across all villages FIRST so moved/duplicate rows
@@ -4820,7 +4841,7 @@ def run_dead_farm_cycle(
                 live_slots_here=(effective_slots_by_village or {}).get(int(vid), {}) or {},
                 full_upsize_vids=_full_upsize_vids,
                 absent_vids=set(_target_by_vid_sync.keys()) - _live_vid_set,
-                reserved_add_move=28,
+                reserved_add_move=60,
             )
             try:
                 _here = (effective_slots_by_village or {}).get(vid, {}) or {}
@@ -4857,8 +4878,8 @@ def run_dead_farm_cycle(
                     - transfer_from_waiting_by_vid.get(vid, set())
                 ),
                 dry_run=effective_dry_run,
-                max_actions=45,
-                max_seconds=150.0,
+                max_actions=90,
+                max_seconds=240.0,
                 store=db,
                 server=server,
             )
@@ -4927,7 +4948,13 @@ def run_dead_farm_cycle(
     # lists afterwards and write the final in-game list/active state back to SQLite.
     if page is not None and not effective_dry_run:
         try:
-            after = load_live_dead_farm_context(page, config, db, server)
+            try:
+                after = load_live_dead_farm_context(page, config, db, server)
+            except Exception:
+                from travian.modules.farm_list import open_farm_lists as _ps_open
+                page.wait_for_timeout(2000)
+                _ps_open(page, fresh=True)
+                after = load_live_dead_farm_context(page, config, db, server)
             after_lists = after.get("farm_lists") or []
             after_names = {
                 int(fl["id"]): str(fl.get("name") or "").strip()
@@ -5084,6 +5111,15 @@ def run_dead_farm_cycle(
             _names = {int(fl["id"]): str(fl.get("name") or "").strip() for fl in _lists if fl.get("id") is not None}
             _waiting = {str(pending_list_name).lower(), str(failed_list_name).lower(), "auto-dead-waiting", "auto-dead-failed", "auto-dead-pending"}
             _locked_xy = set(player_locked_coords or set())
+            _active_anywhere = {
+                (int(s["x"]), int(s["y"]))
+                for s in (_ctx.get("slots") or [])
+                if s.get("active") and s.get("x") is not None and s.get("y") is not None
+            }
+            _deduped_xy = {
+                (int(_dx), int(_dy))
+                for _, _, _dx, _dy in (locals().get("deduped") or [])
+            }
             _opened = False
             _reopened = []
             _reopen_fail = []
@@ -5100,7 +5136,7 @@ def run_dead_farm_cycle(
                 if not _latest_green_with_haul(sl):
                     continue
                 xy = (int(sl["x"]), int(sl["y"]))
-                if xy in _keep_off or xy in _locked_xy:
+                if xy in _keep_off or xy in _locked_xy or xy in _active_anywhere or xy in _deduped_xy:
                     continue
                 if not _opened:
                     _reopen_open(page, fresh=True)
@@ -5112,6 +5148,7 @@ def run_dead_farm_cycle(
                 label = f"{lname} {xy[0]}|{xy[1]}"
                 if ok:
                     sl["active"] = True
+                    _active_anywhere.add(xy)
                     _reopened.append(label)
                 else:
                     _reopen_fail.append(label)

@@ -216,20 +216,44 @@ def estimate_raw_haul(
                     )
                 )
                 if is_full_capped:
-                    mult = (
-                        2.0
-                        if (
-                            recent_streak >= 4
-                            or (
-                                raid_metrics.raid_count >= 5
-                                and recent_streak == 0
-                                and recent_avg_fill is not None
-                                and float(recent_avg_fill) >= 0.95
-                            )
-                        )
-                        else 1.5
+                    last_haul_v = float(getattr(raid_metrics, "last_raid_haul", 0.0) or 0.0)
+                    last_cap_v = float(getattr(raid_metrics, "last_raid_capacity", 0.0) or 0.0)
+                    is_last_full = last_fill is not None and float(last_fill) >= 0.95
+                    base = max(
+                        float(steady),
+                        last_haul_v if is_last_full else 0.0,
+                        last_cap_v if is_last_full else 0.0,
                     )
-                    return round(float(steady) * mult, 2), "raid_history_full_upsize"
+                    if recent_streak >= 6:
+                        mult = 3.0
+                    elif recent_streak >= 4 or (
+                        raid_metrics.raid_count >= 5
+                        and recent_streak == 0
+                        and recent_avg_fill is not None
+                        and float(recent_avg_fill) >= 0.95
+                    ):
+                        mult = 2.0 if recent_streak == 0 else 2.5
+                    else:
+                        mult = 2.0
+                    upsized = base * mult
+                    if recent_streak >= 1 or is_last_full:
+                        scouted_loot = float(target.get("scouted_resources") or 0.0)
+                        if scouted_loot <= 0.0 and target.get("resources_json"):
+                            try:
+                                rdata_u = json.loads(str(target["resources_json"]))
+                                if isinstance(rdata_u, dict):
+                                    if rdata_u.get("lootable") is not None:
+                                        scouted_loot = max(0.0, float(rdata_u.get("lootable") or 0.0))
+                                    else:
+                                        scouted_loot = float(
+                                            rdata_u.get("total")
+                                            or sum(float(rdata_u.get(k) or 0.0) for k in ("wood", "clay", "iron", "crop"))
+                                        )
+                            except Exception:
+                                scouted_loot = 0.0
+                        if scouted_loot > upsized:
+                            upsized = max(upsized, min(scouted_loot * 0.5, base * 4.0))
+                    return round(upsized, 2), "raid_history_full_upsize"
                 return float(steady), "raid_history_steady"
             # Do not condemn a target to infinite waiting limbo after only 2 raids where the
             # first hauled loot and only the second returned 0 (e.g. [8, 0]).
