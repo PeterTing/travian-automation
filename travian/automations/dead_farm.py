@@ -991,6 +991,47 @@ def _read_slot_troops_from_view(page, slot_id) -> dict[str, int] | None:
     return {str(k): int(v or 0) for k, v in res.items()}
 
 
+_SLOT_TROOPS_DOM_JS = r"""(slotId) => {
+    const inp = document.querySelector('input[data-slot-id="' + slotId + '"]');
+    if (!inp) return null;
+    const row = inp.closest('tr.slot');
+    if (!row) return null;
+    const cell = row.querySelector('td.troops, td.troop');
+    if (!cell) return null;
+    const out = {};
+    for (const icon of cell.querySelectorAll('i[class*="u"], img[class*="u"]')) {
+        const cls = icon.className || '';
+        const m = cls.match(/\bu(\d+)\b/) || cls.match(/unit[^\d]*(\d+)/i);
+        if (!m) continue;
+        const unitIdx = ((Number(m[1]) - 1) % 10) + 1;
+        const host = icon.parentElement;
+        const txt = (host ? host.textContent : '') || '';
+        const nm = txt.match(/(\d+)/);
+        const cnt = nm ? Number(nm[1]) : 0;
+        if (cnt > 0) out['t' + unitIdx] = (out['t' + unitIdx] || 0) + cnt;
+    }
+    return Object.keys(out).length ? out : null;
+}"""
+
+
+def _read_slot_troops_from_dom(page, list_id: int, slot_id) -> dict[str, int] | None:
+    """Fallback troop reader from the expanded DOM row when viewData omits collapsed list slots."""
+    from travian.modules.farm_list import _ensure_farm_list_expanded
+    from travian.modules.manual_farm_optimizer import _scroll_slot_into_dom
+
+    try:
+        _ensure_farm_list_expanded(page, int(list_id))
+        row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
+        if row.count() == 0:
+            _scroll_slot_into_dom(page, int(list_id), slot_id)
+        res = page.evaluate(_SLOT_TROOPS_DOM_JS, str(slot_id))
+    except Exception:
+        return None
+    if not isinstance(res, dict):
+        return None
+    return {str(k): int(v or 0) for k, v in res.items()}
+
+
 def _update_slot_troops_ui(
     page,
     list_id: int,
@@ -1006,36 +1047,72 @@ def _update_slot_troops_ui(
 ) -> bool:
     """Update troop count on an existing bot-managed auto-dead-* slot in-game.
 
-    Edits troops in Travian's edit-target dialog and always dismisses modals before returning.
-    The dialog is the VISIBLE dialog holding this unit's amount input (the same lookup the manual
-    optimizer uses), values are set through the native input setter, and success is only reported
-    after the slot's troops in the reloaded farm-list viewData equal the requested count. The old
-    path used ``page.locator(".dialogWrapper, .dialogV2, .dialog").first``; when a hidden dialog
-    came first it filled/saved that one, returned True, and the row kept its old troops (live
-    02 auto-dead-probe -108|-32 stayed 25 t4 while wave sizing planned 5, and no auto-dead-* row
-    changed troop count across four sync cycles although ui_updated was 2..11).
+    Scrolls virtualized farm-list rows into the DOM before clicking the context menu,
+    uses DOM-click fallbacks matching manual_farm_optimizer, and verifies the saved troop
+    count via viewData (with a DOM-row fallback when viewData omits collapsed slots).
     """
     if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
         raise ValueError(f"Refusing to update non-managed farm list: {list_name!r}")
-    from travian.modules.farm_list import _ensure_farm_list_expanded, open_farm_lists
+    from travian.modules.farm_list import _dismiss_context_menu, _ensure_farm_list_expanded, open_farm_lists
+    from travian.modules.manual_farm_optimizer import _dom_click, _scroll_slot_into_dom
 
     unit_key = str(unit or "t1")
     want = max(1, int(troops or 1))
     _dismiss_open_dialogs(page)
+    _dismiss_context_menu(page)
     _ensure_farm_list_expanded(page, int(list_id))
     row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
     if row.count() == 0:
+        _scroll_slot_into_dom(page, int(list_id), slot_id)
+    if row.count() == 0:
+        print(f"dead_farm: update_diag {list_name} {x}|{y} slot={slot_id} reason=row_missing", flush=True)
         return False
-    menu = row.first.locator("td.openContextMenu a")
-    if menu.count() == 0:
-        return False
-    menu.first.click(force=True)
-    page.wait_for_timeout(400)
-    edit_btn = page.locator(".contextMenuWrapper button.entry.edit")
-    if edit_btn.count() == 0:
+
+    edit_sel = ".contextMenuWrapper button.entry.edit"
+    clicked_edit = False
+    for attempt in range(2):
+        if attempt:
+            _dismiss_context_menu(page)
+            page.wait_for_timeout(200)
+            if row.count() == 0:
+                _scroll_slot_into_dom(page, int(list_id), slot_id)
+            if row.count() == 0:
+                break
+        menu = row.first.locator("td.openContextMenu a")
+        if menu.count() == 0:
+            print(f"dead_farm: update_diag {list_name} {x}|{y} slot={slot_id} reason=menu_missing", flush=True)
+            return False
+        try:
+            menu.first.scroll_into_view_if_needed(timeout=2_000)
+        except Exception:
+            pass
+        try:
+            if attempt == 0:
+                menu.first.click(timeout=5_000, force=True)
+            else:
+                _dom_click(menu.first)
+        except Exception:
+            _dom_click(menu.first)
+        edit_btn = page.locator(edit_sel)
+        for _ in range(6):
+            page.wait_for_timeout(250)
+            if edit_btn.count() > 0:
+                break
+        if edit_btn.count() == 0:
+            continue
+        try:
+            edit_btn.first.click(timeout=3_000, force=True)
+            clicked_edit = True
+            break
+        except Exception:
+            if _dom_click(edit_btn.first):
+                clicked_edit = True
+                break
+    if not clicked_edit:
+        _dismiss_context_menu(page)
         _dismiss_open_dialogs(page)
+        print(f"dead_farm: update_diag {list_name} {x}|{y} slot={slot_id} reason=edit_click_failed", flush=True)
         return False
-    edit_btn.first.click(force=True)
 
     find_dialog_js = """(unit) => {
         const visible = (el) => !!(el && (el.offsetParent !== null || el.getClientRects().length));
@@ -1077,12 +1154,17 @@ def _update_slot_troops_ui(
             {"unit": unit_key, "want": want},
         )
         if not isinstance(set_res, dict) or str(set_res.get(unit_key)) != str(want):
+            print(f"dead_farm: update_diag {list_name} {x}|{y} slot={slot_id} reason=set_failed res={set_res}", flush=True)
             return False
         page.wait_for_timeout(200)
-        save = dlg_handle.query_selector('button.save, button[type="submit"].save, button.green[type="submit"]')
+        save = dlg_handle.query_selector('button.save, button[type="submit"].save, button[type="submit"]:not(.delete)')
         if save is None:
+            print(f"dead_farm: update_diag {list_name} {x}|{y} slot={slot_id} reason=no_save_btn", flush=True)
             return False
-        save.click(force=True)
+        try:
+            save.click(timeout=5_000, force=True)
+        except Exception:
+            save.evaluate("el => el.click()")
         page.wait_for_timeout(900)
     finally:
         _dismiss_open_dialogs(page)
@@ -1094,9 +1176,18 @@ def _update_slot_troops_ui(
         pass
     got = _read_slot_troops_from_view(page, slot_id)
     if got is None:
+        got = _read_slot_troops_from_dom(page, list_id, slot_id)
+    if got is None:
+        print(f"dead_farm: update_diag {list_name} {x}|{y} slot={slot_id} reason=verify_unreadable", flush=True)
         return False
     positive = {k: v for k, v in got.items() if v > 0}
-    return positive == {unit_key: want}
+    if positive != {unit_key: want}:
+        print(
+            f"dead_farm: update_diag {list_name} {x}|{y} slot={slot_id} reason=verify_mismatch got={positive} want={{{unit_key}: {want}}}",
+            flush=True,
+        )
+        return False
+    return True
 
 
 def _replace_slot_via_delete_ui(
@@ -3047,6 +3138,58 @@ def run_dead_farm_cycle(
     except Exception as _wc_exc:
         print(f"dead_farm: waiting scout enrollment skipped {type(_wc_exc).__name__}: {_wc_exc}", flush=True)
 
+    # Clean up phantom scout-queue rows that belong to own alliance/player or active troop-locked players
+    # so the DB scout queue reflects real pending work instead of permanently stalled rows.
+    _cleaned_own = 0
+    _cleaned_locked = 0
+    _own_tags_upper = {str(tag).strip().upper() for tag in own_alliance_names if str(tag).strip()}
+    for _t in db.list_targets(server):
+        _tst = str(_t.get("state") or "")
+        _tvid = int(_t["village_id"])
+        _taid = _t.get("alliance_id")
+        _ttag = str(_t.get("alliance_name") or "").strip().upper()
+        _tpid = int(_t.get("player_id") or 0)
+        _is_own = (
+            (_taid is not None and int(_taid) in own_alliance_ids)
+            or (_ttag and _ttag in _own_tags_upper)
+            or (_tpid and _tpid in own_player_ids)
+        )
+        if _is_own and _tst != "excluded":
+            db.update_target(
+                server,
+                _tvid,
+                state="excluded",
+                fail_reason="own_alliance",
+                farm_list_name="",
+                slot_active=0,
+                next_scout_after=None,
+                updated_at=ts,
+            )
+            _cleaned_own += 1
+            continue
+        if (
+            _tst in ("candidate", "scout_def_queued", "scout_res_queued")
+            and (
+                (_tpid and _tpid in _scout_locked_pids)
+                or (int(_t["x"]), int(_t["y"])) in _scout_locked_xy
+            )
+        ):
+            db.update_target(
+                server,
+                _tvid,
+                state=STATE_SCOUT_FAILED_INACTIVE,
+                fail_reason="player_troop_lockout",
+                slot_active=0,
+                next_scout_after=None,
+                updated_at=ts,
+            )
+            _cleaned_locked += 1
+    if _cleaned_own or _cleaned_locked:
+        print(
+            f"dead_farm: cleaned scout backlog own_alliance={_cleaned_own} locked_player={_cleaned_locked}",
+            flush=True,
+        )
+
     demolished_wall_res_coords = {
         (int(t["x"]), int(t["y"]))
         for t in db.list_targets(server)
@@ -3056,6 +3199,14 @@ def run_dead_farm_cycle(
         and t.get("residence_level") == 0
         and int(t.get("wall_level") or 0) > 0
         and max(int(t.get("palace_level") or 0), int(t.get("command_center_level") or 0)) == 0
+    }
+    # Any target already awaiting Wave 2 resource intel (defense known clean) must not be blocked
+    # by all_existing_coords (e.g. targets parked in a disabled village's observation list).
+    res_queued_coords = {
+        (int(t["x"]), int(t["y"]))
+        for t in db.list_targets(server)
+        if str(t.get("state") or "") == "scout_res_queued"
+        and t.get("has_defenders") == 0
     }
     scout_actions = plan_next_scouts(
         db,
@@ -3068,6 +3219,7 @@ def run_dead_farm_cycle(
             - observation_coords
             - waiting_coords
             - demolished_wall_res_coords
+            - res_queued_coords
         ),
         excluded_alliances=excl_alliances,
         excluded_players=excl_players,
@@ -4890,7 +5042,7 @@ def run_dead_farm_cycle(
                     ),
                     dry_run=effective_dry_run,
                     max_actions=150,
-                    max_seconds=480.0,
+                    max_seconds=150.0,
                     store=db,
                     server=server,
                 )

@@ -18,7 +18,7 @@ from travian.modules.farm_send import LANE, send_loop
 from travian.modules.login import login
 from travian.modules.telegram import answer_callback, delete_message, edit_message, get_updates, send_message
 from travian.notifications import NOTIFICATIONS
-from travian.schedule import enqueue_due
+from travian.schedule import enqueue_due, reschedule_automation_after_finish
 from travian.config import JOIN_PASSCODE
 from travian.store import allow_chat, flags, load, update
 
@@ -190,6 +190,7 @@ def handle_result(sessions: dict, item: dict) -> None:
     if kind == "user":
         deliver_user(sessions, task, result)
     elif kind == "automation":
+        reschedule_automation_after_finish(str(requester.get("name") or ""))
         deliver_automation(task, result)
     elif kind == "notification":
         deliver_notification(task, result)

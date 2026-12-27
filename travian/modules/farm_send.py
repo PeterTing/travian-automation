@@ -59,6 +59,11 @@ HEALTHY_SECONDS = 120
 RETRY_SECONDS = (90, 150)
 # A send whose request never left the page (the click timed out) sent nothing, so it is tried again soon.
 TIMEOUT_RETRY_SECONDS = (3, 5)
+# Non-oasis lists do not carry the 11-minute oasis KPI: give them a wider click/XHR timeout
+# and longer retry backoff so busy headless VMs do not spin-hammer on TimeoutError.
+NON_OASIS_TIMEOUT_RETRY_SECONDS = (15, 25)
+NON_OASIS_SEND_REQUEST_TIMEOUT_MS = 12_000
+LOW_TROOP_VILLAGE_TTL_SECONDS = 30 * 60
 # Rows the game refused one by one are tried again soon, not on their next 10-minute clock.
 ROW_REFUSED_RETRY_SECONDS = (5, 8)
 SEND_REQUEST_TIMEOUT_MS = 4_800
@@ -88,6 +93,7 @@ class SendLane:
         self.active_last_round: set[str] = set()
         self.backoff: dict[str, float] = {}
         self.row_retry: dict[str, float] = {}
+        self.low_troop_villages: dict[int, float] = {}
 
     def begin_send(self) -> None:
         with self._cond:
@@ -184,6 +190,11 @@ def send_rows(page, list_id, slot_ids, *, allow_whole_list: bool = False, timeou
         button = farm._farm_list_wrapper(page, int(list_id)).locator(".farmListHeader button.startFarmList")
         if button.count() == 0:
             return {"ok": False, "reason": "start button missing"}
+        try:
+            if farm._is_disabled(button.first) or (hasattr(button.first, "is_disabled") and button.first.is_disabled()):
+                return {"ok": False, "reason": "start button disabled"}
+        except Exception:
+            pass
         verdict: dict = {}
 
         def guard(route, request) -> None:
@@ -755,6 +766,7 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     lane.backoff = {key: until for key, until in lane.backoff.items() if until > now}
     # Rows the game refused (no troops for them) wait on their own, so they never sink the rest of their list.
     lane.row_retry = {key: until for key, until in lane.row_retry.items() if until > now}
+    lane.low_troop_villages = {vid: until for vid, until in getattr(lane, "low_troop_villages", {}).items() if until > now}
 
     def sendable_rows() -> dict:
         return {
@@ -797,6 +809,11 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         farm_list = lists.get(list_id) or {"id": list_id}
         name = farm_list.get("name") or list_id
         rows = batch["slots"]
+        batch_kind = _list_kind_for_priority(farm_list, rows_by_list.get(list_id, []))
+        if batch.get("surplus_village") is None and batch_kind != "oasis":
+            _bvid = farm_list.get("village_id")
+            if _bvid is not None and int(_bvid) in lane.low_troop_villages:
+                batch = dict(batch, surplus_village=int(_bvid))
         if batch.get("surplus_village") is not None:
             svid = int(batch["surplus_village"])
             if svid not in surplus_home:
@@ -883,22 +900,32 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
             if len(live_rows(every_open, send_blocked)) < len(every_open):
                 continue  # A held row would go along; the hold is short, try next round.
             rows, whole_ok = every_open, True
+        is_oasis_batch = batch_kind == "oasis"
+        req_timeout_ms = SEND_REQUEST_TIMEOUT_MS if is_oasis_batch else NON_OASIS_SEND_REQUEST_TIMEOUT_MS
         lane.begin_send()
         try:
             try:
                 result = send_rows(
                     page, list_id, [slot["slot_id"] for slot in rows], allow_whole_list=whole_ok,
-                    timeout_ms=SEND_REQUEST_TIMEOUT_MS,
+                    timeout_ms=req_timeout_ms,
                 )
             except Exception as error:
                 result = {"ok": False, "reason": type(error).__name__, "not_sent": True}
             sent_at = clock()
             if not result.get("ok"):
+                reason_str = str(result.get("reason") or "")
                 if "arrivals" in result:
                     # The game answered and refused the whole request: these rows wait, the rest of the list does not.
+                    if not is_oasis_batch and "足夠" in reason_str:
+                        _rvid = farm_list.get("village_id")
+                        if _rvid is not None:
+                            lane.low_troop_villages[int(_rvid)] = sent_at + LOW_TROOP_VILLAGE_TTL_SECONDS
+                        refuse_wait = SURPLUS_HOLD_BACKOFF_SECONDS
+                    else:
+                        refuse_wait = RETRY_SECONDS
                     for slot in rows:
-                        lane.row_retry[row_key(slot)] = sent_at + rng.uniform(*RETRY_SECONDS)
-                    if classify_list(rows_by_list.get(list_id, []))[0] == "oasis" and "足夠" in str(result.get("reason") or ""):
+                        lane.row_retry[row_key(slot)] = sent_at + rng.uniform(*refuse_wait)
+                    if classify_list(rows_by_list.get(list_id, []))[0] == "oasis" and "足夠" in reason_str:
                         # A whole refusal does not say which rows are too many: note what this batch needed, and
                         # the troop plan closes from the tail as many rows as the shortfall takes.
                         need: dict = {}
@@ -908,7 +935,10 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                         state.setdefault("refused_rows", {})[f"list:{list_id}"] = {"at": sent_at, "need": need, "rows": len(rows)}
                         refused_saved = True
                 else:
-                    wait = TIMEOUT_RETRY_SECONDS if result.get("not_sent") else RETRY_SECONDS
+                    if result.get("not_sent"):
+                        wait = TIMEOUT_RETRY_SECONDS if is_oasis_batch else NON_OASIS_TIMEOUT_RETRY_SECONDS
+                    else:
+                        wait = RETRY_SECONDS
                     lane.backoff[list_id] = sent_at + rng.uniform(*wait)
                 if result.get("whole") and not lane.whole_list_only:
                     lane.whole_list_only = True
@@ -926,7 +956,7 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                 if refused_saved:
                     save_send_state(state, notes, stamped, True)
                     refused_saved = False
-                print(f"send {name} failed {result.get('reason')}", flush=True)
+                print(f"send {name} failed {result.get('reason')} list={list_id} village={farm_list.get('village_id')}", flush=True)
                 continue
             times, refused = arrivals_by_key(rows, result.get("arrivals"))
             done = [row_key(slot) for slot in rows if row_key(slot) not in refused]

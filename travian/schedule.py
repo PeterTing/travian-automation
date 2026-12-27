@@ -55,3 +55,21 @@ def enqueue_due(tasks, inflight, now: float | None = None) -> None:
             task["inflight"] = key
             tasks.put(task)
             print(f"queued {module.name} for {chat_id}", flush=True)
+
+
+def reschedule_automation_after_finish(name: str, *, now: float | None = None) -> None:
+    """Set the next automation clock AFTER a run finishes so long runs never chain back-to-back."""
+    if not name or name == "farm_list":
+        return
+    config = load()
+    auto = (config.get("automations") or {}).get(name) or {}
+    if "interval_min" not in auto or "interval_max" not in auto:
+        return
+    low, high = sorted((int(auto["interval_min"]), int(auto["interval_max"])))
+    delay = random.randint(low, high)
+    when = (time.time() if now is None else float(now)) + delay
+
+    def mutate(data, clock=name, due=when):
+        data.setdefault("clocks", {})[clock] = due
+
+    update(mutate)
