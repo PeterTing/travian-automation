@@ -1587,6 +1587,7 @@ def _order_sync_actions_fairly(
     *,
     live_slots_here: dict[int, dict] | None = None,
     full_upsize_vids: set[int] | None = None,
+    absent_vids: set[int] | None = None,
     reserved_add_move: int = 16,
 ) -> list[Any]:
     """Order non-delete sync actions so routine troop tweaks never starve adds or full-bag upsizes.
@@ -1594,12 +1595,13 @@ def _order_sync_actions_fairly(
     Priority order:
       1. Reopen inactive rows that should be active.
       2. Full-bag upsizes (haul_source == 'raid_history_full_upsize').
-      3. Reserved add/move slots (onboarding missing scouted lootable targets).
+      3. Reserved add/move slots (truly absent targets first, then moves, then other adds).
       4. Routine troop-count tweaks (update_troops).
       5. Remaining add/move slots.
     """
     slots_here = live_slots_here or {}
     upsize_set = full_upsize_vids or set()
+    absent_set = absent_vids or set()
     reopens: list[Any] = []
     upsizes: list[Any] = []
     add_moves: list[Any] = []
@@ -1624,7 +1626,12 @@ def _order_sync_actions_fairly(
             routine_updates.append(a)
     reopens.sort(key=lambda a: (0 if str(a.action) == "update_troops" else 1, -float(a.efficiency_ratio or 0.0), int(a.village_id)))
     upsizes.sort(key=lambda a: (-float(a.efficiency_ratio or 0.0), int(a.village_id)))
-    add_moves.sort(key=lambda a: (0 if str(a.action) == "move" else 1, -float(a.efficiency_ratio or 0.0), int(a.village_id)))
+    add_moves.sort(key=lambda a: (
+        0 if (str(a.action) == "add" and int(a.village_id) in absent_set)
+        else (1 if str(a.action) == "move" else 2),
+        -float(a.efficiency_ratio or 0.0),
+        int(a.village_id),
+    ))
     routine_updates.sort(key=lambda a: (-float(a.efficiency_ratio or 0.0), int(a.village_id)))
     cap = max(0, int(reserved_add_move))
     return reopens + upsizes + add_moves[:cap] + routine_updates + add_moves[cap:] + noops
@@ -1657,6 +1664,7 @@ def apply_tiered_sync_plan(
         "dry_run": bool(dry_run),
         "created_lists": [],
         "added": 0,
+        "added_coords": [],
         "deactivated": 0,
         "deleted": 0,
         "deferred_running": 0,
@@ -1778,6 +1786,7 @@ def apply_tiered_sync_plan(
                 if ok:
                     existing_coords.add(coord)
                     summary["added"] += 1
+                    summary["added_coords"].append(coord)
                     applied += 1
                     if store is not None and server:
                         store.update_target(server, act.village_id, farm_list_name=act.to_list, slot_active=1 if act.active else 0)
@@ -1962,6 +1971,7 @@ def apply_tiered_sync_plan(
                 if ok:
                     existing_coords.add(coord)
                     summary["added"] += 1
+                    summary["added_coords"].append(coord)
                     applied += 1
                     if store is not None and server:
                         store.update_target(server, act.village_id, farm_list_name=act.to_list, slot_active=1 if act.active else 0)
@@ -4203,6 +4213,26 @@ def run_dead_farm_cycle(
                 _best = max(_owners)
                 canonical_owner[_c] = -_best[1]
 
+    _coord_by_tvid_sync = {int(t["village_id"]): (int(t["x"]), int(t["y"])) for t in all_targets}
+    _waiting_names_lc = {
+        str(pending_list_name or "").strip().lower(),
+        "auto-dead-waiting",
+        "auto-dead-pending",
+    }
+    waiting_inactive_by_coord: dict[tuple[int, int], set[int]] = {}
+    non_waiting_by_coord: dict[tuple[int, int], set[int]] = {}
+    for _svid, _smap in (effective_slots_by_village or {}).items():
+        for _tvid, _meta in (_smap or {}).items():
+            _c = _coord_by_tvid_sync.get(int(_tvid))
+            if _c is None:
+                continue
+            _lname_lc = str(_meta.get("list_name") or "").strip().lower()
+            if (not bool(_meta.get("active"))) and _lname_lc in _waiting_names_lc:
+                waiting_inactive_by_coord.setdefault(_c, set()).add(int(_svid))
+            else:
+                non_waiting_by_coord.setdefault(_c, set()).add(int(_svid))
+    transfer_from_waiting_by_vid: dict[int, set[tuple[int, int]]] = {}
+
     sync_plans: dict[int, TieredSyncPlan] = {}
     for vid, vplan in per_village_plans.items():
         ft_opts = fast_track_by_raider.get(vid, [])
@@ -4222,13 +4252,28 @@ def run_dead_farm_cycle(
             # and not re-allocated stays off on a tier list forever.
             | live_vids_here
         )
-        other_managed: set[tuple[int, int]] = set()
+        other_live_coords: set[tuple[int, int]] = set()
         for ovid, ocoords in managed_by_vid.items():
             if ovid != vid:
-                other_managed.update(ocoords)
-        # Rows moved here by surplus rebalance may still sit (inactive) on their old village.
-        other_managed -= {c for c in rebalanced_coords if rebalanced_to.get(c) == vid}
-        # Rows moved away from this village or owned by another village must be deactivated here.
+                other_live_coords.update(ocoords)
+        transfer_from_waiting = {
+            c
+            for c in waiting_inactive_by_coord
+            if canonical_owner.get(c) == vid
+            and not (non_waiting_by_coord.get(c, set()) - {vid})
+            and c not in external_coords
+            and c not in managed_by_vid.get(vid, set())
+        }
+        transfer_from_waiting_by_vid[vid] = transfer_from_waiting
+        # Rows moved here by surplus rebalance or waiting-list ownership transfer may still sit
+        # (inactive) on their old village until this village actually adds them.
+        other_managed = (
+            other_live_coords
+            - {c for c in rebalanced_coords if rebalanced_to.get(c) == vid}
+            - transfer_from_waiting
+        )
+        # Rows moved away from this village or owned by another village must be deactivated here
+        # (and only deleted once another village actually holds a live slot for the coordinate).
         moved_away = {c for c in rebalanced_coords if rebalanced_from.get(c) == vid}
         deact_here = {c for c, owner in canonical_owner.items() if owner != vid} | moved_away
         sync_plans[vid] = build_tiered_sync_plan(
@@ -4251,6 +4296,7 @@ def run_dead_farm_cycle(
             trust_live_slots=(live_slots_by_village is not None),
             excluded_village_ids=excluded_vids,
             delete_ineligible=True,
+            other_village_live_coords=other_live_coords,
         )
 
     # 3c. 「先加但預設停用」: qualified probe/tier rows that do not fit the village surplus (home troops
@@ -4758,7 +4804,8 @@ def run_dead_farm_cycle(
                 rest_actions,
                 live_slots_here=(effective_slots_by_village or {}).get(int(vid), {}) or {},
                 full_upsize_vids=_full_upsize_vids,
-                reserved_add_move=16,
+                absent_vids=set(_target_by_vid_sync.keys()) - _live_vid_set,
+                reserved_add_move=28,
             )
             try:
                 _here = (effective_slots_by_village or {}).get(vid, {}) or {}
@@ -4792,10 +4839,11 @@ def run_dead_farm_cycle(
                         and c not in external_coords
                         and c not in managed_by_vid.get(vid, set())
                     }
+                    - transfer_from_waiting_by_vid.get(vid, set())
                 ),
                 dry_run=effective_dry_run,
-                max_actions=30,
-                max_seconds=65.0,
+                max_actions=45,
+                max_seconds=120.0,
                 store=db,
                 server=server,
             )
@@ -4803,6 +4851,7 @@ def run_dead_farm_cycle(
             if prev:
                 prev["created_lists"] = list(prev.get("created_lists") or []) + list(rres.get("created_lists") or [])
                 prev["added"] = int(prev.get("added", 0)) + int(rres.get("added", 0))
+                prev["added_coords"] = list(prev.get("added_coords") or []) + list(rres.get("added_coords") or [])
                 prev["deactivated"] = int(prev.get("deactivated", 0)) + int(rres.get("deactivated", 0))
                 prev["deleted"] = int(prev.get("deleted", 0)) + int(rres.get("deleted", 0))
                 prev["updated"] = int(prev.get("updated", 0)) + int(rres.get("updated", 0))
@@ -4810,6 +4859,54 @@ def run_dead_farm_cycle(
                 prev["errors"] = list(prev.get("errors") or []) + list(rres.get("errors") or [])
             else:
                 ui_sync_results[vid] = rres
+
+        # Immediately remove old inactive waiting-list copies ONLY for coords that a destination
+        # village successfully added in Pass 4b (zero drop risk if an add was deferred or failed).
+        _added_owner_by_coord: dict[tuple[int, int], int] = {}
+        for _dv, _dv_res in ui_sync_results.items():
+            for _ac in _dv_res.get("added_coords") or []:
+                _xy = (int(_ac[0]), int(_ac[1]))
+                if _xy in waiting_inactive_by_coord and (waiting_inactive_by_coord[_xy] - {int(_dv)}):
+                    _added_owner_by_coord[_xy] = int(_dv)
+        if _added_owner_by_coord:
+            from travian.modules.farm_list import open_farm_lists as _cleanup_open_lists
+            _fl_name_by_id = {
+                int(fl["id"]): str(fl.get("name") or "").strip()
+                for fl in (live_farm_lists or [])
+                if fl.get("id") is not None
+            }
+            _fl_vid_by_id = {
+                int(fl["id"]): int(fl["village_id"])
+                for fl in (live_farm_lists or [])
+                if fl.get("id") is not None and fl.get("village_id") is not None
+            }
+            _old_wait_deleted = []
+            for _sl in live_slots or []:
+                if _sl.get("x") is None or _sl.get("y") is None or _sl.get("list_id") is None or _sl.get("slot_id") is None:
+                    continue
+                _xy = (int(_sl["x"]), int(_sl["y"]))
+                _new_owner = _added_owner_by_coord.get(_xy)
+                if _new_owner is None or bool(_sl.get("active")) or _slot_has_running_attacks(_sl):
+                    continue
+                _lid = int(_sl["list_id"])
+                _lname = str(_sl.get("list_name") or _fl_name_by_id.get(_lid, "")).strip()
+                _svid = int(_sl["village_id"]) if _sl.get("village_id") is not None else _fl_vid_by_id.get(_lid)
+                if _svid == _new_owner or _lname.lower() not in _waiting_names_lc:
+                    continue
+                try:
+                    _ok = _delete_slot_from_managed_list_ui(page, _lid, _sl["slot_id"], _lname)
+                    if not _ok:
+                        _cleanup_open_lists(page, fresh=True)
+                        _ok = _delete_slot_from_managed_list_ui(page, _lid, _sl["slot_id"], _lname)
+                    if _ok:
+                        ui_sync_results[_new_owner]["deleted"] = int(ui_sync_results[_new_owner].get("deleted", 0)) + 1
+                        _old_wait_deleted.append(f"{_lname}:{_xy[0]}|{_xy[1]}@{_svid}->{_new_owner}")
+                except Exception as _dexc:
+                    ui_sync_results[_new_owner].setdefault("errors", []).append(
+                        f"cleanup_old_waiting:{_xy[0]}|{_xy[1]}:{_dexc}"
+                    )
+            if _old_wait_deleted:
+                print("dead_farm: removed transferred waiting rows " + " ".join(_old_wait_deleted[:30]), flush=True)
 
     # The sync above ran on the snapshot taken before the UI changes, so re-read the managed
     # lists afterwards and write the final in-game list/active state back to SQLite.
@@ -4926,6 +5023,7 @@ def run_dead_farm_cycle(
                         if fl.get("id") is not None and fl.get("village_id") is not None
                     }
             _LIVE_SYNC_SEEN.clear()
+            _seen_managed_tvids: set[int] = set()
             for sl in after.get("slots") or []:
                 if sl.get("x") is None or sl.get("y") is None or sl.get("list_id") is None:
                     continue
@@ -4937,7 +5035,20 @@ def run_dead_farm_cycle(
                 tvid = _vid_by_xy.get((int(sl["x"]), int(sl["y"])))
                 if svid is None or tvid is None:
                     continue
+                _seen_managed_tvids.add(int(tvid))
                 _sync_live_slot_state(db, server, tvid, lname, bool(sl.get("active")), pending_list_name, failed_list_name)
+            if after_lists and after.get("slots") and _seen_managed_tvids:
+                _cleared_stale = 0
+                for _t in db.list_targets(server):
+                    _fln = str(_t.get("farm_list_name") or "").strip()
+                    if not _fln or not is_managed_dead_farm_list(_fln):
+                        continue
+                    _tvid = int(_t["village_id"])
+                    if _tvid not in _seen_managed_tvids:
+                        db.update_target(server, _tvid, farm_list_name="", slot_active=0)
+                        _cleared_stale += 1
+                if _cleared_stale:
+                    print(f"dead_farm: cleared {_cleared_stale} stale DB managed farm_list_name entries absent in game", flush=True)
         except Exception as exc:
             print(f"dead_farm: post-sync live reread failed: {type(exc).__name__}", flush=True)
 
@@ -5368,6 +5479,7 @@ def run_dead_farm_cycle(
     ui_added = sum(int(v.get("added", 0)) for v in ui_sync_results.values())
     ui_updated = sum(int(v.get("updated", 0)) for v in ui_sync_results.values())
     ui_deactivated = sum(int(v.get("deactivated", 0)) for v in ui_sync_results.values())
+    ui_deleted = sum(int(v.get("deleted", 0)) for v in ui_sync_results.values())
     ui_deferred_budget = sum(int(v.get("deferred_budget", 0)) for v in ui_sync_results.values())
     ui_created = sum(len(v.get("created_lists", [])) for v in ui_sync_results.values())
     ui_errors = [err for v in ui_sync_results.values() for err in (v.get("errors") or [])]
@@ -5378,7 +5490,8 @@ def run_dead_farm_cycle(
         f"existing_coords={len(all_existing_coords)} "
         f"scouts_sent={scouts_sent}/{len(scout_dispatches)} "
         f"raiders={len(per_village_plans)} ui_created={ui_created} ui_added={ui_added} "
-        f"ui_updated={ui_updated} ui_deactivated={ui_deactivated} ui_deferred={ui_deferred_budget} ui_errors={len(ui_errors)}",
+        f"ui_updated={ui_updated} ui_deactivated={ui_deactivated} ui_deleted={ui_deleted} "
+        f"ui_deferred={ui_deferred_budget} ui_errors={len(ui_errors)}",
         flush=True,
     )
     if ui_errors:

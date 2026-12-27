@@ -102,6 +102,7 @@ def build_tiered_sync_plan(
     trust_live_slots: bool = False,
     excluded_village_ids: set[int] | None = None,
     delete_ineligible: bool = False,
+    other_village_live_coords: set[tuple[int, int]] | None = None,
 ) -> TieredSyncPlan:
     """Compute deterministic farm-list create/add/move/update/deactivate diff plan."""
     alloc_by_vid = {opt.target_village_id: opt for opt in allocations}
@@ -112,6 +113,11 @@ def build_tiered_sync_plan(
     slots_map = existing_slots_by_vid or {}
     excl = {(int(cx), int(cy)) for cx, cy in (excluded_coords or set())}
     deact = {(int(cx), int(cy)) for cx, cy in (deactivate_coords or set())}
+    other_live = (
+        {(int(cx), int(cy)) for cx, cy in other_village_live_coords}
+        if other_village_live_coords is not None
+        else None
+    )
 
     needed_lists: set[str] = set()
     actions: list[TieredSlotAction] = []
@@ -124,7 +130,8 @@ def build_tiered_sync_plan(
         cur_slot_pre = slots_map.get(vid)
         if (x, y) in deact:
             if has_live_slots and cur_slot_pre and cur_slot_pre.get("list_name"):
-                if delete_ineligible:
+                has_dest_live = ((x, y) in other_live) if other_live is not None else True
+                if delete_ineligible and has_dest_live:
                     actions.append(TieredSlotAction(
                         action="delete",
                         village_id=vid,
