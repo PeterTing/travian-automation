@@ -206,7 +206,7 @@ class TestT76Patrol1421RootCauses(unittest.TestCase):
             TieredSlotAction("add", 4, 4, 4, None, "auto-dead-probe", "t1", 5, True, 0.5, "probe"),
         ]
         ordered = _order_sync_actions_fairly(actions, live_slots_here={}, absent_vids={4}, reserved_add_move=4)
-        self.assertEqual([a.village_id for a in ordered], [4, 3, 2, 1])
+        self.assertEqual([a.village_id for a in ordered], [3, 4, 2, 1])
 
 
 if __name__ == "__main__":

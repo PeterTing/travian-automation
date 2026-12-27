@@ -49,9 +49,9 @@ class TestT76Patrol1623RootCauses(unittest.TestCase):
         )
         est1, src1 = estimate_raw_haul(t1, m1)
         self.assertEqual(src1, "raid_history_full_upsize")
-        self.assertAlmostEqual(est1, 320.0, places=1)
+        self.assertAlmostEqual(est1, 2400.0, places=1)
 
-        # Mirrors 166|-80: steady lagged at 120 while last raid jumped to 240/240 -> base=240, scales to 960.
+        # Mirrors 166|-80: steady lagged at 120 while last raid jumped to 240/240 -> scales to 2400.
         t2 = {"village_id": 16466, "resources_json": json.dumps({"total": 25200})}
         m2 = RaidMetrics(
             village_id=16466, window_hours=24.0, raid_count=33, total_haul=5534,
@@ -62,7 +62,7 @@ class TestT76Patrol1623RootCauses(unittest.TestCase):
         )
         est2, src2 = estimate_raw_haul(t2, m2)
         self.assertEqual(src2, "raid_history_full_upsize")
-        self.assertAlmostEqual(est2, 960.0, places=1)
+        self.assertAlmostEqual(est2, 2400.0, places=1)
 
         # Mirrors -67|-97: steady=100, last=210/210, streak=1, total=964 -> scales above 210 to 482.
         t3 = {"village_id": 18585, "resources_json": json.dumps({"total": 964})}
@@ -169,6 +169,42 @@ class TestT76Patrol1623RootCauses(unittest.TestCase):
         )
         self.assertEqual(len(plans), 1)
         self.assertEqual((plans[0].target_x, plans[0].target_y), (21, 104))
+
+    def test_cross_village_waiting_transfer_prioritized_before_absent_adds(self) -> None:
+        from travian.automations.dead_farm import _order_sync_actions_fairly
+        from travian.modules.dead_farm_sync import TieredSlotAction
+
+        actions = [
+            TieredSlotAction("add", 101, 19, 41, None, "auto-dead-probe", "t1", 2, True, 0.33, "probe"),
+            TieredSlotAction("add", 102, 47, 104, None, "auto-dead-probe", "t1", 2, True, 2.92, "probe"),
+        ]
+        ordered = _order_sync_actions_fairly(
+            actions,
+            live_slots_here={},
+            absent_vids={101},
+            waiting_transfer_coords={(47, 104)},
+            reserved_add_move=10,
+        )
+        self.assertEqual([a.village_id for a in ordered], [102, 101])
+
+    def test_cranny_hold_rescout_uses_resources_only_when_wall_known_and_no_defenders(self) -> None:
+        from travian.modules.dead_farm_scout import (
+            SCOUT_MODE_RESOURCES,
+            STATE_SCOUT_FAILED_INACTIVE,
+            plan_next_scouts,
+        )
+
+        self._seed(
+            16824, 33, 47,
+            state=STATE_SCOUT_FAILED_INACTIVE,
+            wall_level=1, residence_level=None, palace_level=None, command_center_level=None,
+            has_defenders=0,
+            fail_reason="zero_haul_cranny:500",
+            next_scout_after=500.0,
+        )
+        acts = plan_next_scouts(self.store, SERVER, now=1000.0, limit=10)
+        self.assertEqual(len(acts), 1)
+        self.assertEqual(acts[0].mode, SCOUT_MODE_RESOURCES)
 
 
 if __name__ == "__main__":

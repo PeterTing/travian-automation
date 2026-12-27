@@ -1591,6 +1591,7 @@ def _order_sync_actions_fairly(
     live_slots_here: dict[int, dict] | None = None,
     full_upsize_vids: set[int] | None = None,
     absent_vids: set[int] | None = None,
+    waiting_transfer_coords: set[tuple[int, int]] | None = None,
     reserved_add_move: int = 16,
 ) -> list[Any]:
     """Order non-delete sync actions so routine troop tweaks never starve adds or full-bag upsizes.
@@ -1605,6 +1606,7 @@ def _order_sync_actions_fairly(
     slots_here = live_slots_here or {}
     upsize_set = full_upsize_vids or set()
     absent_set = absent_vids or set()
+    waiting_xy = {(int(cx), int(cy)) for cx, cy in (waiting_transfer_coords or set())}
     reopens: list[Any] = []
     upsizes: list[Any] = []
     add_moves: list[Any] = []
@@ -1631,11 +1633,14 @@ def _order_sync_actions_fairly(
     upsizes.sort(key=lambda a: (-float(a.efficiency_ratio or 0.0), int(a.village_id)))
     def _is_waiting_transfer(a: Any) -> bool:
         fl = str(getattr(a, "from_list", "") or "").strip().lower()
-        return str(a.action) in ("add", "move") and ("waiting" in fl or "pending" in fl)
+        xy = (int(getattr(a, "x", 0) or 0), int(getattr(a, "y", 0) or 0))
+        return str(a.action) in ("add", "move") and (
+            "waiting" in fl or "pending" in fl or xy in waiting_xy
+        )
 
     add_moves.sort(key=lambda a: (
-        0 if (str(a.action) == "add" and int(a.village_id) in absent_set)
-        else (1 if _is_waiting_transfer(a)
+        0 if _is_waiting_transfer(a)
+        else (1 if (str(a.action) == "add" and int(a.village_id) in absent_set)
               else (2 if str(a.action) == "move" else 3)),
         -float(a.efficiency_ratio or 0.0),
         int(a.village_id),
@@ -4841,7 +4846,8 @@ def run_dead_farm_cycle(
                 live_slots_here=(effective_slots_by_village or {}).get(int(vid), {}) or {},
                 full_upsize_vids=_full_upsize_vids,
                 absent_vids=set(_target_by_vid_sync.keys()) - _live_vid_set,
-                reserved_add_move=60,
+                waiting_transfer_coords=transfer_from_waiting_by_vid.get(vid, set()),
+                reserved_add_move=120,
             )
             try:
                 _here = (effective_slots_by_village or {}).get(vid, {}) or {}
@@ -4878,8 +4884,8 @@ def run_dead_farm_cycle(
                     - transfer_from_waiting_by_vid.get(vid, set())
                 ),
                 dry_run=effective_dry_run,
-                max_actions=90,
-                max_seconds=240.0,
+                max_actions=150,
+                max_seconds=480.0,
                 store=db,
                 server=server,
             )
@@ -5441,6 +5447,10 @@ def run_dead_farm_cycle(
                     continue
                 _cblk_q = _cata_cranny_block(_ct, require_cranny_intel=True)
                 if _cblk_q == "cranny_gt_warehouse":
+                    continue
+                from travian.modules.observation_scout import _resources as _cq_res, lootable_above_cranny as _cq_loot
+                _cq_l = _cq_loot(_cq_res(_ct))
+                if _cq_l is not None and _cq_l <= 0:
                     continue
                 _blk_q = _cata_intel_block(_ct, now=ts, max_intel_age_hours=cata_max_intel_age, require_fresh_intel=True)
                 if _blk_q:

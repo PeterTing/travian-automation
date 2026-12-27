@@ -674,9 +674,9 @@ def plan_next_scouts(
                 if (
                     is_cranny_hold_reason(reason)
                     and target.get("has_defenders") == 0
-                    and has_complete_defense_intel(target)
+                    and (has_complete_defense_intel(target) or target.get("wall_level") is not None)
                 ):
-                    # Defense buildings are already known clean; recheck resources directly.
+                    # Defense is already known clean; recheck resources directly without a 2-stage loop.
                     store.update_target(
                         server,
                         vid,

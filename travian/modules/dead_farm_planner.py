@@ -252,7 +252,13 @@ def estimate_raw_haul(
                             except Exception:
                                 scouted_loot = 0.0
                         if scouted_loot > upsized:
-                            upsized = max(upsized, min(scouted_loot * 0.5, base * 4.0))
+                            if recent_streak >= 6:
+                                cap = max(base * 8.0, min(scouted_loot * 0.15, 2400.0))
+                            elif recent_streak >= 4:
+                                cap = max(base * 4.0, min(scouted_loot * 0.10, 1500.0))
+                            else:
+                                cap = base * 4.0
+                            upsized = max(upsized, min(scouted_loot * 0.5, cap))
                     return round(upsized, 2), "raid_history_full_upsize"
                 return float(steady), "raid_history_steady"
             # Do not condemn a target to infinite waiting limbo after only 2 raids where the
