@@ -19,6 +19,7 @@ Rules for every farm list, oasis included:
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from pathlib import Path
@@ -305,6 +306,35 @@ def _zero_haul(slot: dict, ctx: dict, db_path, server: str) -> bool:
     restarted_at = observation_restarted_at(tgt)
     if str(tgt.get("fail_reason") or "").startswith("zero_haul_cranny"):
         return True
+    # Fresh scout after the latest recorded raid with lootable > 0: do not hold behind stale
+    # pre-scout/pre-demolition zero-haul raids (e.g. 65|122 wall demolished after earlier 0-hauls).
+    last_scout_at = float(tgt.get("last_scout_at") or 0.0)
+    if last_scout_at > 0.0 and tvid > 0:
+        from travian.modules.observation_scout import lootable_above_cranny
+        _rj_raw = tgt.get("resources_json")
+        _rj_dict = None
+        if isinstance(_rj_raw, dict):
+            _rj_dict = _rj_raw
+        elif _rj_raw:
+            try:
+                _parsed = json.loads(str(_rj_raw))
+                if isinstance(_parsed, dict):
+                    _rj_dict = _parsed
+            except (TypeError, ValueError):
+                _rj_dict = None
+        _lootable = lootable_above_cranny(_rj_dict)
+        if _lootable is not None and _lootable > 0:
+            try:
+                with _conn(db_path) as conn:
+                    _lr = conn.execute(
+                        "SELECT MAX(raided_at) FROM raid_history WHERE server = ? AND village_id = ?",
+                        (server.rstrip("/"), tvid),
+                    ).fetchone()
+                _last_raid_at = float((_lr[0] if _lr else 0.0) or 0.0)
+                if last_scout_at > _last_raid_at:
+                    return False
+            except sqlite3.Error:
+                pass
     streak = None if restarted_at > 0 else ctx["zero_streak"].get(tvid)
     if streak is None:
         streak = 0
@@ -905,8 +935,22 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
     # move, restore or deactivate from disposition (rows are only switched off by the check lane).
     from travian.modules.farm_rules import disabled_farm_list_ids
     _disabled_lists = disabled_farm_list_ids(lists)
+    _obs_exit_reasons = {
+        "observation_demolished_leave",
+        "observation_demolished_wall",
+        "observation_scout_restart",
+        "observation_restored_haul",
+        "duplicate_in_active_list",
+    }
     if _disabled_lists:
-        decisions = [d for d in decisions if str(d.get("list_id")) not in _disabled_lists]
+        decisions = [
+            d for d in decisions
+            if str(d.get("list_id")) not in _disabled_lists
+            or (
+                is_observation_list(d.get("list_name"))
+                and d.get("reason") in _obs_exit_reasons
+            )
+        ]
     for d in decisions:
         summary["reasons"][d["reason"]] = summary["reasons"].get(d["reason"], 0) + 1
     save_reasons(db_path, server, decisions, now)
@@ -982,6 +1026,27 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
                          and not is_holding_list(names_now.get(_int(sl.get("list_id")), ""))
                          and vid_now.get(_int(sl.get("list_id"))) == svid]
                 originals = cands
+            _src_disabled = str(d.get("list_id")) in _disabled_lists
+            if _src_disabled and not originals:
+                # Disabled village (e.g. 00-1C): never add a replacement row to its raiding lists.
+                # Delete the stale 觀察 copy once running == 0 so dead_farm manages the target on
+                # an enabled village.
+                obs_row = find_slot(cur_slots, d["list_id"], d["slot_id"])
+                if obs_row is None or running_attacks(obs_row):
+                    continue
+                if _delete(page, d["list_id"], d["slot_id"]):
+                    summary["deleted"].append(f"{_label(d)} ({d['reason']}:disabled_obs_exit)")
+                    actions += 1
+                    mutated = True
+                    print(
+                        f"farm disposition exited disabled observation {_label(d)} from 觀察#{d['list_id']} "
+                        f"reason={d.get('reason')} {d.get('detail') or ''}",
+                        flush=True,
+                    )
+                    cur_lists, cur_slots = _read_lists(page)
+                else:
+                    summary["errors"].append(f"restore_delete_disabled_obs:{_label(d)}")
+                continue
             if not originals:
                 dest = [lid for lid, n in names_now.items()
                         if vid_now.get(lid) == svid and not is_holding_list(n)

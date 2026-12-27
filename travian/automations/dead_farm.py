@@ -186,8 +186,11 @@ def send_scout_wave(
         spy_radio.first.check()
     confirm = page.locator("button#confirmSendTroops, button.rallyPointConfirm, button#btn_ok")
     if confirm.count() == 0:
-        # Give a slow confirm page one more moment before judging it missing.
-        page.wait_for_timeout(1500)
+        # Wait up to 5s for a slow confirm page before judging the button missing.
+        try:
+            confirm.first.wait_for(state="visible", timeout=5000)
+        except Exception:
+            pass
         confirm = page.locator("button#confirmSendTroops, button.rallyPointConfirm, button#btn_ok")
     if confirm.count() == 0:
         # The game stays on the send form and shows why (e.g. "這個座標沒有村莊" = no village at
@@ -1626,9 +1629,14 @@ def _order_sync_actions_fairly(
             routine_updates.append(a)
     reopens.sort(key=lambda a: (0 if str(a.action) == "update_troops" else 1, -float(a.efficiency_ratio or 0.0), int(a.village_id)))
     upsizes.sort(key=lambda a: (-float(a.efficiency_ratio or 0.0), int(a.village_id)))
+    def _is_waiting_transfer(a: Any) -> bool:
+        fl = str(getattr(a, "from_list", "") or "").strip().lower()
+        return str(a.action) in ("add", "move") and ("waiting" in fl or "pending" in fl)
+
     add_moves.sort(key=lambda a: (
         0 if (str(a.action) == "add" and int(a.village_id) in absent_set)
-        else (1 if str(a.action) == "move" else 2),
+        else (1 if _is_waiting_transfer(a)
+              else (2 if str(a.action) == "move" else 3)),
         -float(a.efficiency_ratio or 0.0),
         int(a.village_id),
     ))
@@ -2259,7 +2267,14 @@ def load_live_dead_farm_context(
         tribe = stub.tribe
         if not needed_tokens or village_matches_selector(stub, needed_tokens):
             try:
-                form_info = learn_village(page, stub.village_id) or {}
+                try:
+                    form_info = learn_village(page, stub.village_id) or {}
+                except Exception as _retry_exc:
+                    if any(tok in str(_retry_exc) for tok in ("NS_ERROR_FAILURE", "unknown error", "Timeout", "net::")):
+                        page.wait_for_timeout(1200)
+                        form_info = learn_village(page, stub.village_id) or {}
+                    else:
+                        raise
                 raw_home = _home_troops(page) or {}
                 troops = {str(k): int(v) for k, v in raw_home.items() if int(v or 0) > 0}
                 if form_info.get("tribe") is not None:
@@ -4843,7 +4858,7 @@ def run_dead_farm_cycle(
                 ),
                 dry_run=effective_dry_run,
                 max_actions=45,
-                max_seconds=120.0,
+                max_seconds=150.0,
                 store=db,
                 server=server,
             )

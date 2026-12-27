@@ -208,12 +208,37 @@ def estimate_raw_haul(
                             and recent_avg_fill is not None
                             and float(recent_avg_fill) >= 0.80
                         )
+                        or (
+                            raid_metrics.raid_count >= 3
+                            and recent_avg_fill is not None
+                            and float(recent_avg_fill) >= 0.90
+                        )
                     )
                 )
                 if is_full_capped:
-                    mult = 2.0 if recent_streak >= 4 else 1.5
+                    mult = (
+                        2.0
+                        if (
+                            recent_streak >= 4
+                            or (
+                                raid_metrics.raid_count >= 5
+                                and recent_streak == 0
+                                and recent_avg_fill is not None
+                                and float(recent_avg_fill) >= 0.95
+                            )
+                        )
+                        else 1.5
+                    )
                     return round(float(steady) * mult, 2), "raid_history_full_upsize"
                 return float(steady), "raid_history_steady"
+            # Do not condemn a target to infinite waiting limbo after only 2 raids where the
+            # first hauled loot and only the second returned 0 (e.g. [8, 0]).
+            if (
+                raid_metrics.raid_count == 2
+                and float(raid_metrics.avg_haul) > 0.0
+                and not bool(getattr(raid_metrics, "any_red_or_yellow", False))
+            ):
+                return float(raid_metrics.avg_haul), "raid_history_shrink"
             return 0.0, "raid_history_zero"
         if raid_metrics.avg_haul > 0.0:
             return float(raid_metrics.avg_haul), "raid_history_24h"
@@ -1346,8 +1371,63 @@ def rebalance_surplus_blocked_allocations(
                 tiered[int(dest.village_id)].append(best)
             moves.append((int(opt.target_village_id), src, int(dest.village_id), str(best.unit), int(best.wave_troops)))
 
+    # Also rescue targets left in unprofitable_village_ids solely because their nearest raider
+    # ran out of troops/units (e.g. 08 exhausted t1/t4/t6 while 02/07-1C/09-3C/10-Roman-3C hold idle troops).
+    unprof_map: dict[int, list[int]] = {vid: list(p.unprofitable_village_ids) for vid, p in plans.items()}
+    for src in list(unprof_map.keys()):
+        remaining_unprof: list[int] = []
+        for uvid in unprof_map[src]:
+            uvid_i = int(uvid)
+            target = targets_by_vid.get(uvid_i)
+            if target is None or str(target.get("state") or "") not in (STATE_SCOUTED_READY, STATE_ACTIVE):
+                remaining_unprof.append(uvid_i)
+                continue
+            if str(target.get("fail_reason") or "").startswith("zero_haul_cranny"):
+                remaining_unprof.append(uvid_i)
+                continue
+            m = metrics_map.get(uvid_i)
+            stage = "tier" if (m is not None and m.raid_count >= max(1, int(probe_min_raids))) else "probe"
+            tx, ty = int(target["x"]), int(target["y"])
+            # Do not yank rows actively running on src.
+            if current_active.get(int(src), {}).get(uvid_i):
+                remaining_unprof.append(uvid_i)
+                continue
+            placed = False
+            # Try active holder first if another enabled village already holds it.
+            holder = holder_map.get(uvid_i)
+            cand_order = []
+            if holder is not None and holder != src and holder in by_vid and holder in plans:
+                cand_order.append(by_vid[holder])
+            cand_order.extend(sorted(
+                (v for v in by_vid.values() if int(v.village_id) != src and int(v.village_id) != holder and int(v.village_id) in plans),
+                key=lambda v: (toroidal_distance(v.x, v.y, tx, ty, map_radius=map_radius), int(v.village_id)),
+            ))
+            for dest in cand_order:
+                budget = left.get(int(dest.village_id))
+                if budget is None:
+                    continue
+                alt = _best_owned(dest, target, stage, budget)
+                if alt is None:
+                    continue
+                budget[str(alt.unit)] -= max(1, int(alt.wave_troops or 0))
+                if stage == "probe":
+                    probes[int(dest.village_id)].append(alt)
+                else:
+                    tiered[int(dest.village_id)].append(alt)
+                moves.append((uvid_i, int(src), int(dest.village_id), str(alt.unit), int(alt.wave_troops)))
+                placed = True
+                break
+            if not placed:
+                remaining_unprof.append(uvid_i)
+        unprof_map[src] = remaining_unprof
+
     out = {
-        vid: replace(p, probe_allocations=probes[vid], tiered_allocations=tiered[vid])
+        vid: replace(
+            p,
+            probe_allocations=probes[vid],
+            tiered_allocations=tiered[vid],
+            unprofitable_village_ids=unprof_map[vid],
+        )
         for vid, p in plans.items()
     }
     return out, moves

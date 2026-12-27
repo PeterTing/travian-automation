@@ -1449,7 +1449,7 @@ class DeadFarmStore:
         ]
         recent_avg_fill = (sum(recent_fills) / len(recent_fills)) if recent_fills else None
         recent_full_streak = 0
-        for r in reversed(window_rows[-5:]):
+        for r in reversed(window_rows[-10:]):
             cap = int(r["carry_capacity"])
             sw = str(r["sword_color"]).lower()
             if sw == "green" and cap > 0 and (int(r["haul_total"]) / cap) >= 0.95:
