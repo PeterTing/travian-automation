@@ -1621,7 +1621,7 @@ def _order_sync_actions_fairly(
         meta = slots_here.get(vid) or {}
         if bool(getattr(a, "active", False)) and meta.get("active") is False:
             reopens.append(a)
-        elif act == "update_troops" and vid in upsize_set:
+        elif act in ("update_troops", "move") and vid in upsize_set:
             upsizes.append(a)
         elif act in ("add", "move"):
             add_moves.append(a)
@@ -4780,20 +4780,24 @@ def run_dead_farm_cycle(
             deact_actions = [a for a in splan.actions if a.action in ("deactivate", "delete")]
             if not deact_actions:
                 continue
-            dres = apply_tiered_sync_plan(
-                page,
-                vid,
-                _TieredSyncPlan(lists_to_create=[], actions=deact_actions),
-                farm_lists=live_farm_lists,
-                slots=live_slots,
-                global_existing_coords=all_existing_coords,
-                dry_run=effective_dry_run,
-                max_actions=SYNC_DELETE_MAX_ACTIONS_PER_VILLAGE,
-                max_seconds=SYNC_DELETE_MAX_SECONDS_PER_VILLAGE,
-                store=db,
-                server=server,
-            )
-            ui_sync_results[vid] = dres
+            try:
+                dres = apply_tiered_sync_plan(
+                    page,
+                    vid,
+                    _TieredSyncPlan(lists_to_create=[], actions=deact_actions),
+                    farm_lists=live_farm_lists,
+                    slots=live_slots,
+                    global_existing_coords=all_existing_coords,
+                    dry_run=effective_dry_run,
+                    max_actions=SYNC_DELETE_MAX_ACTIONS_PER_VILLAGE,
+                    max_seconds=SYNC_DELETE_MAX_SECONDS_PER_VILLAGE,
+                    store=db,
+                    server=server,
+                )
+                ui_sync_results[vid] = dres
+            except Exception as _sync_exc:
+                print(f"dead_farm: sync pass4a error village={vid} {type(_sync_exc).__name__}: {_sync_exc}", flush=True)
+                ui_sync_results[vid] = {"errors": [f"pass4a:{type(_sync_exc).__name__}:{_sync_exc}"]}
 
         # Troop-count corrections (e.g. shrinking an inflated unproven probe) go BEFORE adds/moves:
         # adds are slow UI dialogs and used to exhaust the per-village action/time budget first,
@@ -4867,28 +4871,32 @@ def run_dead_farm_cycle(
                 player_pause_blocked_sync.extend(_pp_blocked)
             if not splan.lists_to_create and not any(a.action != "noop" for a in rest_actions):
                 continue
-            rres = apply_tiered_sync_plan(
-                page,
-                vid,
-                _TieredSyncPlan(lists_to_create=splan.lists_to_create, actions=rest_actions),
-                farm_lists=live_farm_lists,
-                slots=live_slots,
-                global_existing_coords=(
-                    all_existing_coords
-                    - {
-                        c for c in rebalanced_coords
-                        if rebalanced_to.get(c) == vid
-                        and c not in external_coords
-                        and c not in managed_by_vid.get(vid, set())
-                    }
-                    - transfer_from_waiting_by_vid.get(vid, set())
-                ),
-                dry_run=effective_dry_run,
-                max_actions=150,
-                max_seconds=480.0,
-                store=db,
-                server=server,
-            )
+            try:
+                rres = apply_tiered_sync_plan(
+                    page,
+                    vid,
+                    _TieredSyncPlan(lists_to_create=splan.lists_to_create, actions=rest_actions),
+                    farm_lists=live_farm_lists,
+                    slots=live_slots,
+                    global_existing_coords=(
+                        all_existing_coords
+                        - {
+                            c for c in rebalanced_coords
+                            if rebalanced_to.get(c) == vid
+                            and c not in external_coords
+                            and c not in managed_by_vid.get(vid, set())
+                        }
+                        - transfer_from_waiting_by_vid.get(vid, set())
+                    ),
+                    dry_run=effective_dry_run,
+                    max_actions=150,
+                    max_seconds=480.0,
+                    store=db,
+                    server=server,
+                )
+            except Exception as _sync_exc:
+                print(f"dead_farm: sync pass4b error village={vid} {type(_sync_exc).__name__}: {_sync_exc}", flush=True)
+                rres = {"errors": [f"pass4b:{type(_sync_exc).__name__}:{_sync_exc}"]}
             prev = ui_sync_results.get(vid)
             if prev:
                 prev["created_lists"] = list(prev.get("created_lists") or []) + list(rres.get("created_lists") or [])

@@ -227,10 +227,26 @@ def _rally_slot_href(page) -> str | None:
     return None
 
 
-def _farm_list_ready(page) -> bool:
+FARM_LIST_OPEN_TIMEOUT_MS = 35_000
+
+
+def _wait_farm_list_container(page, timeout_ms: int = FARM_LIST_OPEN_TIMEOUT_MS) -> bool:
+    """Wait for the rally-point farm-list container, tolerating slow headless Linux hydration."""
     try:
-        page.locator("#rallyPointFarmList").wait_for(timeout=8_000)
+        page.locator("#rallyPointFarmList").wait_for(timeout=timeout_ms)
+        return True
     except Exception:
+        pass
+    try:
+        if page.locator("#rallyPointFarmList").count() > 0 or page.locator(".farmListWrapper").count() > 0:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _farm_list_ready(page) -> bool:
+    if not _wait_farm_list_container(page, timeout_ms=20_000):
         return False
     print(f"farm list opened via {page.url}", flush=True)
     return True
@@ -314,8 +330,13 @@ def open_village_lists(page, village_id) -> None:
     url = f"{SERVER}/building?id=16&tt=99"
     if village_id:
         url += f"&newdid={int(village_id)}"
-    _goto(page, url)
-    page.locator("#rallyPointFarmList").wait_for(timeout=15_000)
+    for attempt in range(2):
+        _goto(page, url)
+        if _wait_farm_list_container(page, FARM_LIST_OPEN_TIMEOUT_MS):
+            return
+        if attempt == 0:
+            page.wait_for_timeout(1_500)
+    raise RuntimeError(f"farm list page missing at {page.url}")
 
 
 def open_farm_lists(page, fresh: bool = False) -> None:
@@ -328,16 +349,18 @@ def open_farm_lists(page, fresh: bool = False) -> None:
         return
     if not gold_club_activated(page):
         raise RuntimeError("Gold Club is not activated")
-    _goto(page, f"{SERVER}/building?id=16&tt=99")
+    for attempt in range(2):
+        _goto(page, f"{SERVER}/building?id=16&tt=99")
+        if _wait_farm_list_container(page, FARM_LIST_OPEN_TIMEOUT_MS):
+            print(f"farm list opened via {page.url}", flush=True)
+            return
+        if attempt == 0:
+            page.wait_for_timeout(1_500)
     try:
-        page.locator("#rallyPointFarmList").wait_for(timeout=15_000)
-    except Exception as error:
-        try:
-            page.screenshot(path="/tmp/farm-open-fail.png", full_page=False)
-        except Exception:
-            pass
-        raise RuntimeError(f"farm list page missing at {page.url}") from error
-    print(f"farm list opened via {page.url}", flush=True)
+        page.screenshot(path="/tmp/farm-open-fail.png", full_page=False)
+    except Exception:
+        pass
+    raise RuntimeError(f"farm list page missing at {page.url}")
 
 
 def _ensure_farm_lists(page) -> None:
@@ -768,7 +791,10 @@ def activate_slot(page, list_id: int, slot_id) -> bool:
     try:
         menu.first.click(timeout=WAIT_FOR_TIMEOUT_MS)
     except Exception:
-        return False
+        try:
+            menu.first.evaluate("el => el.click()")
+        except Exception:
+            return False
     button = page.locator(".contextMenuWrapper button.entry.activate")
     if button.count() == 0:
         _dismiss_context_menu(page)
@@ -776,7 +802,10 @@ def activate_slot(page, list_id: int, slot_id) -> bool:
     try:
         button.first.click(timeout=WAIT_FOR_TIMEOUT_MS)
     except Exception:
-        return False
+        try:
+            button.first.evaluate("el => el.click()")
+        except Exception:
+            return False
     enabled = page.locator(f'tr.slot:not(.disabled):has(input[data-slot-id="{slot_id}"])')
     try:
         enabled.wait_for(timeout=WAIT_FOR_TIMEOUT_MS)
@@ -837,10 +866,16 @@ def _deactivate_row(page, row) -> dict | None:
         return None
     try:
         menu.first.scroll_into_view_if_needed(timeout=2_000)
+    except Exception:
+        pass
+    try:
         menu.first.click(timeout=WAIT_FOR_TIMEOUT_MS, force=True)
     except Exception as error:
-        _close_fail(f"menu_click:{type(error).__name__}")
-        return None
+        try:
+            menu.first.evaluate("el => el.click()")
+        except Exception:
+            _close_fail(f"menu_click:{type(error).__name__}")
+            return None
 
     button = page.locator(".contextMenuWrapper button.entry.deactivate")
     if button.count() == 0:
@@ -855,8 +890,11 @@ def _deactivate_row(page, row) -> dict | None:
     try:
         button.first.click(timeout=WAIT_FOR_TIMEOUT_MS, force=True)
     except Exception as error:
-        _close_fail(f"deactivate_click:{type(error).__name__}")
-        return None
+        try:
+            button.first.evaluate("el => el.click()")
+        except Exception:
+            _close_fail(f"deactivate_click:{type(error).__name__}")
+            return None
 
     disabled = page.locator(f'tr.slot.disabled:has(input[data-slot-id="{slot_id}"])')
     try:

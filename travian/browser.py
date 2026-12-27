@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from camoufox.sync_api import Camoufox
 from browserforge.fingerprints import Screen
 
-WAIT_FOR_TIMEOUT_MS = 5_000
+WAIT_FOR_TIMEOUT_MS = 10_000
 
 
 def _headless_enabled() -> bool:

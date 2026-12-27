@@ -61,7 +61,7 @@ RETRY_SECONDS = (90, 150)
 TIMEOUT_RETRY_SECONDS = (3, 5)
 # Rows the game refused one by one are tried again soon, not on their next 10-minute clock.
 ROW_REFUSED_RETRY_SECONDS = (5, 8)
-SEND_REQUEST_TIMEOUT_MS = 4_000
+SEND_REQUEST_TIMEOUT_MS = 4_800
 IDLE_POLL_SECONDS = 5
 # A non-oasis list whose rows were all held back by the oasis surplus reserve stays due, so without
 # a pause it was retried (village + farm-list page opened) every ~25 s. Hold it for about half a
@@ -201,9 +201,14 @@ def send_rows(page, list_id, slot_ids, *, allow_whole_list: bool = False, timeou
 
         page.route(SEND_API, guard)
         try:
+            try:
+                button.first.scroll_into_view_if_needed(timeout=2_000)
+            except Exception:
+                pass
+            click_timeout_ms = min(1_500, max(500, int(timeout_ms) // 3))
             with page.expect_request(SEND_API, timeout=timeout_ms) as asked:
                 try:
-                    button.first.click(timeout=4_000)
+                    button.first.click(timeout=click_timeout_ms, force=True)
                 except Exception:
                     button.first.evaluate("node => node.click()")
             request = asked.value
