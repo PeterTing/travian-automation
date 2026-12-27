@@ -403,6 +403,8 @@ def classify_rows(
     # Coordinates already active on any non-observation, non-oasis list, plus observation rows
     # leaving observation (so the matching original row is kept instead of bounced back).
     active_non_obs_xy: set[tuple[int, int]] = set()
+    active_non_cranny_by_xy: dict[tuple[int, int], dict] = {}
+    cranny_coords: set[tuple[int, int]] = set()
     obs_coords: set[tuple[int, int, int]] = set()
     obs_restart_coords: set[tuple[int, int, int]] = set()
     for sl in slots or []:
@@ -410,7 +412,9 @@ def classify_rows(
         if lid is None or sl.get("x") is None or sl.get("y") is None:
             continue
         xy = (int(sl["x"]), int(sl["y"]))
-        if lid in obs_lists:
+        if lid in cranny_lists:
+            cranny_coords.add(xy)
+        elif lid in obs_lists:
             svid = _int((info.get(lid) or {}).get("village_id"))
             if svid is not None:
                 obs_coords.add((svid, xy[0], xy[1]))
@@ -423,6 +427,7 @@ def classify_rows(
                     obs_restart_coords.add((svid, xy[0], xy[1]))
         elif not is_oasis_list(lid) and bool(sl.get("active")):
             active_non_obs_xy.add(xy)
+            active_non_cranny_by_xy.setdefault(xy, sl)
 
     decisions: list[dict] = []
     closed = (rules_state or {}).get("closed") or {}
@@ -463,6 +468,7 @@ def classify_rows(
                                   "detail": f"{owner.get('player_name') or ''} (pid={pid})"})
                 continue
 
+        _xy = (int(sl["x"]), int(sl["y"]))
         _tg = _target_for_slot(ctx, sl)
         if not oasis_list and lid not in cranny_lists and is_cranny_blocked(_tg):
             # Peter 2026-12-26: targets whose cranny exceeds warehouse live in the dedicated
@@ -470,12 +476,33 @@ def classify_rows(
             decisions.append({**d, "disposition": "move_cranny", "reason": "cranny_gt_warehouse_hold",
                               "detail": f"cranny_blocked fail={str((_tg or {}).get('fail_reason') or '')[:60]}"})
             continue
+        if not oasis_list and lid not in cranny_lists and lid not in obs_lists and _xy in cranny_coords:
+            _peer_haul = _latest_haul(sl)
+            if active and _peer_haul is not None and _peer_haul > 0 and _sword(sl) not in ("red", "yellow"):
+                # The copy in 「山洞大於倉庫」 lacks an observation_cranny_gt_warehouse stamp while
+                # this active formal row is yielding green loot; keep this row and let the cranny-list
+                # branch delete the stale copy so the two lists never coexist.
+                continue
+            decisions.append({**d, "disposition": "move_cranny", "reason": "cranny_gt_warehouse_hold",
+                              "detail": f"already_in_cranny_list fail={str((_tg or {}).get('fail_reason') or '-')[:60]}"})
+            continue
 
         if active:
             continue
 
         # --- inactive rows ---------------------------------------------------
         if lid in cranny_lists:
+            _peer = active_non_cranny_by_xy.get(_xy)
+            if _peer is not None and not is_cranny_blocked(_tg):
+                _peer_haul = _latest_haul(_peer)
+                if _peer_haul is not None and _peer_haul > 0 and _sword(_peer) not in ("red", "yellow"):
+                    decisions.append({
+                        **d,
+                        "disposition": "delete",
+                        "reason": "cranny_stale_hauled",
+                        "detail": f"active haul={_peer_haul} on list {_peer.get('list_id')}; remove stale cranny copy",
+                    })
+                    continue
             _detail = (
                 f"cranny_blocked fail={str((_tg or {}).get('fail_reason') or '')[:60]}"
                 if is_cranny_blocked(_tg)

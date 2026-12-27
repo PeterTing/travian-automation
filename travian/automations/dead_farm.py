@@ -3512,6 +3512,13 @@ def run_dead_farm_cycle(
                 continue
             item = raid_summary.get(tvid) or {}
             reason = str(t.get("fail_reason") or "")
+            from travian.modules.observation_scout import is_cranny_blocked
+
+            if is_cranny_blocked(t):
+                # Never overwrite observation_cranny_gt_warehouse with zero_haul_cranny:<until>;
+                # otherwise a later crop-overflow wave clears fail_reason and reopens the target.
+                zero_haul_locked.add(tvid)
+                continue
             restarted_at = 0.0
             if reason.startswith("observation_restarted:"):
                 from travian.modules.observation_scout import observation_restarted_at

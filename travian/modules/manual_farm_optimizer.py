@@ -1169,10 +1169,20 @@ def build_manual_optimization_plan(
 
         # Rows already copied to the observation list of the same source village are waiting to be
         # removed by farm disposition once their in-flight waves land; never reopen the original.
+        from travian.modules.farm_disposition import is_cranny_list
+
+        cranny_coords: set[tuple[int, int]] = set()
         obs_coords: set[tuple[int, int, int]] = set()
         obs_haul_back: set[tuple[int, int, int]] = set()
         for _fl in farm_lists or []:
-            if _fl.get("id") is None or "觀察" not in str(_fl.get("name") or ""):
+            if _fl.get("id") is None:
+                continue
+            if is_cranny_list(_fl.get("name")):
+                for _sl in rows_by_lid.get(int(_fl["id"]), []):
+                    if _sl.get("x") is not None and _sl.get("y") is not None:
+                        cranny_coords.add((int(_sl["x"]), int(_sl["y"])))
+                continue
+            if "觀察" not in str(_fl.get("name") or ""):
                 continue
             _svid = _fl.get("village_id")
             if _svid is None:
@@ -1211,6 +1221,8 @@ def build_manual_optimization_plan(
                 # Invariant: a coordinate present in 「觀察」 must never be active on another
                 # farm list. Wait for farm_disposition to remove the observation copy first.
                 if (svid, xy[0], xy[1]) in obs_coords:
+                    continue
+                if xy in cranny_coords:
                     continue
                 snap = snaps.get(xy)
                 # If snapshot_by_coord was provided and this coord is missing, target village is gone
