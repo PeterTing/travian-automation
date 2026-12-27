@@ -4460,7 +4460,13 @@ def run_dead_farm_cycle(
         )
         # Rows moved away from this village or owned by another village must be deactivated here
         # (and only deleted once another village actually holds a live slot for the coordinate).
-        moved_away = {c for c in rebalanced_coords if rebalanced_from.get(c) == vid}
+        # A same-village rebalance only switches the unit on the SAME village. It is not a
+        # move away: treating it as one excluded the target from its own village's sync plan,
+        # so absent lootable targets (live 11-Teuton-2C 19|41, 38|53, 8|52, -1|43) were never added.
+        moved_away = {
+            c for c in rebalanced_coords
+            if rebalanced_from.get(c) == vid and rebalanced_to.get(c) != vid
+        }
         deact_here = {c for c, owner in canonical_owner.items() if owner != vid} | moved_away
         sync_plans[vid] = build_tiered_sync_plan(
             db,
@@ -4556,6 +4562,14 @@ def run_dead_farm_cycle(
                 excluded_village_ids=excluded_vids,
                 waiting_list_name=pending_list_name,
                 existing_list_names=lists_by_vid.get(int(_vid), set()),
+                keep_active_village_ids={
+                    int(o.target_village_id)
+                    for o in (
+                        list(per_village_plans[_vid].tiered_allocations)
+                        + list(per_village_plans[_vid].probe_allocations)
+                    )
+                    if getattr(o, "haul_source", "") == "raid_history_full_upsize"
+                } if int(_vid) in per_village_plans else set(),
             )
             _surplus_budgets[int(_vid)] = dict(_budget)
             sync_plans[_vid] = _new_plan

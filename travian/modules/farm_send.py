@@ -644,6 +644,7 @@ def oasis_surplus_budget(
     artifact: float = 1.0,
     ts_level: int = 0,
     open_pending: int = 0,
+    reserve_steady: bool = True,
 ) -> dict[str, int]:
     """Unified per-village, per-unit dead-farm surplus budget (delegates to farm_rules)."""
     from travian.modules.farm_rules import dead_farm_surplus_budget
@@ -657,6 +658,7 @@ def oasis_surplus_budget(
         artifact=artifact,
         ts_level=ts_level,
         open_pending=open_pending,
+        reserve_steady=reserve_steady,
     )
 
 
@@ -671,6 +673,7 @@ def surplus_rows_for_auto_dead(
     artifact: float = 1.0,
     ts_level: int = 0,
     open_pending: int = 0,
+    reserve_steady: bool = True,
 ) -> list:
     """Rows of an auto-dead-* batch on an oasis village that fit the unified surplus budget."""
     if not home:
@@ -684,6 +687,7 @@ def surplus_rows_for_auto_dead(
         artifact=artifact,
         ts_level=ts_level,
         open_pending=open_pending,
+        reserve_steady=reserve_steady,
     )
     chosen = []
     ordered = sorted(rows, key=lambda r: sum(int(v or 0) for v in (r.get("troops") or {}).values()))
@@ -842,6 +846,10 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                 v_tribe = (patrol_villages.get(str(svid)) or {}).get("tribe")
             v_art, v_ts = _speed_inputs(state, str(svid), now)
             v_pending = int((state.get("open_pending") or {}).get(str(svid)) or 0)
+            # Ordinary manual lists only yield to the next oasis batch (home minus burst).
+            # The steady-demand cap on total owned can be 0 permanently on villages whose
+            # oasis steady need exceeds owned t5/t6 (live 09-3C fat rows=0/1 since 12-20).
+            reserve_steady = _list_kind_for_priority(farm_list, rows_by_list.get(list_id, [])) != "normal"
             fit = surplus_rows_for_auto_dead(
                 rows,
                 surplus_home[svid],
@@ -852,6 +860,7 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                 artifact=v_art,
                 ts_level=v_ts,
                 open_pending=v_pending,
+                reserve_steady=reserve_steady,
             )
             if len(fit) < len(rows):
                 fit_keys = {row_key(sl) for sl in fit}

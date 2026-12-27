@@ -715,6 +715,108 @@ def classify_rows(
     return decisions
 
 
+
+LINGER_REASONS = {
+    "demolished_zero_haul_cooldown",
+    "demolished_wall_pending",
+    "sword_pending_clear",
+    "green_awaiting_surplus_reopen",
+    "dead_farm_candidate",
+    "unclassified_inactive",
+}
+
+
+def _latest_raid_full(db_path, server: str, tvid: int) -> bool:
+    if not tvid:
+        return False
+    try:
+        with _conn(db_path) as conn:
+            row = conn.execute(
+                "SELECT haul_total, carry_capacity FROM raid_history WHERE server = ? AND village_id = ? "
+                "ORDER BY raided_at DESC LIMIT 1",
+                (server, int(tvid)),
+            ).fetchone()
+    except sqlite3.Error:
+        return False
+    if not row:
+        return False
+    haul, cap = int(row[0] or 0), int(row[1] or 0)
+    return cap > 0 and haul >= cap
+
+
+def _lootable_of(tgt: dict | None) -> int:
+    if not tgt:
+        return 0
+    raw = tgt.get("resources_json") or tgt.get("resources") or {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raw = {}
+    try:
+        return int((raw or {}).get("lootable") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def resolve_lingering_inactive(
+    decisions: list[dict],
+    lists: list[dict],
+    kinds: dict[str, str],
+    ctx: dict,
+    db_path,
+    server: str,
+) -> list[dict]:
+    """Disabled rows must not linger inside active non-oasis farm lists.
+
+    A proven full-bag row (latest raid filled its carry, lootable > 0) is reopened so it keeps
+    raiding. Every other disabled row on an active list is moved to that village's
+    auto-dead-waiting holding list (duplicates are still deleted by the duplicate rule).
+    Holding lists (觀察, 山洞大於倉庫, auto-dead-waiting/pending/failed), oasis lists and the
+    settler placeholder are left alone.
+    """
+    names = {int(fl["id"]): str(fl.get("name") or "").strip() for fl in lists or [] if fl.get("id") is not None}
+    out = []
+    for d in decisions:
+        name = str(d.get("list_name") or "").strip()
+        low = name.lower()
+        lid = int(d["list_id"])
+        holding = is_holding_list(name) or low.startswith("auto-dead-") and any(m in low for m in ("waiting", "pending", "failed"))
+        oasis = (kinds or {}).get(str(lid)) == "oasis" or any(tok in low for tok in ("oasis", "wood-crop", "brick-iron", "brick-icon", "綠洲"))
+        if (
+            d.get("active")
+            or holding
+            or oasis
+            or d.get("reason") not in LINGER_REASONS
+            or low == "next target"
+        ):
+            out.append(d)
+            continue
+        slot = dict(d.get("slot") or {})
+        slot.setdefault("x", d.get("x"))
+        slot.setdefault("y", d.get("y"))
+        if d.get("target_id"):
+            slot.setdefault("target_id", d.get("target_id"))
+        tgt = _target_for_slot(ctx, slot)
+        tvid = _int(d.get("target_id"), 0) or 0
+        if not tvid and tgt is not None:
+            for vid, row in (ctx.get("targets") or {}).items():
+                if row is tgt:
+                    tvid = int(vid)
+                    break
+        colour = _sword(slot)
+        if (
+            colour not in ("red", "yellow")
+            and _lootable_of(tgt) > 0
+            and _latest_raid_full(db_path, server, tvid)
+        ):
+            out.append({**d, "disposition": "reopen", "reason": "full_bag_reopen",
+                        "detail": f"latest raid full and lootable={_lootable_of(tgt)}; was {d.get('reason')}"})
+            continue
+        out.append({**d, "disposition": "move_waiting", "reason": d.get("reason"),
+                    "detail": f"lingering disabled row moved to auto-dead-waiting; {d.get('detail') or ''}"})
+    return out
+
 def save_reasons(db_path, server: str, decisions: list[dict], now: float) -> None:
     server = server.rstrip("/")
     with _conn(db_path) as conn:
@@ -951,6 +1053,7 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
                 and d.get("reason") in _obs_exit_reasons
             )
         ]
+    decisions = resolve_lingering_inactive(decisions, lists, kinds, ctx, db_path, server)
     for d in decisions:
         summary["reasons"][d["reason"]] = summary["reasons"].get(d["reason"], 0) + 1
     save_reasons(db_path, server, decisions, now)
@@ -1353,6 +1456,83 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
         except Exception as exc:
             summary["errors"].append(f"standby:{_label(d)}:{type(exc).__name__}")
 
+    # 3b. disabled rows lingering in active non-oasis lists: reopen proven full-bag rows,
+    # move the rest to auto-dead-waiting of the same source village.
+    reopens = [d for d in decisions if d["disposition"] == "reopen"]
+    if reopens and mutated:
+        cur_lists, cur_slots = _read_lists(page)
+    for d in reopens:
+        if actions >= max_actions:
+            break
+        cur = find_slot(cur_slots, d["list_id"], d["slot_id"])
+        if cur is None or cur.get("active"):
+            continue
+        from travian.modules.farm_list import activate_slot
+        if activate_slot(page, int(d["list_id"]), d["slot_id"]):
+            summary.setdefault("activated", []).append(f"{_label(d)} reason=full_bag_reopen")
+            actions += 1
+            mutated = True
+            print(f"farm disposition reopened {_label(d)} reason=full_bag_reopen {d.get('detail') or ''}", flush=True)
+        else:
+            summary["errors"].append(f"reopen:{_label(d)}")
+
+    linger = [d for d in decisions if d["disposition"] == "move_waiting"]
+    if linger and mutated:
+        cur_lists, cur_slots = _read_lists(page)
+    for d in linger:
+        if actions >= max_actions:
+            break
+        orig_now = find_slot(cur_slots, d["list_id"], d["slot_id"])
+        if orig_now is None or orig_now.get("active") or running_attacks(orig_now):
+            continue
+        svid = d["source_village_id"]
+        if svid is None:
+            continue
+        try:
+            waiting = next((fl for fl in cur_lists if str(fl.get("name") or "").strip().lower() == "auto-dead-waiting"
+                            and _int(fl.get("village_id")) == int(svid)), None)
+            if waiting is None:
+                from travian.automations.dead_farm import _create_managed_farm_list_ui
+                if not _create_managed_farm_list_ui(page, int(svid), "auto-dead-waiting"):
+                    summary["errors"].append(f"create_waiting:{d.get('source_village')}")
+                    continue
+                actions += 1
+                cur_lists, cur_slots = _read_lists(page)
+                waiting = next((fl for fl in cur_lists if str(fl.get("name") or "").strip().lower() == "auto-dead-waiting"
+                                and _int(fl.get("village_id")) == int(svid)), None)
+                if waiting is None:
+                    continue
+                summary["created_lists"].append(f"auto-dead-waiting@{d.get('source_village')} id={waiting['id']}")
+            wid = int(waiting["id"])
+            present = [s for s in cur_slots if _int(s.get("list_id")) == wid
+                       and _int(s.get("x")) == d["x"] and _int(s.get("y")) == d["y"]]
+            if not present:
+                if not _add_row(page, wid, d["x"], d["y"], ((d.get("slot") or {}).get("troops") or {})):
+                    summary["errors"].append(f"add_waiting:{_label(d)}")
+                    continue
+                actions += 1
+                cur_lists, cur_slots = _read_lists(page)
+                present = [s for s in cur_slots if _int(s.get("list_id")) == wid
+                           and _int(s.get("x")) == d["x"] and _int(s.get("y")) == d["y"]]
+            if not present:
+                summary["errors"].append(f"waiting_row_unverified:{_label(d)}")
+                continue
+            if present[0].get("active"):
+                _ensure_off(page, wid, present[0]["slot_id"])
+            orig = find_slot(cur_slots, d["list_id"], d["slot_id"])
+            if orig is None or orig.get("active") or running_attacks(orig):
+                continue
+            if _delete(page, d["list_id"], d["slot_id"]):
+                summary["moved"].append(f"{_label(d)} -> auto-dead-waiting#{wid} ({d['reason']})")
+                actions += 1
+                mutated = True
+                cur_lists, cur_slots = _read_lists(page)
+                print(f"farm disposition moved lingering {_label(d)} -> auto-dead-waiting#{wid} reason={d['reason']}", flush=True)
+            else:
+                summary["errors"].append(f"delete_original:{_label(d)}")
+        except Exception as exc:
+            summary["errors"].append(f"linger:{_label(d)}:{type(exc).__name__}")
+
     # 4. observation / standby rows must never be active
     if mutated:
         cur_lists, cur_slots = _read_lists(page)
@@ -1378,6 +1558,7 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
                 if k not in new_kinds or new_kinds.get(k) == "empty":
                     new_kinds[k] = "farm" if is_holding_list(fl.get("name")) else classify_list(by_list.get(k, []))[0]
             decisions = classify_rows(cur_lists, cur_slots, new_kinds, rules_state, ctx, db_path, server)
+            decisions = resolve_lingering_inactive(decisions, cur_lists, new_kinds, ctx, db_path, server)
             save_reasons(db_path, server, decisions, time.time())
         except Exception as exc:
             summary["errors"].append(f"refresh:{type(exc).__name__}")

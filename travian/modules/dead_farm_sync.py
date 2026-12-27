@@ -393,6 +393,7 @@ def apply_surplus_activation(
     excluded_village_ids: set[int] | None = None,
     waiting_list_name: str | None = None,
     existing_list_names: set[str] | list[str] | None = None,
+    keep_active_village_ids: set[int] | None = None,
 ) -> tuple[TieredSyncPlan, list[tuple[int, str, bool, str]]]:
     """Default-inactive under-surplus rule (「先加但預設停用」).
 
@@ -428,12 +429,19 @@ def apply_surplus_activation(
         int(plan.actions[i].village_id),
     ))
     decisions: dict[int, bool] = {}
+    keep_active = {int(v) for v in (keep_active_village_ids or set())}
     for i in idx_candidates:
         act = plan.actions[i]
         unit = str(act.unit or "")
         need = max(1, int(act.troops or 0))
         if unit and left.get(unit, 0) >= need:
             left[unit] -= need
+            decisions[i] = True
+        elif int(act.village_id) in keep_active:
+            # Proven full-bag targets must keep raiding (and be upsized when troops allow).
+            # Parking them in auto-dead-waiting left high-loot rows inactive forever
+            # (live 11-Teuton-2C -6|-24, -3|167). The send lane still holds a wave that
+            # does not fit the surplus, so keeping the row active cannot starve oasis.
             decisions[i] = True
         else:
             decisions[i] = False

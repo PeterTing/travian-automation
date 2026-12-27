@@ -590,6 +590,7 @@ def dead_farm_surplus_budget(
     artifact: float = 1.0,
     ts_level: int = 0,
     open_pending: int = 0,
+    reserve_steady: bool = True,
 ) -> dict[str, int]:
     """Single source of truth for per-village, per-unit troop surplus available to dead farms.
 
@@ -603,6 +604,10 @@ def dead_farm_surplus_budget(
         2. total_owned[u] - ceil(all_oasis_steady[u] * CLEAR_DEMAND_BUFFER)  (when total_owned is given)
     - While open_pending > 0 (farm plan is actively clearing & reopening oasis rows), the
       village's clearing unit is reserved (0 dead-farm surplus) so clearing waves are never starved.
+    - reserve_steady=False keeps only the home-minus-oasis-burst reserve. Ordinary manual
+      lists (live 09-3C fat: one row of t4/t5/t6 = 5 each) use this: when the village's
+      total owned t5/t6 is below the oasis steady demand, the steady cap is 0 forever and
+      the list never sends even though thousands of those troops are home above the burst.
     """
     if not home:
         return {}
@@ -626,7 +631,7 @@ def dead_farm_surplus_budget(
     )
     burst = active_dem.get("burst") or {}
     all_steady: dict[str, int] = {}
-    if total_owned:
+    if total_owned and reserve_steady:
         steady_rows = oasis_rows if int(open_pending or 0) > 0 else active_oasis
         all_steady = clear_demand(
             tribe, steady_rows, [], None,
