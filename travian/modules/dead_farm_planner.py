@@ -949,6 +949,7 @@ def plan_per_village_dead_farms(
             tournament_square=raider.tournament_square,
             smithy_levels=raider.smithy_levels,
             population=raider.population,
+            roster_troops=dict(raider.roster_troops),
         )
         probe_plan = plan_dead_farm_allocations(
             probe_targets,
@@ -967,15 +968,65 @@ def plan_per_village_dead_farms(
             excluded_players=excluded_players,
         )
 
+        # Unproven probe waves are shrunk down near n_min/5 by wave sizing right after planning.
+        # Compute realistic remaining surplus (reserving tiered + capped probe waves) so zero-loss
+        # positive-haul probe targets below min_efficiency_ratio are not falsely marked unprofitable
+        # when the village actually has thousands of idle troops (e.g. 11-Teuton-2C).
+        probe_allocs = list(probe_plan.allocations)
+        final_unprofitable = list(tiered_plan.unprofitable_village_ids)
+        if probe_plan.unprofitable_village_ids:
+            realistic_rem = dict(rem_after_tiered)
+            for _po in probe_allocs:
+                _u = _po.unit
+                if _u in realistic_rem:
+                    _est_wave = max(int(_po.n_min or 1), min(int(_po.wave_troops or 1), 5))
+                    _est_commit = _est_wave * max(1, int(_po.waves_in_flight or 1))
+                    realistic_rem[_u] = max(0, int(realistic_rem.get(_u, 0)) - _est_commit)
+            _unprof_set = set(probe_plan.unprofitable_village_ids)
+            _retry_targets = [t for t in probe_targets if int(t["village_id"]) in _unprof_set]
+            if any(v > 0 for v in realistic_rem.values()) and _retry_targets:
+                _raider_retry = VillageSupply(
+                    village_id=raider.village_id,
+                    name=raider.name,
+                    x=raider.x,
+                    y=raider.y,
+                    tribe=raider.tribe,
+                    available_troops=realistic_rem,
+                    tournament_square=raider.tournament_square,
+                    smithy_levels=raider.smithy_levels,
+                    population=raider.population,
+                    roster_troops=dict(raider.roster_troops),
+                )
+                _retry_plan = plan_dead_farm_allocations(
+                    _retry_targets,
+                    [_raider_retry],
+                    raid_metrics_by_vid=metrics_map,
+                    min_efficiency_ratio=min_efficiency_ratio,
+                    world_speed=world_speed,
+                    troop_speed_multiplier=troop_speed_multiplier,
+                    wave_interval_minutes=wave_interval_minutes,
+                    max_expected_loss=max_expected_loss,
+                    map_radius=map_radius,
+                    min_history_raids=min_raids,
+                    scout_capture_ratio=scout_capture_ratio,
+                    max_wave_troops=max_probe_wave_troops,
+                    excluded_alliances=excluded_alliances,
+                    excluded_players=excluded_players,
+                )
+                probe_allocs.extend(_retry_plan.allocations)
+                final_unprofitable.extend(_retry_plan.unprofitable_village_ids)
+            else:
+                final_unprofitable.extend(probe_plan.unprofitable_village_ids)
+
         sv = scout_by_raider.get(raider.village_id)
         plans[raider.village_id] = PerVillagePlan(
             source_village_id=raider.village_id,
             source_village_name=raider.name,
             scout_village_id=sv.village_id if sv else None,
             scout_village_name=sv.name if sv else None,
-            probe_allocations=list(probe_plan.allocations),
+            probe_allocations=probe_allocs,
             tiered_allocations=list(tiered_plan.allocations),
-            unprofitable_village_ids=list(tiered_plan.unprofitable_village_ids) + list(probe_plan.unprofitable_village_ids),
+            unprofitable_village_ids=final_unprofitable,
             skipped_no_troops_ids=list(tiered_plan.skipped_no_troops_ids) + list(probe_plan.skipped_no_troops_ids),
             remaining_surplus=dict(probe_plan.remaining_surplus.get(raider.village_id, {})),
         )

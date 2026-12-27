@@ -1751,6 +1751,46 @@ class DeadFarmStore:
                 out[int(r["village_id"])] = float(r["ts"])
         return out
 
+    def latest_resource_scout_timestamps(
+        self,
+        server: str,
+        village_ids: list[int] | set[int] | None = None,
+    ) -> dict[int, float]:
+        """Return {village_id: epoch_ts} for the newest resource scout report."""
+        base_filter = (
+            "AND (scout_type IN ('resources', 'both') "
+            "OR wood IS NOT NULL OR clay IS NOT NULL OR iron IS NOT NULL OR crop IS NOT NULL) "
+        )
+        if village_ids is not None:
+            ids = sorted({int(v) for v in village_ids})
+            if not ids:
+                return {}
+            placeholders = ",".join("?" for _ in ids)
+            sql = (
+                "SELECT village_id, MAX(COALESCE(reported_at, created_at)) AS ts "
+                "FROM scout_reports "
+                f"WHERE server = ? AND village_id IN ({placeholders}) "
+                + base_filter
+                + "GROUP BY village_id"
+            )
+            params: tuple = (server, *ids)
+        else:
+            sql = (
+                "SELECT village_id, MAX(COALESCE(reported_at, created_at)) AS ts "
+                "FROM scout_reports "
+                "WHERE server = ? "
+                + base_filter
+                + "GROUP BY village_id"
+            )
+            params = (server,)
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        out: dict[int, float] = {}
+        for r in rows:
+            if r["ts"] is not None:
+                out[int(r["village_id"])] = float(r["ts"])
+        return out
+
     def latest_defense_scout_status(
         self,
         server: str,

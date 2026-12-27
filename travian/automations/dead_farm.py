@@ -1582,6 +1582,54 @@ def cleanup_managed_inactive_clutter(
     return summary
 
 
+def _order_sync_actions_fairly(
+    actions: list[Any],
+    *,
+    live_slots_here: dict[int, dict] | None = None,
+    full_upsize_vids: set[int] | None = None,
+    reserved_add_move: int = 16,
+) -> list[Any]:
+    """Order non-delete sync actions so routine troop tweaks never starve adds or full-bag upsizes.
+
+    Priority order:
+      1. Reopen inactive rows that should be active.
+      2. Full-bag upsizes (haul_source == 'raid_history_full_upsize').
+      3. Reserved add/move slots (onboarding missing scouted lootable targets).
+      4. Routine troop-count tweaks (update_troops).
+      5. Remaining add/move slots.
+    """
+    slots_here = live_slots_here or {}
+    upsize_set = full_upsize_vids or set()
+    reopens: list[Any] = []
+    upsizes: list[Any] = []
+    add_moves: list[Any] = []
+    routine_updates: list[Any] = []
+    noops: list[Any] = []
+    for a in actions:
+        act = str(getattr(a, "action", "") or "")
+        if act == "noop":
+            noops.append(a)
+            continue
+        vid = int(getattr(a, "village_id", 0) or 0)
+        meta = slots_here.get(vid) or {}
+        if bool(getattr(a, "active", False)) and meta.get("active") is False:
+            reopens.append(a)
+        elif act == "update_troops" and vid in upsize_set:
+            upsizes.append(a)
+        elif act in ("add", "move"):
+            add_moves.append(a)
+        elif act == "update_troops":
+            routine_updates.append(a)
+        else:
+            routine_updates.append(a)
+    reopens.sort(key=lambda a: (0 if str(a.action) == "update_troops" else 1, -float(a.efficiency_ratio or 0.0), int(a.village_id)))
+    upsizes.sort(key=lambda a: (-float(a.efficiency_ratio or 0.0), int(a.village_id)))
+    add_moves.sort(key=lambda a: (0 if str(a.action) == "move" else 1, -float(a.efficiency_ratio or 0.0), int(a.village_id)))
+    routine_updates.sort(key=lambda a: (-float(a.efficiency_ratio or 0.0), int(a.village_id)))
+    cap = max(0, int(reserved_add_move))
+    return reopens + upsizes + add_moves[:cap] + routine_updates + add_moves[cap:] + noops
+
+
 def apply_tiered_sync_plan(
     page,
     village_id: int,
@@ -1612,6 +1660,7 @@ def apply_tiered_sync_plan(
         "deactivated": 0,
         "deleted": 0,
         "deferred_running": 0,
+        "deferred_budget": 0,
         "skipped_non_managed": 0,
         "skipped_dedupe": 0,
         "errors": [],
@@ -1694,11 +1743,10 @@ def apply_tiered_sync_plan(
     consec_del_fail = 0
     started_at = time.monotonic()
     for act in sync_plan.actions:
-        if applied >= max_actions:
-            break
-        if max_seconds > 0 and (time.monotonic() - started_at) >= max_seconds:
-            break
         if act.action == "noop":
+            continue
+        if applied >= max_actions or (max_seconds > 0 and (time.monotonic() - started_at) >= max_seconds):
+            summary["deferred_budget"] = int(summary.get("deferred_budget", 0)) + 1
             continue
         if not is_managed_dead_farm_list(act.to_list, prefix=list_prefix):
             summary["skipped_non_managed"] += 1
@@ -1770,7 +1818,11 @@ def apply_tiered_sync_plan(
                     summary["deleted"] = int(summary.get("deleted", 0)) + 1
                     applied += 1
                     if store is not None and server and act.reason != "moved_or_duplicate_on_other_village":
-                        store.update_target(server, act.village_id, farm_list_name="", slot_active=0)
+                        _upd_kwargs: dict[str, Any] = {"farm_list_name": "", "slot_active": 0}
+                        if act.reason == "unprofitable_below_crop_upkeep":
+                            _upd_kwargs["state"] = "paused_unprofitable"
+                            _upd_kwargs["fail_reason"] = act.reason
+                        store.update_target(server, act.village_id, **_upd_kwargs)
                 else:
                     consec_del_fail += 1
                     deactivate_slot(page, lid, sid)
@@ -3476,6 +3528,11 @@ def run_dead_farm_cycle(
             _resources as _df_res,
             lootable_above_cranny as _df_loot_above,
         )
+        try:
+            _res_scout_ts = db.latest_resource_scout_timestamps(server)
+        except Exception:
+            _res_scout_ts = {}
+        cranny_released_vids: set[int] = set()
         released_notes = []
         for t in all_targets:
             tvid = int(t["village_id"])
@@ -3493,11 +3550,28 @@ def run_dead_farm_cycle(
                         next_scout_after=None,
                         updated_at=ts,
                     )
+                    cranny_released_vids.add(tvid)
                     released_notes.append(f"{t['x']}|{t['y']}(loot={_loot})")
                 continue
             if not reason.startswith("zero_haul_cranny"):
                 continue
             item = raid_summary.get(tvid) or {}
+            _rs_at = float(_res_scout_ts.get(tvid) or 0.0)
+            _last_raid_at = float(item.get("last_raid_at") or 0.0)
+            _loot = _df_loot_above(_df_res(t))
+            # A newer resource scout showing lootable > 0 supersedes older zero-haul raids.
+            if _loot is not None and _loot > 0 and _rs_at > 0 and _rs_at > _last_raid_at:
+                db.update_target(
+                    server,
+                    tvid,
+                    state="scouted_ready",
+                    fail_reason="",
+                    next_scout_after=None,
+                    updated_at=ts,
+                )
+                cranny_released_vids.add(tvid)
+                released_notes.append(f"{t['x']}|{t['y']}(scout_loot={_loot})")
+                continue
             # A cranny lock is wrong when the row's in-game totalBooty shows loot and the
             # (deduplicated) history no longer ends in ZERO_HAUL_LOCK_RAIDS zero-haul greens.
             if (
@@ -3523,7 +3597,7 @@ def run_dead_farm_cycle(
             print("dead_farm: zero-haul lock released (loot seen) " + " ".join(released_notes[:30]), flush=True)
         for t in all_targets:
             tvid = int(t["village_id"])
-            if tvid in sword_locked:
+            if tvid in sword_locked or tvid in cranny_released_vids:
                 continue
             if (int(t["x"]), int(t["y"])) in observation_coords:
                 # Observation targets are zero-haul by definition; locking them here overwrote the
@@ -3568,14 +3642,24 @@ def run_dead_farm_cycle(
                 by_history = zero_streak >= ZERO_HAUL_LOCK_RAIDS
                 by_live = False
             else:
-                zero_streak = int(item.get("trailing_green_zero") or 0)
-                live_zero = live_zero_booty.get(tvid)
-                by_history = zero_streak >= ZERO_HAUL_LOCK_RAIDS
-                # Safety net: the slot's in-game totalBooty counts every raid on that row. A row with
-                # >= ZERO_HAUL_LOCK_RAIDS raids and 0 total booty whose latest raid was green is
-                # cranny-protected even when report history lagged or never got ingested
-                # (live v=18256 auto-dead-probe 6|-20: 15 raids, 0 booty, still active).
-                by_live = live_zero is not None
+                _rs_at = float(_res_scout_ts.get(tvid) or 0.0)
+                _loot = _df_loot_above(_df_res(t))
+                _last_raid_at = float(item.get("last_raid_at") or 0.0)
+                if _loot is not None and _loot > 0 and _rs_at > 0:
+                    # Only zero-haul raids AFTER the latest lootable resource scout can re-lock.
+                    zero_streak = db.trailing_green_zero_since(server, tvid, _rs_at)
+                    live_zero = live_zero_booty.get(tvid) if _last_raid_at > _rs_at else None
+                    by_history = zero_streak >= ZERO_HAUL_LOCK_RAIDS
+                    by_live = live_zero is not None
+                else:
+                    zero_streak = int(item.get("trailing_green_zero") or 0)
+                    live_zero = live_zero_booty.get(tvid)
+                    by_history = zero_streak >= ZERO_HAUL_LOCK_RAIDS
+                    # Safety net: the slot's in-game totalBooty counts every raid on that row. A row with
+                    # >= ZERO_HAUL_LOCK_RAIDS raids and 0 total booty whose latest raid was green is
+                    # cranny-protected even when report history lagged or never got ingested
+                    # (live v=18256 auto-dead-probe 6|-20: 15 raids, 0 booty, still active).
+                    by_live = live_zero is not None
             if by_history or by_live:
                 zero_haul_locked.add(tvid)
                 zero_notes.append(
@@ -4628,18 +4712,54 @@ def run_dead_farm_cycle(
         # adds are slow UI dialogs and used to exhaust the per-village action/time budget first,
         # so an existing auto-dead-probe row kept 25 t4 although wave sizing planned 5
         # (live 02 auto-dead-probe -108|-32, ui_added=8..10 every cycle).
+        # Record an explicit exclusion reason for truly unprofitable targets that have no live
+        # game row (so delete_ineligible=True never leaves invisible scouted_ready rows with fail_reason=None).
+        _live_vid_set: set[int] = set()
+        for _smap in (effective_slots_by_village or {}).values():
+            _live_vid_set.update(int(_k) for _k in (_smap or {}).keys())
+        _target_by_vid_sync = {int(t["village_id"]): t for t in all_targets}
+        _unprof_recorded = 0
+        for _vid, _vp in per_village_plans.items():
+            for _uvid in _vp.unprofitable_village_ids:
+                _uvid_i = int(_uvid)
+                if _uvid_i in _live_vid_set or _uvid_i in excluded_vids or _uvid_i in sword_locked or _uvid_i in zero_haul_locked:
+                    continue
+                _ut = _target_by_vid_sync.get(_uvid_i)
+                if _ut is None or str(_ut.get("state") or "") != "scouted_ready":
+                    continue
+                if (int(_ut["x"]), int(_ut["y"])) in observation_coords:
+                    continue
+                db.update_target(
+                    server,
+                    _uvid_i,
+                    state="paused_unprofitable",
+                    farm_list_name="",
+                    slot_active=0,
+                    fail_reason="unprofitable_below_crop_upkeep",
+                    updated_at=ts,
+                )
+                _unprof_recorded += 1
+        if _unprof_recorded:
+            print(f"dead_farm: recorded paused_unprofitable reason for {_unprof_recorded} absent targets", flush=True)
+
+        # Keep troop-count correction priority map at this scope (reused by fair ordering below).
         _action_prio = {"update_troops": 0, "move": 1, "add": 2, "noop": 9}
+        # Fair per-village ordering: inactive reopens -> full-bag upsizes -> reserved add/move ->
+        # routine troop tweaks -> remaining add/move, so routine edits cannot starve onboarding or upsizes.
         for vid, splan in sync_plans.items():
             rest_actions = [a for a in splan.actions if a.action not in ("deactivate", "delete")]
-            rest_actions.sort(key=lambda a: (_action_prio.get(str(a.action), 5), int(a.village_id)))
-            # Inactive rows the plan wants active must be switched on before troop-count
-            # edits of already-active rows consume the per-village UI time budget.
-            def _inactive_reopen_rank(a):
-                meta = ((effective_slots_by_village or {}).get(int(vid), {}) or {}).get(int(a.village_id)) or {}
-                if bool(getattr(a, "active", False)) and meta.get("active") is False:
-                    return 0
-                return 1
-            rest_actions.sort(key=_inactive_reopen_rank)
+            _vp_here = per_village_plans.get(vid)
+            _full_upsize_vids = {
+                int(o.target_village_id)
+                for o in (list(_vp_here.tiered_allocations) + list(_vp_here.probe_allocations))
+                if getattr(o, "haul_source", "") == "raid_history_full_upsize"
+            } if _vp_here is not None else set()
+            rest_actions = _order_sync_actions_fairly(
+                rest_actions,
+                live_slots_here=(effective_slots_by_village or {}).get(int(vid), {}) or {},
+                full_upsize_vids=_full_upsize_vids,
+                reserved_add_move=16,
+            )
             try:
                 _here = (effective_slots_by_village or {}).get(vid, {}) or {}
                 _off = [
@@ -4674,8 +4794,8 @@ def run_dead_farm_cycle(
                     }
                 ),
                 dry_run=effective_dry_run,
-                max_actions=25,
-                max_seconds=45.0,
+                max_actions=30,
+                max_seconds=65.0,
                 store=db,
                 server=server,
             )
@@ -4686,6 +4806,7 @@ def run_dead_farm_cycle(
                 prev["deactivated"] = int(prev.get("deactivated", 0)) + int(rres.get("deactivated", 0))
                 prev["deleted"] = int(prev.get("deleted", 0)) + int(rres.get("deleted", 0))
                 prev["updated"] = int(prev.get("updated", 0)) + int(rres.get("updated", 0))
+                prev["deferred_budget"] = int(prev.get("deferred_budget", 0)) + int(rres.get("deferred_budget", 0))
                 prev["errors"] = list(prev.get("errors") or []) + list(rres.get("errors") or [])
             else:
                 ui_sync_results[vid] = rres
@@ -5247,6 +5368,7 @@ def run_dead_farm_cycle(
     ui_added = sum(int(v.get("added", 0)) for v in ui_sync_results.values())
     ui_updated = sum(int(v.get("updated", 0)) for v in ui_sync_results.values())
     ui_deactivated = sum(int(v.get("deactivated", 0)) for v in ui_sync_results.values())
+    ui_deferred_budget = sum(int(v.get("deferred_budget", 0)) for v in ui_sync_results.values())
     ui_created = sum(len(v.get("created_lists", [])) for v in ui_sync_results.values())
     ui_errors = [err for v in ui_sync_results.values() for err in (v.get("errors") or [])]
     print(
@@ -5256,7 +5378,7 @@ def run_dead_farm_cycle(
         f"existing_coords={len(all_existing_coords)} "
         f"scouts_sent={scouts_sent}/{len(scout_dispatches)} "
         f"raiders={len(per_village_plans)} ui_created={ui_created} ui_added={ui_added} "
-        f"ui_updated={ui_updated} ui_deactivated={ui_deactivated} ui_errors={len(ui_errors)}",
+        f"ui_updated={ui_updated} ui_deactivated={ui_deactivated} ui_deferred={ui_deferred_budget} ui_errors={len(ui_errors)}",
         flush=True,
     )
     if ui_errors:
