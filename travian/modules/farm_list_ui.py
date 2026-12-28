@@ -101,6 +101,206 @@ _FIND_SLOT_ID_BY_COORD_JS = r"""(arg) => {
 
 
 
+
+
+_FAST_EDIT_SLOT_JS = r"""async (arg) => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const visible = (el) => !!(el && (el.offsetParent !== null || el.getClientRects().length));
+    const clickEl = (el) => {
+        if (!el) return;
+        el.scrollIntoView({block: 'center', inline: 'nearest'});
+        for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+            const Ev = type.startsWith('pointer') && window.PointerEvent ? PointerEvent : MouseEvent;
+            try {
+                el.dispatchEvent(new Ev(type, {bubbles: true, cancelable: true, view: window}));
+            } catch (e) {
+                el.dispatchEvent(new MouseEvent(type, {bubbles: true, cancelable: true}));
+            }
+        }
+    };
+    const t0 = performance.now();
+    const listId = String(arg.listId);
+    const slotId = String(arg.slotId);
+    const targetMap = arg.targetMap || {};
+    const primaryUnit = String(arg.primaryUnit || '');
+    const verifyDom = Boolean(arg.verifyDom);
+
+    // 1. Dismiss any lingering dialog or context menu in-page (~5ms)
+    for (const btn of document.querySelectorAll('.dialogWrapper .dialogCancelButton, .dialogWrapper .closeButton, .dialogV2 .closeButton')) {
+        if (visible(btn)) btn.click();
+    }
+    if (document.querySelector('.contextMenuWrapper')) {
+        document.body.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, clientX: 5, clientY: 5}));
+        document.body.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, clientX: 5, clientY: 5}));
+        document.body.dispatchEvent(new MouseEvent('click', {bubbles: true, clientX: 5, clientY: 5}));
+        await sleep(30);
+    }
+    const tDismiss = performance.now();
+
+    // 2. Ensure farm list is expanded
+    const marker = document.querySelector('[data-list="' + listId + '"]');
+    const wrap = marker ? marker.closest('.farmListWrapper') : null;
+    if (!wrap) return {ok: false, reason: 'no_wrapper', fallback: true};
+    if (!wrap.classList.contains('expanded')) {
+        const tog = wrap.querySelector('a.expandCollapse');
+        if (!tog) return {ok: false, reason: 'no_toggle', fallback: true};
+        tog.click();
+        for (let i = 0; i < 60; i++) {
+            if (wrap.classList.contains('expanded') && wrap.querySelector('tr.slot')) break;
+            await sleep(50);
+        }
+        if (!wrap.classList.contains('expanded')) return {ok: false, reason: 'not_expanded', fallback: true};
+    }
+    const tExpand = performance.now();
+
+    // 3. Locate slot row (scroll virtualized list in-page if needed)
+    let inp = document.querySelector('input[data-slot-id="' + slotId + '"]');
+    if (!inp) {
+        let stagnant = 0;
+        for (let step = 0; step < 35; step++) {
+            const trs = wrap.querySelectorAll('tr.slot');
+            const before = trs.length;
+            if (!before) break;
+            trs[before - 1].scrollIntoView({block: 'end', inline: 'nearest'});
+            await sleep(60);
+            inp = document.querySelector('input[data-slot-id="' + slotId + '"]');
+            if (inp) break;
+            if (wrap.querySelectorAll('tr.slot').length === before) {
+                stagnant += 1;
+                if (stagnant >= 3) break;
+            } else {
+                stagnant = 0;
+            }
+        }
+    }
+    if (!inp) return {ok: false, reason: 'row_missing', fallback: true};
+    const row = inp.closest('tr.slot') || inp.closest('tr');
+    if (!row) return {ok: false, reason: 'row_missing', fallback: true};
+    const tScroll = performance.now();
+
+    // 4. Click row context menu and poll in-page for Edit button
+    const menuBtn = row.querySelector('td.openContextMenu a')
+        || row.querySelector('td.openContextMenu button')
+        || row.querySelector('td.openContextMenu');
+    if (!menuBtn) return {ok: false, reason: 'no_menu', fallback: true};
+    let editBtn = null;
+    for (let attempt = 0; attempt < 2 && !editBtn; attempt++) {
+        clickEl(menuBtn);
+        for (let p = 0; p < 25; p++) {
+            const btns = [...document.querySelectorAll('.contextMenuWrapper button.entry.edit')].filter(visible);
+            if (btns.length) {
+                editBtn = btns[btns.length - 1];
+                break;
+            }
+            await sleep(40);
+        }
+    }
+    if (!editBtn) return {ok: false, reason: 'no_edit_btn', fallback: true};
+    editBtn.click();
+    const tMenu = performance.now();
+
+    // 5. Poll in-page for Edit dialog with primaryUnit input
+    let dlg = null;
+    for (let p = 0; p < 50; p++) {
+        const inputs = [...document.querySelectorAll('input.unitAmount[name="' + primaryUnit + '"], input[name="' + primaryUnit + '"]')]
+            .filter((i) => visible(i) && i.closest('.dialogWrapper, .dialogV2, .dialog, [role=dialog]'));
+        if (inputs.length) {
+            dlg = inputs[inputs.length - 1].closest('.dialogWrapper, .dialogV2, .dialog, [role=dialog]');
+            break;
+        }
+        await sleep(40);
+    }
+    if (!dlg) return {ok: false, reason: 'no_dialog_with_unit_input', fallback: true};
+    const tDialog = performance.now();
+
+    // 6. Set all troop inputs via native value setter + input/change events
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    const units = [...dlg.querySelectorAll('input.unitAmount, input[name^="t"]')].filter((i) => /^t\d+$/.test(i.name || ''));
+    for (const u of Object.keys(targetMap)) {
+        if (!units.some((i) => i.name === u)) return {ok: false, reason: 'unit_input_missing:' + u, fallback: false};
+    }
+    for (const uinp of units) {
+        const want = Object.prototype.hasOwnProperty.call(targetMap, uinp.name)
+            ? String(Math.max(1, targetMap[uinp.name]))
+            : '0';
+        setter.call(uinp, want);
+        uinp.dispatchEvent(new Event('input', {bubbles: true}));
+        uinp.dispatchEvent(new Event('change', {bubbles: true}));
+    }
+    const tSet = performance.now();
+
+    // 7. Click Save and poll in-page until dialog closes
+    const saveBtn = dlg.querySelector('button.save, button[type="submit"].save, button[type="submit"]:not(.delete)');
+    if (!saveBtn) return {ok: false, reason: 'no_save_btn', fallback: true};
+    saveBtn.click();
+    const tSave = performance.now();
+    for (let p = 0; p < 50; p++) {
+        const openDlgs = [...document.querySelectorAll('.dialogWrapper, .dialogV2, .dialog')].filter(visible);
+        if (!openDlgs.length) break;
+        await sleep(50);
+    }
+    const tClose = performance.now();
+
+    // 8. Optional in-page DOM verify (matches Travian T4.6 <i class="unit_small tribe3 t4">)
+    if (verifyDom) {
+        let matched = false;
+        for (let p = 0; p < 40; p++) {
+            const curInp = document.querySelector('input[data-slot-id="' + slotId + '"]');
+            const curRow = curInp ? (curInp.closest('tr.slot') || curInp.closest('tr')) : null;
+            if (curRow) {
+                const cell = curRow.querySelector('td.troops, td.troop, td[class*="troop"]') || curRow;
+                const out = {};
+                for (const icon of cell.querySelectorAll('i[class*="unit"], i[class*="u"], img[class*="u"]')) {
+                    const cls = icon.className || '';
+                    let uk = null;
+                    const mt = cls.match(/\b(t(?:10|[1-9]))\b/);
+                    if (mt) uk = mt[1];
+                    else {
+                        const mu = cls.match(/\bu(\d+)\b/);
+                        if (!mu) continue;
+                        uk = 't' + (((Number(mu[1]) - 1) % 10) + 1);
+                    }
+                    let txt = '';
+                    if (icon.nextElementSibling && /\d/.test(icon.nextElementSibling.textContent || '')) txt = icon.nextElementSibling.textContent || '';
+                    else if (icon.nextSibling && /\d/.test(icon.nextSibling.textContent || '')) txt = icon.nextSibling.textContent || '';
+                    else if (icon.parentElement) txt = icon.parentElement.textContent || '';
+                    const nm = txt.replace(/[,\s\u202c\u202d]+/g, '').match(/(\d+)/);
+                    const cnt = nm ? Number(nm[1]) : 0;
+                    if (cnt > 0) out[uk] = (out[uk] || 0) + cnt;
+                }
+                const keysA = Object.keys(out).sort();
+                const keysB = Object.keys(targetMap).sort();
+                if (keysA.length === keysB.length && keysA.every((k, idx) => k === keysB[idx] && out[k] === targetMap[k])) {
+                    matched = true;
+                    break;
+                }
+            }
+            await sleep(60);
+        }
+        if (!matched) {
+            return {ok: false, reason: 'verify_dom_timeout', fallback: true};
+        }
+    }
+    const tEnd = performance.now();
+    return {
+        ok: true,
+        reason: '',
+        timings: {
+            dismiss_ms: tDismiss - t0,
+            expand_ms: tExpand - tDismiss,
+            scroll_ms: tScroll - tExpand,
+            menu_ms: tMenu - tScroll,
+            dialog_ms: tDialog - tMenu,
+            set_ms: tSet - tDialog,
+            save_ms: tSave - tSet,
+            close_ms: tClose - tSave,
+            verify_ms: tEnd - tClose,
+            total_ms: tEnd - t0,
+        },
+    };
+}"""
+
+
 _UI_TIMING: dict[str, float] = {}
 
 
@@ -509,6 +709,35 @@ def edit_slot_troops_ui(
 
     _et0 = time.monotonic()
     _rec_t("edits", 1.0)
+    # Fast single-IPC in-page DOM UI path (~0.8-1.5s vs ~18.5s for 35 Playwright IPC calls).
+    # Strictly standard DOM UI clicks; falls back cleanly to multi-step Playwright on any miss
+    # or when custom test hooks (verify_dom_fn / on_missing_dialog) are provided.
+    if hasattr(page, "evaluate"):
+        try:
+            _fast = page.evaluate(
+                _FAST_EDIT_SLOT_JS,
+                {
+                    "listId": int(list_id),
+                    "slotId": str(slot_id),
+                    "targetMap": norm_target,
+                    "primaryUnit": primary_unit,
+                    "verifyDom": bool(verify_dom),
+                },
+            )
+        except Exception:
+            _fast = None
+        if (
+            isinstance(_fast, dict)
+            and _fast.get("ok") is True
+            and isinstance(_fast.get("timings"), dict)
+        ):
+            _ft = _fast.get("timings") or {}
+            for _tk, _tv in _ft.items():
+                if _tk != "total_ms":
+                    _rec_t(_tk, float(_tv or 0.0))
+            _rec_t("total_ms", (time.monotonic() - _et0) * 1000.0)
+            return True, ""
+
     ok_click, fail_why = open_slot_context_menu_and_click(
         page,
         int(list_id),

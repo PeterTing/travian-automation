@@ -149,3 +149,95 @@ class TestFarmStartAll(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestFastEditSlotInPageDriver(unittest.TestCase):
+    def test_single_ipc_fast_path_succeeds_and_records_timing(self) -> None:
+        from travian.modules.farm_list_ui import (
+            _FAST_EDIT_SLOT_JS,
+            edit_slot_troops_ui,
+            reset_ui_timing,
+            format_ui_timing,
+        )
+
+        calls: list[tuple[str, dict]] = []
+
+        class _FastPage:
+            def evaluate(self, script, arg=None):
+                calls.append((script, arg))
+                if script is _FAST_EDIT_SLOT_JS:
+                    return {
+                        "ok": True,
+                        "reason": "",
+                        "timings": {
+                            "dismiss_ms": 12.0,
+                            "expand_ms": 18.0,
+                            "scroll_ms": 25.0,
+                            "menu_ms": 120.0,
+                            "dialog_ms": 95.0,
+                            "set_ms": 8.0,
+                            "save_ms": 15.0,
+                            "close_ms": 140.0,
+                            "verify_ms": 60.0,
+                            "total_ms": 493.0,
+                        },
+                    }
+                raise AssertionError("Should not invoke fallback evaluate calls")
+
+        reset_ui_timing()
+        ok, why = edit_slot_troops_ui(
+            _FastPage(),
+            2236,
+            99901,
+            target_map={"t1": 6},
+            verify_dom=True,
+            verify_dom_fn=lambda _p, _sid: {"t1": 6},
+        )
+        self.assertTrue(ok)
+        self.assertEqual(why, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1]["listId"], 2236)
+        self.assertEqual(calls[0][1]["slotId"], "99901")
+        self.assertEqual(calls[0][1]["targetMap"], {"t1": 6})
+        self.assertTrue(calls[0][1]["verifyDom"])
+        summary = format_ui_timing()
+        self.assertIn("edits=1", summary)
+        self.assertIn("menu=120ms", summary)
+        self.assertIn("verify=60ms", summary)
+
+    def test_fast_path_fallback_on_miss(self) -> None:
+        from travian.modules.farm_list_ui import _FAST_EDIT_SLOT_JS, edit_slot_troops_ui
+
+        fast_called = []
+
+        class _MissPage:
+            def evaluate(self, script, arg=None):
+                if script is _FAST_EDIT_SLOT_JS:
+                    fast_called.append(True)
+                    return {"ok": False, "reason": "no_wrapper", "fallback": True}
+                return False
+
+            def locator(self, _sel):
+                class _EmptyLoc:
+                    @property
+                    def first(self):
+                        return self
+
+                    def count(self):
+                        return 0
+
+                return _EmptyLoc()
+
+            def wait_for_timeout(self, _ms):
+                pass
+
+        ok, why = edit_slot_troops_ui(
+            _MissPage(),
+            2236,
+            99902,
+            target_map={"t6": 4},
+            allow_reload=False,
+        )
+        self.assertEqual(len(fast_called), 1)
+        self.assertFalse(ok)
+        self.assertTrue(bool(why))
