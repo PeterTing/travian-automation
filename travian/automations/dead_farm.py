@@ -4495,6 +4495,7 @@ def run_dead_farm_cycle(
             excluded_village_ids=excluded_vids,
             delete_ineligible=True,
             other_village_live_coords=other_live_coords,
+            troop_hysteresis_ratio=0.25,
         )
 
     # 3c. 「先加但預設停用」: qualified probe/tier rows that do not fit the village surplus (home troops

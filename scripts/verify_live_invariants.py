@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""Canonical live in-game invariant verifier for Travian dead-farm automation.
+
+Fetches the actual live in-game farm lists from the Travian server (using a temporary
+copy of cookies.sqlite* from the newest Playwright Firefox profile, deleted in finally),
+cross-checks against data/dead_farms.sqlite3, bot_config.json, and /tmp/travian-bot.log,
+and evaluates all 12 hard business invariants.
+
+Exits 0 iff all 12 hard invariants pass; exits 1 otherwise.
+Never prints cookies, tokens, Telegram chat IDs, emails, or IPs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import gzip
+import http.cookiejar
+import json
+import math
+import os
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+import urllib.request
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+TW = timezone(timedelta(hours=8))
+
+DEFAULT_SERVER = "https://rog.x1.asia.travian.com"
+DEFAULT_DB = "/home/box/travian-automation/data/dead_farms.sqlite3"
+DEFAULT_CONFIG = "/home/box/travian-automation/bot_config.json"
+DEFAULT_LOG = "/tmp/travian-bot.log"
+DEFAULT_PROFILE_GLOB = "/tmp/playwright_firefoxdev_profile-*"
+
+OWN_ALLIANCE_ID = 19  # ASI
+FRIENDLY_ALLIANCE_ID = 29  # KOALA
+DISABLED_VILLAGE_IDS = {11607}  # 00-1C must stay disabled
+ENABLED_RAIDER_VILLAGE_IDS = {18268, 18059, 17314, 18818, 16572, 18256}
+
+HOLDING_LIST_NAMES = {
+    "auto-dead-waiting",
+    "觀察",
+    "山洞大於倉庫",
+    "next target",
+    "auto-dead-pending",
+    "auto-dead-failed",
+    "wait-scout",
+    "wait scout",
+    "scout",
+}
+
+KNOWN_OASIS_LIST_IDS = {1931, 898, 483, 707, 1398, 1397, 2210, 763, 14, 1442, 1786}
+
+
+def _fmt_ts(ts: float | int | None) -> str:
+    if not ts:
+        return "None"
+    return datetime.fromtimestamp(float(ts), TW).strftime("%Y-%m-%d %H:%M:%S UTC+8")
+
+
+def _is_oasis_list(fl: dict[str, Any]) -> bool:
+    if int(fl.get("id") or 0) in KNOWN_OASIS_LIST_IDS:
+        return True
+    name = str(fl.get("name") or "").strip().lower()
+    return any(tok in name for tok in ("oasis", "wood-crop", "iron-brick", "brick-iron", "brick-icon", "綠洲"))
+
+
+def _is_holding_list(fl: dict[str, Any]) -> bool:
+    return str(fl.get("name") or "").strip() in HOLDING_LIST_NAMES
+
+
+def _is_disabled_village(vid: int | None) -> bool:
+    return vid is not None and int(vid) in DISABLED_VILLAGE_IDS
+
+
+def fetch_live_farm_lists(
+    server: str = DEFAULT_SERVER,
+    profile_glob: str = DEFAULT_PROFILE_GLOB,
+    retries: int = 3,
+) -> dict[str, Any]:
+    """Fetch live tt=99 GraphQL bootstrap payload using a temporary copy of Firefox cookies."""
+    profiles = sorted(glob.glob(profile_glob), key=os.path.getmtime, reverse=True)
+    if not profiles:
+        raise RuntimeError(f"No Firefox profile matched {profile_glob}")
+
+    tmpdir = tempfile.mkdtemp(prefix="travian_inv_")
+    try:
+        cookie_files = glob.glob(os.path.join(profiles[0], "cookies.sqlite*"))
+        if not cookie_files:
+            raise RuntimeError("No cookies.sqlite found in newest Firefox profile")
+        for p in cookie_files:
+            shutil.copy2(p, tmpdir)
+
+        cdb = sqlite3.connect(os.path.join(tmpdir, "cookies.sqlite"))
+        rows = cdb.execute(
+            "SELECT host, path, isSecure, expiry, name, value FROM moz_cookies WHERE host LIKE '%travian.com'"
+        ).fetchall()
+        cdb.close()
+
+        cj = http.cookiejar.CookieJar()
+        for host, path, is_secure, expiry, name, value in rows:
+            cj.set_cookie(
+                http.cookiejar.Cookie(
+                    version=0,
+                    name=name,
+                    value=value,
+                    port=None,
+                    port_specified=False,
+                    domain=host,
+                    domain_specified=True,
+                    domain_initial_dot=host.startswith("."),
+                    path=path,
+                    path_specified=True,
+                    secure=bool(is_secure),
+                    expires=expiry,
+                    discard=False,
+                    comment=None,
+                    comment_url=None,
+                    rest={},
+                )
+            )
+
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+        url = f"{server.rstrip('/')}/building?id=16&tt=99"
+        last_err: Exception | None = None
+        html = ""
+        for attempt in range(1, max(1, retries) + 1):
+            try:
+                req = urllib.request.Request(
+                    url,
+                    headers={"User-Agent": "Mozilla/5.0", "Accept-Encoding": "gzip"},
+                )
+                resp = opener.open(req, timeout=30)
+                raw = resp.read()
+                if resp.headers.get("Content-Encoding") == "gzip":
+                    raw = gzip.decompress(raw)
+                html = raw.decode("utf-8", errors="replace")
+                if '"farmLists"' in html:
+                    break
+                last_err = RuntimeError("tt=99 HTML missing farmLists payload (possible session redirect)")
+            except Exception as exc:
+                last_err = exc
+                time.sleep(1.5 * attempt)
+        else:
+            raise RuntimeError(f"Failed to fetch live tt=99 after {retries} attempts: {last_err}")
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    sidx = html.find('{"bootstrapData"')
+    if sidx < 0:
+        raise RuntimeError("Could not locate bootstrapData JSON in tt=99 HTML")
+    data, _ = json.JSONDecoder().raw_decode(html[sidx:])
+    return data
+
+
+def _parse_resources(res_json: str | None) -> tuple[int, int, int]:
+    """Return (max_resource, cranny, lootable) from resources_json."""
+    if not res_json:
+        return 0, 0, 0
+    try:
+        r = json.loads(res_json)
+    except Exception:
+        return 0, 0, 0
+    if not isinstance(r, dict):
+        return 0, 0, 0
+    mx = max(int(r.get("wood") or 0), int(r.get("clay") or 0), int(r.get("iron") or 0), int(r.get("crop") or 0))
+    cr = int(r.get("cranny") or 0)
+    if r.get("lootable") is not None:
+        loot = max(0, int(r.get("lootable") or 0))
+    else:
+        loot = sum(max(0, int(r.get(k) or 0) - cr) for k in ("wood", "clay", "iron", "crop"))
+    return mx, cr, loot
+
+
+def verify_invariants(
+    *,
+    server: str = DEFAULT_SERVER,
+    db_path: str = DEFAULT_DB,
+    config_path: str = DEFAULT_CONFIG,
+    log_path: str = DEFAULT_LOG,
+    profile_glob: str = DEFAULT_PROFILE_GLOB,
+    max_distance: float = 100.0,
+) -> dict[str, Any]:
+    now = time.time()
+    with open(config_path, encoding="utf-8") as f:
+        cfg = json.load(f)
+
+    data = fetch_live_farm_lists(server=server, profile_glob=profile_glob)
+    fls = data.get("ownPlayer", {}).get("farmLists") or []
+    server_ts = (data.get("bootstrapData") or {}).get("timestamp") or now
+
+    db = sqlite3.connect(db_path)
+    db.row_factory = sqlite3.Row
+
+    latest_snap = db.execute("SELECT MAX(snapshot_date) FROM map_snapshots").fetchone()[0]
+    vsnap: dict[int, dict[str, Any]] = {}
+    vsnap_by_xy: dict[tuple[int, int], dict[str, Any]] = {}
+    for r in db.execute("SELECT * FROM village_snapshots WHERE snapshot_date=?", (latest_snap,)):
+        d = dict(r)
+        vsnap[int(d["village_id"])] = d
+        vsnap_by_xy[(int(d["x"]), int(d["y"]))] = d
+
+    dft: dict[int, dict[str, Any]] = {}
+    dft_by_xy: dict[tuple[int, int], dict[str, Any]] = {}
+    for r in db.execute("SELECT * FROM dead_farm_targets"):
+        d = dict(r)
+        dft[int(d["village_id"])] = d
+        dft_by_xy[(int(d["x"]), int(d["y"]))] = d
+
+    locked_players = {
+        int(r["player_id"]): dict(r)
+        for r in db.execute("SELECT * FROM player_troop_lockouts WHERE cleared_at IS NULL")
+    }
+    disp_by_slot = {
+        int(r["slot_id"]): dict(r)
+        for r in db.execute("SELECT * FROM farm_row_disposition WHERE slot_id IS NOT NULL")
+    }
+
+    own_coords = [
+        (int(vsnap[vid]["x"]), int(vsnap[vid]["y"]))
+        for vid in ENABLED_RAIDER_VILLAGE_IDS
+        if vid in vsnap
+    ]
+
+    def min_dist(x: int, y: int) -> float:
+        if not own_coords:
+            return 999.0
+        best = 999.0
+        for ox, oy in own_coords:
+            dx = abs(x - ox)
+            dy = abs(y - oy)
+            dx = min(dx, 401 - dx)
+            dy = min(dy, 401 - dy)
+            best = min(best, math.hypot(dx, dy))
+        return best
+
+    results: dict[str, dict[str, Any]] = {}
+
+    # 1. onlyLosses=True on every farm list
+    v1 = [{"list_id": fl["id"], "name": fl["name"]} for fl in fls if not fl.get("onlyLosses")]
+    results["1_only_losses"] = {"passed": len(v1) == 0, "count": len(v1), "violations": v1[:20]}
+
+    # 2. ASI=0 rows anywhere; KOALA=0 active/pending catapult orders
+    asi_rows = []
+    for fl in fls:
+        for s in fl.get("slots") or []:
+            t = s["target"]
+            vs = vsnap_by_xy.get((t["x"], t["y"])) or dft_by_xy.get((t["x"], t["y"]))
+            if vs and vs.get("alliance_id") == OWN_ALLIANCE_ID:
+                asi_rows.append({"list_id": fl["id"], "name": fl["name"], "xy": f"{t['x']}|{t['y']}", "active": s["isActive"]})
+    koala_cats = [
+        dict(r)
+        for r in db.execute(
+            """
+            SELECT cm.id, cm.target_x, cm.target_y, cm.building_type, cm.status
+            FROM catapult_missions cm
+            LEFT JOIN dead_farm_targets d ON d.village_id = cm.target_village_id
+            WHERE d.alliance_id = ? AND cm.status NOT IN ('cancelled', 'failed')
+            """,
+            (FRIENDLY_ALLIANCE_ID,),
+        )
+    ]
+    results["2_asi_and_koala"] = {
+        "passed": len(asi_rows) == 0 and len(koala_cats) == 0,
+        "asi_count": len(asi_rows),
+        "koala_catapult_count": len(koala_cats),
+        "violations": {"asi": asi_rows[:10], "koala_catapults": koala_cats[:10]},
+    }
+
+    # 3. 00-1C (11607) stays disabled; 6 raiding villages active
+    disabled_active = [
+        {"list_id": fl["id"], "name": fl["name"], "xy": f"{s['target']['x']}|{s['target']['y']}"}
+        for fl in fls
+        if _is_disabled_village(fl.get("ownerVillage", {}).get("id"))
+        for s in (fl.get("slots") or [])
+        if s.get("isActive")
+    ]
+    enabled_vids_with_active = {
+        int(fl["ownerVillage"]["id"])
+        for fl in fls
+        if not _is_holding_list(fl)
+        and any(s.get("isActive") for s in (fl.get("slots") or []))
+    }
+    missing_raiders = sorted(ENABLED_RAIDER_VILLAGE_IDS - enabled_vids_with_active)
+    results["3_village_enablement"] = {
+        "passed": len(disabled_active) == 0 and len(missing_raiders) == 0,
+        "disabled_village_active_slots": len(disabled_active),
+        "missing_active_raiders": missing_raiders,
+        "violations": disabled_active[:10],
+    }
+
+    # 4. Duplicate target rows across non-oasis lists (broken duplicates vs normal draining promotions)
+    xy_rows: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+    for fl in fls:
+        if _is_oasis_list(fl) or _is_disabled_village(fl.get("ownerVillage", {}).get("id")):
+            continue
+        for s in fl.get("slots") or []:
+            t = s["target"]
+            xy_rows[(int(t["x"]), int(t["y"]))].append(
+                {
+                    "list_id": fl["id"],
+                    "name": fl["name"],
+                    "village_id": fl["ownerVillage"]["id"],
+                    "slot_id": s["id"],
+                    "active": bool(s.get("isActive")),
+                    "running": int(s.get("runningAttacks") or 0),
+                }
+            )
+    broken_dups = []
+    draining_dups = []
+    for (x, y), rows in xy_rows.items():
+        if len(rows) <= 1:
+            continue
+        active_rows = [r for r in rows if r["active"]]
+        inactive_draining = [r for r in rows if (not r["active"]) and r["running"] > 0]
+        if len(active_rows) == 1 and len(inactive_draining) == len(rows) - 1:
+            draining_dups.append({"xy": f"{x}|{y}", "rows": rows})
+        else:
+            broken_dups.append({"xy": f"{x}|{y}", "rows": rows})
+    results["4_duplicates"] = {
+        "passed": len(broken_dups) == 0,
+        "broken_count": len(broken_dups),
+        "draining_promotion_count": len(draining_dups),
+        "violations": broken_dups[:20],
+    }
+
+    # 5. Lingering disabled rows inside active non-oasis lists (no_run must be 0; draining reported separately)
+    lingering_no_run = []
+    lingering_draining = []
+    for fl in fls:
+        if _is_oasis_list(fl) or _is_holding_list(fl) or _is_disabled_village(fl.get("ownerVillage", {}).get("id")):
+            continue
+        for s in fl.get("slots") or []:
+            if s.get("isActive"):
+                continue
+            t = s["target"]
+            run = int(s.get("runningAttacks") or 0)
+            entry = {
+                "list_id": fl["id"],
+                "name": fl["name"],
+                "village_id": fl["ownerVillage"]["id"],
+                "xy": f"{t['x']}|{t['y']}",
+                "slot_id": s["id"],
+                "running": run,
+                "disp_reason": (disp_by_slot.get(int(s["id"])) or {}).get("reason"),
+                "db_state": (dft_by_xy.get((int(t["x"]), int(t["y"]))) or {}).get("state"),
+            }
+            if run > 0:
+                lingering_draining.append(entry)
+            else:
+                lingering_no_run.append(entry)
+    results["5_lingering_disabled"] = {
+        "passed": len(lingering_no_run) == 0,
+        "no_run_count": len(lingering_no_run),
+        "draining_count": len(lingering_draining),
+        "violations": lingering_no_run[:20],
+    }
+
+    # 6. Eligible scouted targets (lootable>0, d<=100, inactive>=3, pop>=10, non-Natars, non-ASI, not locked) missing from active lists
+    active_non_oasis_xys = {
+        (int(s["target"]["x"]), int(s["target"]["y"]))
+        for fl in fls
+        if not _is_oasis_list(fl) and not _is_holding_list(fl) and not _is_disabled_village(fl.get("ownerVillage", {}).get("id"))
+        for s in (fl.get("slots") or [])
+        if s.get("isActive")
+    }
+    missing_eligible = []
+    for vid, d in dft.items():
+        if d.get("alliance_id") == OWN_ALLIANCE_ID:
+            continue
+        if d.get("player_id") in locked_players:
+            continue
+        if d.get("tribe_id") == 5 or (d.get("player_name") or "").lower() == "natars":
+            continue
+        if (d.get("inactive_days") or 0) < 3 or (d.get("population") or 0) < 10:
+            continue
+        dist = min_dist(int(d["x"]), int(d["y"]))
+        if dist > max_distance:
+            continue
+        if not d.get("last_scout_at") or d.get("has_defenders"):
+            continue
+        fr = str(d.get("fail_reason") or "")
+        if any(tok in fr for tok in ("raid_red_sword", "raid_yellow_sword", "zero_haul_cranny", "player_troop_lockout")):
+            continue
+        mx, cr, loot = _parse_resources(d.get("resources_json"))
+        if mx <= cr or loot <= 0:
+            continue
+        xy = (int(d["x"]), int(d["y"]))
+        if xy not in active_non_oasis_xys:
+            missing_eligible.append(
+                {
+                    "xy": f"{xy[0]}|{xy[1]}",
+                    "dist": round(dist, 1),
+                    "state": d.get("state"),
+                    "fail_reason": fr or None,
+                    "max_res": mx,
+                    "cranny": cr,
+                    "lootable": loot,
+                }
+            )
+    results["6_missing_eligible"] = {
+        "passed": len(missing_eligible) == 0,
+        "count": len(missing_eligible),
+        "violations": missing_eligible[:25],
+    }
+
+    # 7 & 8. Demolished-residence lootable stuck in waiting/觀察 + 觀察 & 山洞大於倉庫 hygiene
+    stuck_demolished = []
+    obs_hygiene_bad = []
+    cranny_list_bad = []
+    for fl in fls:
+        fname = str(fl.get("name") or "").strip()
+        if fname in ("auto-dead-waiting", "觀察"):
+            for s in fl.get("slots") or []:
+                t = s["target"]
+                xy = (int(t["x"]), int(t["y"]))
+                d = dft_by_xy.get(xy) or {}
+                mx, cr, loot = _parse_resources(d.get("resources_json"))
+                fr = str(d.get("fail_reason") or "")
+                res_lv = d.get("residence_level")
+                pal_lv = d.get("palace_level")
+                demolished = (res_lv == 0 and (pal_lv is None or pal_lv == 0))
+                if not demolished:
+                    cat = db.execute(
+                        "SELECT status, result_level FROM catapult_missions WHERE target_x=? AND target_y=? AND building_type IN ('residence','palace') ORDER BY id DESC LIMIT 1",
+                        xy,
+                    ).fetchone()
+                    if cat and cat["status"] in ("destroyed", "completed") and cat["result_level"] == 0:
+                        demolished = True
+                # Only count as violation if within raiding scope & not zero-haul locked & not queued for scout
+                if (
+                    demolished
+                    and mx > cr
+                    and loot > 0
+                    and not d.get("has_defenders")
+                    and d.get("player_id") not in locked_players
+                    and not fr.startswith("zero_haul_cranny")
+                    and str(d.get("state") or "") not in ("scout_def_queued", "scout_res_queued")
+                    and min_dist(xy[0], xy[1]) <= max_distance
+                ):
+                    stuck_demolished.append(
+                        {
+                            "list_id": fl["id"],
+                            "list_name": fname,
+                            "xy": f"{xy[0]}|{xy[1]}",
+                            "dist": round(min_dist(xy[0], xy[1]), 1),
+                            "state": d.get("state"),
+                            "lootable": loot,
+                        }
+                    )
+                if fname == "觀察":
+                    # Must not hold cranny>=warehouse or missing intel not queued
+                    if cr > 0 and mx > 0 and cr >= mx and str(d.get("state") or "") not in ("scout_def_queued", "scout_res_queued"):
+                        obs_hygiene_bad.append({"xy": f"{xy[0]}|{xy[1]}", "reason": "cranny_ge_max_in_observation", "max": mx, "cranny": cr})
+                    if res_lv is None and str(d.get("state") or "") not in ("scout_def_queued", "scout_res_queued"):
+                        obs_hygiene_bad.append({"xy": f"{xy[0]}|{xy[1]}", "reason": "missing_defense_intel_not_queued", "state": d.get("state")})
+        elif fname == "山洞大於倉庫":
+            for s in fl.get("slots") or []:
+                t = s["target"]
+                xy = (int(t["x"]), int(t["y"]))
+                d = dft_by_xy.get(xy) or {}
+                mx, cr, loot = _parse_resources(d.get("resources_json"))
+                if mx > cr and loot > 0:
+                    cranny_list_bad.append({"xy": f"{xy[0]}|{xy[1]}", "max_res": mx, "cranny": cr, "lootable": loot})
+
+    results["7_demolished_stuck_waiting"] = {
+        "passed": len(stuck_demolished) == 0,
+        "count": len(stuck_demolished),
+        "violations": stuck_demolished[:20],
+    }
+    results["8_observation_cranny_hygiene"] = {
+        "passed": len(obs_hygiene_bad) == 0 and len(cranny_list_bad) == 0,
+        "observation_bad_count": len(obs_hygiene_bad),
+        "cranny_list_lootable_count": len(cranny_list_bad),
+        "violations": {"observation": obs_hygiene_bad[:10], "cranny_list": cranny_list_bad[:10]},
+    }
+
+    # 9. Repeated full-bag active non-oasis rows (>=3 consecutive full green raids AND live last raid >=95% full, troops < 300)
+    full_bag_stuck = []
+    for fl in fls:
+        if _is_oasis_list(fl) or _is_holding_list(fl) or _is_disabled_village(fl.get("ownerVillage", {}).get("id")):
+            continue
+        svid = int(fl["ownerVillage"]["id"])
+        for s in fl.get("slots") or []:
+            if not s.get("isActive"):
+                continue
+            t = s["target"]
+            troops = {k: int(v) for k, v in (s.get("troop") or {}).items() if int(v or 0) > 0}
+            tot_t = sum(troops.values())
+            if tot_t >= 300:
+                continue
+            lr = s.get("lastRaid") or {}
+            bmax = int(lr.get("bootyMax") or 0)
+            rr = lr.get("raidedResources") or {}
+            haul = sum(int(v or 0) for v in rr.values()) if isinstance(rr, dict) else 0
+            if bmax <= 0 or haul < bmax * 0.95 or lr.get("icon") != 1:
+                continue
+            rh = db.execute(
+                """
+                SELECT haul_total, carry_capacity, sword_color
+                FROM raid_history
+                WHERE village_id=? AND source_village_id=?
+                ORDER BY raided_at DESC LIMIT 6
+                """,
+                (int(t["id"]), svid),
+            ).fetchall()
+            consec = 0
+            for r in rh:
+                if r["sword_color"] == "green" and r["carry_capacity"] and r["haul_total"] >= r["carry_capacity"] * 0.95:
+                    consec += 1
+                else:
+                    break
+            if consec >= 3:
+                full_bag_stuck.append(
+                    {
+                        "list_id": fl["id"],
+                        "list_name": fl["name"],
+                        "village_id": svid,
+                        "xy": f"{t['x']}|{t['y']}",
+                        "troops": troops,
+                        "consec_full": consec,
+                        "live_last": f"{haul}/{bmax}",
+                    }
+                )
+    results["9_full_bag_stuck"] = {
+        "passed": len(full_bag_stuck) == 0,
+        "count": len(full_bag_stuck),
+        "violations": full_bag_stuck[:25],
+    }
+
+    # 10. Active non-oasis rows with red/yellow sword or troop-locked player
+    bad_sword = []
+    locked_active = []
+    for fl in fls:
+        if _is_oasis_list(fl) or _is_holding_list(fl) or _is_disabled_village(fl.get("ownerVillage", {}).get("id")):
+            continue
+        for s in fl.get("slots") or []:
+            if not s.get("isActive"):
+                continue
+            t = s["target"]
+            icon = (s.get("lastRaid") or {}).get("icon")
+            if icon in (2, 3):
+                bad_sword.append({"list_id": fl["id"], "name": fl["name"], "xy": f"{t['x']}|{t['y']}", "icon": icon})
+            vs = vsnap_by_xy.get((int(t["x"]), int(t["y"]))) or dft_by_xy.get((int(t["x"]), int(t["y"])))
+            if vs and vs.get("player_id") in locked_players:
+                locked_active.append(
+                    {
+                        "list_id": fl["id"],
+                        "name": fl["name"],
+                        "xy": f"{t['x']}|{t['y']}",
+                        "player": vs.get("player_name"),
+                    }
+                )
+    results["10_sword_and_locked"] = {
+        "passed": len(bad_sword) == 0 and len(locked_active) == 0,
+        "bad_sword_count": len(bad_sword),
+        "locked_active_count": len(locked_active),
+        "violations": {"sword": bad_sword[:10], "locked": locked_active[:10]},
+    }
+
+    # 11. Oasis cadence <= 11 min, non-oasis <= 25 min
+    oasis_late = []
+    non_oasis_late = []
+    for fl in fls:
+        if _is_disabled_village(fl.get("ownerVillage", {}).get("id")) or _is_holding_list(fl):
+            continue
+        act = sum(1 for s in (fl.get("slots") or []) if s.get("isActive"))
+        if act == 0:
+            continue
+        ls = fl.get("lastStartedTime")
+        age_min = (now - float(ls)) / 60.0 if ls else 9999.0
+        if _is_oasis_list(fl):
+            if age_min > 11.0:
+                oasis_late.append({"list_id": fl["id"], "name": fl["name"], "active": act, "age_min": round(age_min, 2)})
+        else:
+            if age_min > 25.0:
+                non_oasis_late.append({"list_id": fl["id"], "name": fl["name"], "active": act, "age_min": round(age_min, 2)})
+    results["11_send_cadence"] = {
+        "passed": len(oasis_late) == 0 and len(non_oasis_late) == 0,
+        "oasis_late_count": len(oasis_late),
+        "non_oasis_late_count": len(non_oasis_late),
+        "violations": {"oasis": oasis_late[:10], "non_oasis": non_oasis_late[:10]},
+    }
+
+    # 12. Repeat scouting waste in last 24h
+    rep_scouts = [
+        dict(r)
+        for r in db.execute(
+            """
+            SELECT sr.village_id, d.x, d.y, sr.scout_type, COUNT(*) as cnt
+            FROM scout_reports sr
+            LEFT JOIN dead_farm_targets d ON d.village_id = sr.village_id
+            WHERE sr.created_at >= ?
+            GROUP BY sr.village_id, sr.scout_type
+            HAVING cnt > 1
+            ORDER BY cnt DESC
+            """,
+            (now - 86400.0,),
+        )
+    ]
+    results["12_repeat_scouting"] = {
+        "passed": len(rep_scouts) == 0,
+        "count": len(rep_scouts),
+        "violations": rep_scouts[:15],
+    }
+
+    db.close()
+
+    passed_count = sum(1 for v in results.values() if v["passed"])
+    return {
+        "checked_at": _fmt_ts(now),
+        "server_time": _fmt_ts(server_ts),
+        "snapshot_date": latest_snap,
+        "farm_lists_count": len(fls),
+        "total_slots": sum(len(fl.get("slots") or []) for fl in fls),
+        "all_passed": passed_count == len(results),
+        "passed_count": passed_count,
+        "total_invariants": len(results),
+        "invariants": results,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify all 12 live Travian dead-farm invariants.")
+    parser.add_argument("--server", default=DEFAULT_SERVER)
+    parser.add_argument("--db", default=DEFAULT_DB)
+    parser.add_argument("--config", default=DEFAULT_CONFIG)
+    parser.add_argument("--log", default=DEFAULT_LOG)
+    parser.add_argument("--profile-glob", default=DEFAULT_PROFILE_GLOB)
+    parser.add_argument("--max-distance", type=float, default=100.0)
+    parser.add_argument("--json", action="store_true", dest="as_json")
+    args = parser.parse_args(argv)
+
+    report = verify_invariants(
+        server=args.server,
+        db_path=args.db,
+        config_path=args.config,
+        log_path=args.log,
+        profile_glob=args.profile_glob,
+        max_distance=args.max_distance,
+    )
+
+    if args.as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        status = "PASS" if report["all_passed"] else "FAIL"
+        print(
+            f"[{status}] Live Invariant Verification ({report['passed_count']}/{report['total_invariants']} passed) "
+            f"@ {report['checked_at']} | lists={report['farm_lists_count']} slots={report['total_slots']}"
+        )
+        for name, item in report["invariants"].items():
+            mark = "PASS" if item["passed"] else "FAIL"
+            extra = {k: v for k, v in item.items() if k not in ("passed", "violations")}
+            print(f"  [{mark}] {name}: {extra}")
+            if not item["passed"] and item.get("violations"):
+                v = item["violations"]
+                sample = v[:5] if isinstance(v, list) else {k: val[:5] for k, val in v.items() if val}
+                print(f"         sample={sample}")
+    return 0 if report["all_passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -25,6 +25,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from travian.modules.observation_scout import is_residence_demolished
+
 OBSERVATION_LIST_NAME = "觀察"
 CRANNY_LIST_NAME = "山洞大於倉庫"
 CRANNY_LIST_OWNER_VILLAGE_ID = 18268  # 02 (enabled village hosting the single centralized list)
@@ -805,13 +807,21 @@ def resolve_lingering_inactive(
                     tvid = int(vid)
                     break
         colour = _sword(slot)
+        _ready_demolished = (
+            tgt is not None
+            and str(tgt.get("state") or "") == "scouted_ready"
+            and not bool(tgt.get("has_defenders"))
+            and not str(tgt.get("fail_reason") or "").startswith("zero_haul_cranny")
+            and is_residence_demolished(tgt, demolished_vids=(ctx or {}).get('cata_demolished'))
+        )
         if (
             colour not in ("red", "yellow")
             and _lootable_of(tgt) > 0
-            and _latest_raid_full(db_path, server, tvid)
+            and (_latest_raid_full(db_path, server, tvid) or _ready_demolished)
         ):
-            out.append({**d, "disposition": "reopen", "reason": "full_bag_reopen",
-                        "detail": f"latest raid full and lootable={_lootable_of(tgt)}; was {d.get('reason')}"})
+            _reopen_reason = "full_bag_reopen" if _latest_raid_full(db_path, server, tvid) else "demolished_ready_reopen"
+            out.append({**d, "disposition": "reopen", "reason": _reopen_reason,
+                        "detail": f"lootable={_lootable_of(tgt)}; was {d.get('reason')}"})
             continue
         out.append({**d, "disposition": "move_waiting", "reason": d.get("reason"),
                     "detail": f"lingering disabled row moved to auto-dead-waiting; {d.get('detail') or ''}"})

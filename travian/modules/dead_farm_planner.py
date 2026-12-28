@@ -274,6 +274,10 @@ def estimate_raw_haul(
                 and not bool(getattr(raid_metrics, "any_red_or_yellow", False))
             ):
                 return float(raid_metrics.avg_haul), "raid_history_shrink"
+            _last_haul = float(getattr(raid_metrics, "last_raid_haul", 0.0) or 0.0)
+            _last_sword = str(getattr(raid_metrics, "last_raid_sword", "") or "").strip().lower()
+            if _last_haul > 0.0 and _last_sword not in ("red", "yellow"):
+                return _last_haul, "raid_history_latest_positive"
             _last_scout = float(target.get("last_scout_at") or 0.0)
             _last_raid = float(getattr(raid_metrics, "last_raid_at", 0.0) or 0.0)
             if not (_last_scout > 0.0 and _last_scout > _last_raid):
@@ -1449,13 +1453,23 @@ def rebalance_surplus_blocked_allocations(
             stage = "tier" if (m is not None and m.raid_count >= max(1, int(probe_min_raids))) else "probe"
             tx, ty = int(target["x"]), int(target["y"])
             placed = False
-            # Try src itself first (an idle unit with remaining budget, e.g. 08's t1), then active
-            # holder on another village, then nearest other enabled raider.
+            # Never yank an already-active slot away from a village that can still staff it:
+            # if another enabled village currently holds an active slot, try that active holder FIRST;
+            # otherwise try src's idle units first (e.g. 08's t1), then inactive holder, then nearest.
             holder = holder_map.get(uvid_i)
+            holder_is_active = (
+                holder is not None
+                and holder != src
+                and holder in by_vid
+                and holder in plans
+                and bool(current_active.get(holder, {}).get(uvid_i))
+            )
             cand_order = []
+            if holder_is_active:
+                cand_order.append(by_vid[holder])
             if src in by_vid:
                 cand_order.append(by_vid[src])
-            if holder is not None and holder != src and holder in by_vid and holder in plans:
+            if not holder_is_active and holder is not None and holder != src and holder in by_vid and holder in plans:
                 cand_order.append(by_vid[holder])
             cand_order.extend(sorted(
                 (v for v in by_vid.values() if int(v.village_id) != src and int(v.village_id) != holder and int(v.village_id) in plans),

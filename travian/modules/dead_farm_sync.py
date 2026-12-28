@@ -103,6 +103,7 @@ def build_tiered_sync_plan(
     excluded_village_ids: set[int] | None = None,
     delete_ineligible: bool = False,
     other_village_live_coords: set[tuple[int, int]] | None = None,
+    troop_hysteresis_ratio: float = 0.0,
 ) -> TieredSyncPlan:
     """Compute deterministic farm-list create/add/move/update/deactivate diff plan."""
     alloc_by_vid = {opt.target_village_id: opt for opt in allocations}
@@ -287,7 +288,17 @@ def build_tiered_sync_plan(
             elif cur_list != probe_list_name:
                 act = "move"
             elif (not cur_active) or cur_unit != opt.unit or cur_troops != opt.wave_troops:
-                act = "update_troops"
+                _is_upsize = getattr(opt, "haul_source", "") == "raid_history_full_upsize"
+                _hyst_skip = (
+                    cur_active
+                    and cur_unit == opt.unit
+                    and not _is_upsize
+                    and float(troop_hysteresis_ratio) > 0.0
+                    and cur_troops > 0
+                    and cur_troops >= int(getattr(opt, "n_min", 0) or 0)
+                    and abs(int(opt.wave_troops) - int(cur_troops)) < max(2, int(round(cur_troops * float(troop_hysteresis_ratio))))
+                )
+                act = "noop" if _hyst_skip else "update_troops"
             else:
                 act = "noop"
             actions.append(TieredSlotAction(
@@ -337,7 +348,17 @@ def build_tiered_sync_plan(
             elif cur_list != tier_list:
                 act = "move"
             elif (not cur_active) or cur_unit != opt.unit or cur_troops != opt.wave_troops:
-                act = "update_troops"
+                _is_upsize = getattr(opt, "haul_source", "") == "raid_history_full_upsize"
+                _hyst_skip = (
+                    cur_active
+                    and cur_unit == opt.unit
+                    and not _is_upsize
+                    and float(troop_hysteresis_ratio) > 0.0
+                    and cur_troops > 0
+                    and cur_troops >= int(getattr(opt, "n_min", 0) or 0)
+                    and abs(int(opt.wave_troops) - int(cur_troops)) < max(2, int(round(cur_troops * float(troop_hysteresis_ratio))))
+                )
+                act = "noop" if _hyst_skip else "update_troops"
             else:
                 act = "noop"
             actions.append(TieredSlotAction(

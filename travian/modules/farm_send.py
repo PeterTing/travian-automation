@@ -203,9 +203,9 @@ def send_rows(page, list_id, slot_ids, *, allow_whole_list: bool = False, timeou
                 )
 
             if _btn_disabled():
-                for _ in range(5):
+                for _ in range(12):
                     if hasattr(page, "wait_for_timeout"):
-                        page.wait_for_timeout(120)
+                        page.wait_for_timeout(150)
                     if not _btn_disabled():
                         break
             if _btn_disabled():
