@@ -519,15 +519,16 @@ def edit_slot_troops_ui(
     if not verify_dom:
         return True, ""
 
-    # Poll live React DOM first (~50-200ms) instead of reloading the full 770KB tt=99 page.
+    # Poll live React DOM first (up to 2.5s to cover Tailscale/API latency) instead of
+    # reloading the full 770KB tt=99 page (~10s).
     got = None
-    for poll_i in range(8):
+    for poll_i in range(25):
         got = _read_dom(page, int(list_id), slot_id)
         positive = {k: v for k, v in got.items() if v > 0} if got is not None else None
         if positive == norm_target:
             return True, ""
-        if poll_i < 7:
-            page.wait_for_timeout(80)
+        if poll_i < 24:
+            page.wait_for_timeout(100)
 
     # Slow fallback only on DOM miss/mismatch.
     try:

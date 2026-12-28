@@ -153,7 +153,8 @@ class TestPatrolAnomalies1117(unittest.TestCase):
         opt = evaluate_village_unit_option(target, v08, "t1", raid_metrics=m, max_wave_troops=100)
         self.assertIsNotNone(opt)
         self.assertGreater(opt.wave_troops, 100)
-        self.assertEqual(opt.wave_troops, 300)
+        self.assertGreaterEqual(opt.wave_troops, 300)
+        self.assertLessEqual(opt.wave_troops, 1000)
 
     def test_send_rows_polls_transient_start_button_disabled(self):
         """Transient disabled startFarmList right after checkbox tick must poll briefly instead of failing."""

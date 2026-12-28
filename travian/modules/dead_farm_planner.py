@@ -451,7 +451,9 @@ def evaluate_village_unit_option(
         if haul_source == "raid_history_full_upsize" and raw_haul > float(cap * carry_per_unit):
             # High-loot full-bag targets (e.g. 100k+ lootable hitting 7500/7500 at 100 troops)
             # must be allowed to scale past the routine 100-troop cap when the village has troops.
-            cap = max(cap, min(300, max(unit_floor, int(raw_haul // carry_per_unit))))
+            avail_u = int((village.available_troops or {}).get(unit, 0) or 0)
+            sustain_cap = max(cap, avail_u // max(1, waves_in_flight)) if avail_u > 0 else cap
+            cap = max(cap, min(1000, sustain_cap, max(unit_floor, int(raw_haul // carry_per_unit))))
         if cap < unit_floor:
             return None
         candidates = [min(c, cap) for c in candidates]

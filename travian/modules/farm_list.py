@@ -798,6 +798,8 @@ def activate_slot(page, list_id: int, slot_id) -> bool:
         return False
     row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
     if row.count() == 0:
+        _scroll_list_to_slot(page, int(list_id), slot_id)
+    if row.count() == 0:
         return False
     if "disabled" not in ((row.first.get_attribute("class") or "").split()):
         return True

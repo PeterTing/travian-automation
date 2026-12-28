@@ -859,11 +859,18 @@ def can_use_start_all(
         sample = ",".join(blocked_hits[:3])
         return False, f"blocked_active={len(blocked_hits)}({sample})"
     if ages:
-        min_age = min(ages)
-        spread = max(ages) - min_age
-        min_required = 300.0 if spread > 60.0 else float(SEND_EARLIEST_SECONDS)
-        if min_age < min_required:
-            return False, f"too_fresh_min_age={int(min_age)}s<req={int(min_required)}s"
+        ages_sorted = sorted(ages)
+        min_age = ages_sorted[0]
+        spread = ages_sorted[-1] - min_age
+        if spread <= 60.0:
+            if min_age < float(SEND_EARLIEST_SECONDS):
+                return False, f"too_fresh_min_age={int(min_age)}s<req={int(SEND_EARLIEST_SECONDS)}s"
+        else:
+            # Out-of-phase transition from per-list sends: fire one Start-All pulse once
+            # at least half of active rows are >= 540s old so all lists lock onto one cadence.
+            median_age = ages_sorted[len(ages_sorted) // 2]
+            if median_age < 540.0:
+                return False, f"stagger_median_age={int(median_age)}s<req=540s"
 
     return True, "ok"
 

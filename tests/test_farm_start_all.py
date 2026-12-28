@@ -98,13 +98,24 @@ class TestFarmStartAll(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("too_fresh_min_age", why)
 
-        # Gate 4b: staggered lists (>60s spread) with min_age >= 300s -> allowed once to converge
-        state_stagger = normalize_rules({"row_sent": {row_key(s1): now - 620, row_key(s2): now - 350}})
+        # Gate 4b: staggered lists (>60s spread) with median >= 540s -> allowed once to converge
+        state_stagger = normalize_rules({"row_sent": {row_key(s1): now - 620, row_key(s2): now - 20}})
         ok, why = can_use_start_all(
             lists, [s1, s2], rows, due, state_stagger, now,
             send_blocked=set(), disabled_lids=set(),
         )
         self.assertTrue(ok, why)
+
+        # Gate 4c: staggered lists with median < 540s -> wait
+        s3 = _slot("2011", "3", 21, 21, is_oasis=False)
+        rows3 = {"898": [s1], "2011": [s2, s3]}
+        state_stagger_wait = normalize_rules({"row_sent": {row_key(s1): now - 620, row_key(s2): now - 100, row_key(s3): now - 50}})
+        ok, why = can_use_start_all(
+            lists, [s1, s2, s3], rows3, due, state_stagger_wait, now,
+            send_blocked=set(), disabled_lids=set(),
+        )
+        self.assertFalse(ok)
+        self.assertIn("stagger_median_age", why)
 
         # Gate 5: oasis list not above non-oasis list -> MUST block
         lists_bad = {
