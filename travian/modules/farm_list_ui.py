@@ -10,6 +10,7 @@ internal endpoints.
 """
 from __future__ import annotations
 
+import time
 from typing import Any, Callable
 
 
@@ -96,6 +97,37 @@ _FIND_SLOT_ID_BY_COORD_JS = r"""(arg) => {
     }
     return null;
 }"""
+
+
+
+
+_UI_TIMING: dict[str, float] = {}
+
+
+def reset_ui_timing() -> None:
+    """Reset per-step UI timing counters for a new batch (manual_opt or dead_farm sync)."""
+    _UI_TIMING.clear()
+
+
+def format_ui_timing() -> str:
+    """Return a compact one-line ms timing breakdown for live profiling."""
+    n = int(_UI_TIMING.get("edits", 0))
+    if n <= 0:
+        return "edits=0"
+    total = float(_UI_TIMING.get("total_ms", 0.0))
+    parts = [f"edits={n}", f"avg_ms={total / n:.0f}"]
+    for k in ("dismiss_ms", "expand_ms", "scroll_ms", "menu_ms", "dialog_ms", "set_ms", "save_ms", "close_ms", "verify_ms"):
+        v = float(_UI_TIMING.get(k, 0.0))
+        if v >= 1.0:
+            parts.append(f"{k[:-3]}={v / n:.0f}ms")
+    rel = int(_UI_TIMING.get("reloads", 0))
+    if rel:
+        parts.append(f"reloads={rel}")
+    return " ".join(parts)
+
+
+def _rec_t(key: str, dt_ms: float) -> None:
+    _UI_TIMING[key] = float(_UI_TIMING.get(key, 0.0)) + float(dt_ms)
 
 
 def ensure_farm_lists_open(page, *, fresh: bool = False) -> None:
@@ -338,13 +370,20 @@ def open_slot_context_menu_and_click(
             return edit_entry_dom_click(page)
         return context_menu_entry_dom_click(page, entry_selector)
 
+    _t0 = time.monotonic()
     _dismiss_dlgs(page)
     _dismiss_context_menu(page)
+    _t1 = time.monotonic()
+    _rec_t("dismiss_ms", (_t1 - _t0) * 1000.0)
     if not _ensure_farm_list_expanded(page, int(list_id)):
         return False, "not_expanded"
+    _t2 = time.monotonic()
+    _rec_t("expand_ms", (_t2 - _t1) * 1000.0)
     row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
     if row.count() == 0:
         _scroll(page, int(list_id), slot_id)
+    _t3 = time.monotonic()
+    _rec_t("scroll_ms", (_t3 - _t2) * 1000.0)
     if row.count() == 0:
         return False, "row_missing"
     menu = row.first.locator("td.openContextMenu a")
@@ -361,6 +400,7 @@ def open_slot_context_menu_and_click(
                 break
             reloaded = True
             try:
+                _rec_t("reloads", 1.0)
                 open_farm_lists(page, fresh=True)
             except Exception:
                 break
@@ -467,6 +507,8 @@ def edit_slot_troops_ui(
         return False, "empty_target_map"
     primary_unit = next(iter(norm_target))
 
+    _et0 = time.monotonic()
+    _rec_t("edits", 1.0)
     ok_click, fail_why = open_slot_context_menu_and_click(
         page,
         int(list_id),
@@ -484,6 +526,8 @@ def edit_slot_troops_ui(
         _dismiss_dlgs(page)
         return False, fail_why
 
+    _et_menu = time.monotonic()
+    _rec_t("menu_ms", (_et_menu - _et0) * 1000.0)
     try:
         dlg_handle = None
         for poll_i in range(35):
@@ -500,7 +544,11 @@ def edit_slot_troops_ui(
             _dismiss_dlgs(page)
             return False, "no_dialog_with_unit_input"
 
+        _et_dlg = time.monotonic()
+        _rec_t("dialog_ms", (_et_dlg - _et_menu) * 1000.0)
         set_res = dlg_handle.evaluate(_SET_TROOPS_JS, norm_target)
+        _et_set = time.monotonic()
+        _rec_t("set_ms", (_et_set - _et_dlg) * 1000.0)
         if isinstance(set_res, str):
             _dismiss_dlgs(page)
             return False, set_res
@@ -520,11 +568,16 @@ def edit_slot_troops_ui(
             except Exception:
                 return False, "save_click_failed"
 
+        _et_save = time.monotonic()
+        _rec_t("save_ms", (_et_save - _et_set) * 1000.0)
         wait_dialogs_closed(page, max_polls=20, step_ms=60)
     finally:
         _dismiss_dlgs(page)
+    _et_close = time.monotonic()
+    _rec_t("close_ms", (_et_close - _et_save) * 1000.0)
 
     if not verify_dom:
+        _rec_t("total_ms", (_et_close - _et0) * 1000.0)
         return True, ""
 
     # Poll live React DOM first (up to 2.5s to cover Tailscale/API latency) instead of
@@ -534,6 +587,9 @@ def edit_slot_troops_ui(
         got = _read_dom(page, int(list_id), slot_id)
         positive = {k: v for k, v in got.items() if v > 0} if got is not None else None
         if positive == norm_target:
+            _et_ver = time.monotonic()
+            _rec_t("verify_ms", (_et_ver - _et_close) * 1000.0)
+            _rec_t("total_ms", (_et_ver - _et0) * 1000.0)
             return True, ""
         if poll_i < 24:
             page.wait_for_timeout(100)

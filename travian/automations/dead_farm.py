@@ -725,16 +725,21 @@ def _create_managed_farm_list_ui(page, village_id: int, list_name: str, *, list_
         raise ValueError(f"Refusing to create non-managed farm list: {list_name!r}")
     from travian.modules.patrol import _click_locator, _set_input
 
+    _dismiss_open_dialogs(page)
     btn = page.locator("button.createFarmList")
     if btn.count() == 0 or not _click_locator(btn.first):
         return False
-    page.wait_for_timeout(600)
-    dlg = page.locator(".dialogWrapper, .dialogV2, .dialog").first
+    _dlgs = page.locator(".dialogWrapper, .dialogV2, .dialog")
+    dlg = getattr(_dlgs, "last", _dlgs.first)
     name_inp = dlg.locator('input[name="listName"]')
     vid_sel = dlg.locator('select[name="villageId"]')
     save_btn = dlg.locator('button[type="submit"].save, button.save')
+    for _p in range(25):
+        if name_inp.count() > 0 and vid_sel.count() > 0 and save_btn.count() > 0:
+            break
+        page.wait_for_timeout(80)
     if name_inp.count() == 0 or vid_sel.count() == 0 or save_btn.count() == 0:
-        page.keyboard.press("Escape")
+        _dismiss_open_dialogs(page)
         return False
     _set_input(name_inp.first, list_name)
     vid_sel.first.select_option(str(int(village_id)))
@@ -4754,6 +4759,8 @@ def run_dead_farm_cycle(
                 map_radius=map_radius,
             )
             m_max_acts = int(get_param(config, "dead_farm.manual_max_actions_per_cycle") or 150)
+            from travian.modules.farm_list_ui import format_ui_timing as _fmt_ui_t, reset_ui_timing as _rst_ui_t
+            _rst_ui_t()
             manual_opt_summary = apply_manual_optimization_plan(
                 page,
                 m_plan,
@@ -4794,7 +4801,8 @@ def run_dead_farm_cycle(
                 f"upsized={manual_opt_summary.get('upsized', 0)} "
                 f"troops_saved={manual_opt_summary.get('troops_saved', 0)} "
                 f"by_reason={manual_opt_summary.get('by_reason', {})} "
-                f"errors={len(manual_opt_summary.get('errors') or [])}",
+                f"errors={len(manual_opt_summary.get('errors') or [])} "
+                f"ui_timing=({_fmt_ui_t()})",
                 flush=True,
             )
             _m_errs = manual_opt_summary.get('errors') or []
@@ -5633,7 +5641,8 @@ def run_dead_farm_cycle(
         f"scouts_sent={scouts_sent}/{len(scout_dispatches)} "
         f"raiders={len(per_village_plans)} ui_created={ui_created} ui_added={ui_added} "
         f"ui_updated={ui_updated} ui_deactivated={ui_deactivated} ui_deleted={ui_deleted} "
-        f"ui_deferred={ui_deferred_budget} ui_errors={len(ui_errors)}",
+        f"ui_deferred={ui_deferred_budget} ui_errors={len(ui_errors)} "
+        f"ui_timing=({__import__('travian.modules.farm_list_ui', fromlist=['format_ui_timing']).format_ui_timing()})",
         flush=True,
     )
     if ui_errors:

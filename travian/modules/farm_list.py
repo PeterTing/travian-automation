@@ -748,11 +748,19 @@ def _dismiss_context_menu(page) -> None:
     wrapper = page.locator(".contextMenuWrapper")
     if wrapper.count() == 0:
         return
-    page.keyboard.press("Escape")
+    # Travian T4.6 context menus close on outside click, not always on Escape;
+    # never wait 10,000ms (WAIT_FOR_TIMEOUT_MS) here.
     try:
-        wrapper.first.wait_for(state="hidden", timeout=WAIT_FOR_TIMEOUT_MS)
+        page.locator("body").click(position={"x": 5, "y": 5}, force=True, timeout=800)
     except Exception:
-        page.locator("body").click(position={"x": 5, "y": 5}, force=True)
+        pass
+    if wrapper.count() == 0:
+        return
+    try:
+        page.keyboard.press("Escape")
+        wrapper.first.wait_for(state="hidden", timeout=300)
+    except Exception:
+        pass
 
 
 def _farm_list_wrapper(page, list_id: int):
