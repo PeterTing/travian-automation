@@ -157,5 +157,45 @@ class TestT79RootCauseFixes(unittest.TestCase):
             self.assertIsNone(tgt["next_scout_after"])
 
 
+    def test_overdue_auto_dead_is_not_starved_behind_fresher_manual_lists(self) -> None:
+        from travian.modules.farm_send import prioritize_send_batches
+
+        now = 1_800_000_000.0
+        lists = {
+            "898": {"id": 898, "name": "oasis-wood-crop", "village_id": 18059},
+            "2056": {"id": 2056, "name": "dead-tt", "village_id": 18059},
+            "2235": {"id": 2235, "name": "auto-dead-1-10", "village_id": 17314},
+            "2241": {"id": 2241, "name": "auto-dead-1-10", "village_id": 16572},
+        }
+        rows_by_list = {
+            "898": [{"list_id": 898, "slot_id": 1, "x": 150, "y": 120, "active": True, "kind": "oasis"}],
+            "2056": [{"list_id": 2056, "slot_id": 2, "x": 135, "y": 97, "active": True, "target_name": "Natars", "kind": "farm"}],
+            "2235": [{"list_id": 2235, "slot_id": 3, "x": 92, "y": -76, "active": True, "target_name": "DeadA", "kind": "farm"}],
+            "2241": [{"list_id": 2241, "slot_id": 4, "x": -53, "y": 82, "active": True, "target_name": "DeadB", "kind": "farm"}],
+        }
+        batches = [
+            {"list_id": "2056", "slots": rows_by_list["2056"], "deadline": now - 30.0},
+            {"list_id": "2235", "slots": rows_by_list["2235"], "deadline": now - 3600.0},
+            {"list_id": "2241", "slots": rows_by_list["2241"], "deadline": now - 4200.0},
+            {"list_id": "898", "slots": rows_by_list["898"], "deadline": now},
+        ]
+        ordered = prioritize_send_batches(batches, lists, rows_by_list, {}, now)
+        # Oasis still goes first, then most-overdue auto-dead lists ahead of barely-overdue manual list.
+        self.assertEqual([b["list_id"] for b in ordered], ["898", "2241", "2235", "2056"])
+
+    def test_earliest_oasis_due_ignores_stale_row_target_when_row_sent_is_fresh(self) -> None:
+        now = 1_800_000_000.0
+        lists = {"898": {"id": 898, "name": "oasis-wood-crop", "village_id": 18059}}
+        rows_by_list = {
+            "898": [{"list_id": 898, "slot_id": 1, "x": 150, "y": 120, "active": True, "target_name": "Unoccupied oasis"}],
+        }
+        state = {
+            "row_sent": {"898:150:120": now - 10.0},
+            "row_target": {"898:150:120": now - 5000.0},  # stale target from before last send
+        }
+        due = _earliest_oasis_due(lists, rows_by_list, state, now)
+        self.assertEqual(due, now - 10.0 + 600.0)
+
+
 if __name__ == "__main__":
     unittest.main()

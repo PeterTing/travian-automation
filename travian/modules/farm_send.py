@@ -609,7 +609,7 @@ def prioritize_send_batches(
         if _list_kind_for_priority(fl, rows_by_list.get(lid, [])) == "oasis" and fl.get("village_id") is not None:
             due_oasis_villages.add(int(fl["village_id"]))
 
-    kept: list[tuple[int, float, dict]] = []
+    kept: list[tuple[int, float, int, dict]] = []
     for batch in batches:
         lid = str(batch["list_id"])
         fl = lists.get(lid) or {"id": lid}
@@ -630,11 +630,15 @@ def prioritize_send_batches(
             vid = fl.get("village_id")
             if vid is not None and int(vid) in oasis_villages:
                 batch = dict(batch, surplus_village=int(vid))
-        prio = 0 if kind == "oasis" else (2 if kind == "auto_dead" else 1)
-        kept.append((prio, float(batch.get("deadline") or now), batch))
+        # Oasis lists always go first (prio=0). All non-oasis lists (manual & auto-dead-*)
+        # share prio=1 and are fair-queued most-overdue-first by deadline so oasis preemption
+        # between waves can never starve auto-dead-* behind repeatedly-due manual lists.
+        prio = 0 if kind == "oasis" else 1
+        tie = 0 if kind != "auto_dead" else 1
+        kept.append((prio, float(batch.get("deadline") or now), tie, batch))
 
-    kept.sort(key=lambda item: (item[0], item[1]))
-    return [item[2] for item in kept]
+    kept.sort(key=lambda item: (item[0], item[1], item[2]))
+    return [item[3] for item in kept]
 
 
 def oasis_surplus_budget(
@@ -717,6 +721,7 @@ def _earliest_oasis_due(
     backoff_map = backoff or {}
     retry_map = row_retry or {}
     targets = state.get("row_target") or {}
+    sent_map = state.get("row_sent") or {}
     earliest: float | None = None
     for lid, fl in lists.items():
         rows = rows_by_list.get(lid, [])
@@ -732,7 +737,21 @@ def _earliest_oasis_due(
         for slot in open_rows:
             key = row_key(slot)
             rt = float(retry_map.get(key, 0.0) or 0.0)
-            due = rt if rt > now else float(targets.get(key, 0.0) or 0.0)
+            if rt > now:
+                due = rt
+            else:
+                raw_target = targets.get(key)
+                raw_sent = sent_map.get(key)
+                if raw_sent is not None:
+                    sent_f = float(raw_sent)
+                    if raw_target is None or not (
+                        sent_f + SEND_EARLIEST_SECONDS <= float(raw_target) <= sent_f + SEND_TARGET_LATEST_SECONDS
+                    ):
+                        due = sent_f + SEND_EARLIEST_SECONDS
+                    else:
+                        due = float(raw_target)
+                else:
+                    due = float(raw_target or 0.0)
             earliest = due if earliest is None else min(earliest, due)
     return earliest
 
@@ -845,8 +864,16 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     surplus_tribe: dict[int, int | None] = {}
     patrol_villages = ((auto.get("patrol") or {}).get("villages") or {})
     cfg_world_speed = float(((load().get("params") or {}).get("dead_farm") or {}).get("world_speed") or 1.0)
+    kept_list_ids = {str(b["list_id"]) for b in due_batches}
+    deferred_lists = [
+        f"{(lists.get(str(b['list_id'])) or {}).get('name') or b['list_id']}#{b['list_id']}"
+        for b in raw_due
+        if str(b["list_id"]) not in kept_list_ids
+    ]
+    if deferred_lists:
+        print(f"send deferred lists={deferred_lists} (same-village oasis due/backoff)", flush=True)
     preempt_wake: float | None = None
-    for batch in due_batches:
+    for idx, batch in enumerate(due_batches):
         list_id = batch["list_id"]
         farm_list = lists.get(list_id) or {"id": list_id}
         name = farm_list.get("name") or list_id
@@ -865,6 +892,11 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
             )
             if next_oasis is not None and check_now >= next_oasis - OASIS_PREEMPT_LEAD_SECONDS:
                 preempt_wake = next_oasis
+                print(
+                    f"send preempted before {name} list={list_id} kind={batch_kind} "
+                    f"oasis_due_in={next_oasis - check_now:.1f}s remaining={len(due_batches) - idx}",
+                    flush=True,
+                )
                 break
         if batch.get("surplus_village") is None and batch_kind != "oasis":
             _bvid = farm_list.get("village_id")

@@ -585,7 +585,8 @@ class TestOasisPrioritySendProtection(unittest.TestCase):
             "40": [{"list_id": 40, "slot_id": 4, "active": True, "x": 4, "y": 4, "target_name": "dead3", "kind": "farm"}],
         }
         # Oasis-1 is due now (sent 650s ago) -> same-village auto-dead (20) must be deferred,
-        # while oasis-1 (10) goes FIRST, dead-h (40) goes second, and other-village auto-dead (30) goes third.
+        # while oasis-1 (10) goes FIRST and remaining non-oasis lists are fair-queued most-overdue-first
+        # (other-village auto-dead 30 at -80s before normal dead-h 40 at -50s) so auto-dead-* never starves.
         state = {
             "row_sent": {row_key(rows_by_list["10"][0]): now - 650.0},
             "row_target": {row_key(rows_by_list["10"][0]): now - 10.0},
@@ -597,7 +598,21 @@ class TestOasisPrioritySendProtection(unittest.TestCase):
             {"list_id": "10", "slots": rows_by_list["10"], "deadline": now},
         ]
         ordered = prioritize_send_batches(batches, lists, rows_by_list, state, now)
-        self.assertEqual([b["list_id"] for b in ordered], ["10", "40", "30"])
+        self.assertEqual([b["list_id"] for b in ordered], ["10", "30", "40"])
+
+        # At equal deadline, normal still breaks ties ahead of auto-dead.
+        tied = prioritize_send_batches(
+            [
+                {"list_id": "30", "slots": rows_by_list["30"], "deadline": now - 50.0},
+                {"list_id": "40", "slots": rows_by_list["40"], "deadline": now - 50.0},
+                {"list_id": "10", "slots": rows_by_list["10"], "deadline": now},
+            ],
+            lists,
+            rows_by_list,
+            state,
+            now,
+        )
+        self.assertEqual([b["list_id"] for b in tied], ["10", "40", "30"])
 
         # Once oasis-1 has just sent (next send ~600s away, well beyond 120s guard), same-village auto-dead (20) CAN send!
         state_safe = {
