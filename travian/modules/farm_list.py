@@ -878,6 +878,25 @@ def _deactivate_row(page, row) -> dict | None:
             return None
 
     button = page.locator(".contextMenuWrapper button.entry.deactivate")
+    try:
+        button.first.wait_for(state="visible", timeout=min(WAIT_FOR_TIMEOUT_MS, 2_500))
+    except Exception:
+        pass
+    if button.count() == 0:
+        # Retry opening the context menu once via live DOM lookup (virtualized rows can detach).
+        try:
+            page.evaluate(
+                """(slotId) => {
+                    const inp = document.querySelector('tr.slot input[data-slot-id="' + slotId + '"]');
+                    const r = inp ? inp.closest('tr.slot') : null;
+                    const a = r ? (r.querySelector('td.openContextMenu a') || r.querySelector('td.openContextMenu')) : null;
+                    if (a) { a.scrollIntoView({block: 'center'}); a.click(); }
+                }""",
+                str(slot_id),
+            )
+            button.first.wait_for(state="visible", timeout=min(WAIT_FOR_TIMEOUT_MS, 2_500))
+        except Exception:
+            pass
     if button.count() == 0:
         entries = page.locator(".contextMenuWrapper button.entry")
         try:

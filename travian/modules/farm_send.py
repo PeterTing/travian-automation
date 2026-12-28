@@ -72,6 +72,8 @@ IDLE_POLL_SECONDS = 5
 # a pause it was retried (village + farm-list page opened) every ~25 s. Hold it for about half a
 # send cycle instead; oasis lists never get a surplus_village and are never paused here.
 SURPLUS_HOLD_BACKOFF_SECONDS = (300, 420)
+SURPLUS_HOME_CACHE_SECONDS = 90.0
+OASIS_PREEMPT_LEAD_SECONDS = 25.0
 ERROR_COOLDOWN_SECONDS = 15 * 60
 
 
@@ -94,6 +96,7 @@ class SendLane:
         self.backoff: dict[str, float] = {}
         self.row_retry: dict[str, float] = {}
         self.low_troop_villages: dict[int, float] = {}
+        self.surplus_cache: dict[int, tuple[float, dict[str, int], int | None]] = {}
 
     def begin_send(self) -> None:
         with self._cond:
@@ -700,6 +703,40 @@ def surplus_rows_for_auto_dead(
     return chosen
 
 
+def _earliest_oasis_due(
+    lists: dict[str, dict],
+    rows_by_list: dict[str, list],
+    state: dict,
+    now: float,
+    *,
+    blocked=(),
+    backoff: dict[str, float] | None = None,
+    row_retry: dict[str, float] | None = None,
+) -> float | None:
+    """Earliest unix timestamp when any unblocked open oasis list/row needs to send."""
+    backoff_map = backoff or {}
+    retry_map = row_retry or {}
+    targets = state.get("row_target") or {}
+    earliest: float | None = None
+    for lid, fl in lists.items():
+        rows = rows_by_list.get(lid, [])
+        if _list_kind_for_priority(fl, rows) != "oasis":
+            continue
+        open_rows = live_rows(rows, blocked)
+        if not open_rows:
+            continue
+        bo = float(backoff_map.get(str(lid), 0.0) or 0.0)
+        if bo > now:
+            earliest = bo if earliest is None else min(earliest, bo)
+            continue
+        for slot in open_rows:
+            key = row_key(slot)
+            rt = float(retry_map.get(key, 0.0) or 0.0)
+            due = rt if rt > now else float(targets.get(key, 0.0) or 0.0)
+            earliest = due if earliest is None else min(earliest, due)
+    return earliest
+
+
 def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=random) -> float:
     """One pass of the send lane. Returns when it must wake next (unix time)."""
     from travian.modules import farm_list as farm
@@ -808,12 +845,27 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     surplus_tribe: dict[int, int | None] = {}
     patrol_villages = ((auto.get("patrol") or {}).get("villages") or {})
     cfg_world_speed = float(((load().get("params") or {}).get("dead_farm") or {}).get("world_speed") or 1.0)
+    preempt_wake: float | None = None
     for batch in due_batches:
         list_id = batch["list_id"]
         farm_list = lists.get(list_id) or {"id": list_id}
         name = farm_list.get("name") or list_id
         rows = batch["slots"]
         batch_kind = _list_kind_for_priority(farm_list, rows_by_list.get(list_id, []))
+        if batch_kind != "oasis":
+            check_now = clock()
+            next_oasis = _earliest_oasis_due(
+                lists,
+                rows_by_list,
+                state,
+                check_now,
+                blocked=send_blocked,
+                backoff=lane.backoff,
+                row_retry=lane.row_retry,
+            )
+            if next_oasis is not None and check_now >= next_oasis - OASIS_PREEMPT_LEAD_SECONDS:
+                preempt_wake = next_oasis
+                break
         if batch.get("surplus_village") is None and batch_kind != "oasis":
             _bvid = farm_list.get("village_id")
             if _bvid is not None and int(_bvid) in lane.low_troop_villages:
@@ -821,17 +873,23 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         if batch.get("surplus_village") is not None:
             svid = int(batch["surplus_village"])
             if svid not in surplus_home:
-                try:
-                    from travian.modules.patrol import _home_troops, learn_village
-                    lane.yield_to_send() if hasattr(lane, "yield_to_send") else None
-                    learned = learn_village(page, svid) or {}
-                    surplus_home[svid] = (_home_troops(page) or {}) if learned.get("player") else {}
-                    surplus_tribe[svid] = learned.get("tribe")
-                except Exception as error:
-                    surplus_home[svid] = {}
-                    surplus_tribe[svid] = None
-                    print(f"send {name} surplus read failed {type(error).__name__}", flush=True)
-                farm.open_farm_lists(page, fresh=True)
+                cached = lane.surplus_cache.get(svid)
+                if cached is not None and (clock() - cached[0]) < SURPLUS_HOME_CACHE_SECONDS:
+                    surplus_home[svid] = dict(cached[1])
+                    surplus_tribe[svid] = cached[2]
+                else:
+                    try:
+                        from travian.modules.patrol import _home_troops, learn_village
+                        lane.yield_to_send() if hasattr(lane, "yield_to_send") else None
+                        learned = learn_village(page, svid) or {}
+                        surplus_home[svid] = (_home_troops(page) or {}) if learned.get("player") else {}
+                        surplus_tribe[svid] = learned.get("tribe")
+                        lane.surplus_cache[svid] = (clock(), dict(surplus_home[svid]), surplus_tribe[svid])
+                    except Exception as error:
+                        surplus_home[svid] = {}
+                        surplus_tribe[svid] = None
+                        print(f"send {name} surplus read failed {type(error).__name__}", flush=True)
+                    farm.open_farm_lists(page, fresh=True)
             oasis_rows = [
                 slot
                 for lid, fl in lists.items()
@@ -965,6 +1023,10 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                 if refused_saved:
                     save_send_state(state, notes, stamped, True)
                     refused_saved = False
+                _fvid = farm_list.get("village_id")
+                if _fvid is not None and ("足夠" in reason_str or "disabled" in reason_str):
+                    lane.surplus_cache.pop(int(_fvid), None)
+                    surplus_home.pop(int(_fvid), None)
                 print(f"send {name} failed {result.get('reason')} list={list_id} village={farm_list.get('village_id')}", flush=True)
                 continue
             times, refused = arrivals_by_key(rows, result.get("arrivals"))
@@ -987,6 +1049,24 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
             record_sent(state, done, sent_at, rng)
             stamp_grace_sends(state, done, sent_at, times)
             stamped.update(done)
+            _svid = farm_list.get("village_id")
+            if _svid is not None:
+                _svid_i = int(_svid)
+                if is_oasis_batch:
+                    lane.surplus_cache.pop(_svid_i, None)
+                    surplus_home.pop(_svid_i, None)
+                elif _svid_i in surplus_home and done:
+                    done_set = set(done)
+                    hmap = surplus_home[_svid_i]
+                    for sl in rows:
+                        if row_key(sl) not in done_set:
+                            continue
+                        for unit, cnt in (sl.get("troops") or {}).items():
+                            if int(cnt or 0) > 0 and unit in hmap:
+                                hmap[unit] = max(0, int(hmap.get(unit, 0)) - int(cnt))
+                    cached_prev = lane.surplus_cache.get(_svid_i)
+                    c_ts = cached_prev[0] if cached_prev is not None else sent_at
+                    lane.surplus_cache[_svid_i] = (c_ts, dict(hmap), surplus_tribe.get(_svid_i))
             for slot in rows:
                 if row_key(slot) in refused:
                     alerts.every("row_failed", row_key(slot), f"{farm._describe(farm_list, slot)}：遊戲沒有發出")
@@ -1016,6 +1096,9 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     text = alerts.render()
     if text:
         notify(text)
+    if preempt_wake is not None:
+        lane.unblock(waiting_follow)
+        return float(preempt_wake)
     wake = next_send_at(sendable_rows(), state, clock(), blocked=blocked)
     waiting = [until for key, until in lane.backoff.items() if live_rows(rows_by_list.get(key, []))]
     waiting += list(lane.row_retry.values())

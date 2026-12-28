@@ -198,8 +198,13 @@ def estimate_raw_haul(
                 recent_streak = int(getattr(raid_metrics, "recent_full_streak", 0) or 0)
                 recent_avg_fill = getattr(raid_metrics, "recent_avg_fill_ratio", None)
                 last_fill = getattr(raid_metrics, "last_raid_fill_ratio", None)
-                is_full_capped = (
+                _last_sword = str(getattr(raid_metrics, "last_raid_sword", "") or "").strip().lower()
+                _safe_to_upsize = (
                     not bool(getattr(raid_metrics, "any_red_or_yellow", False))
+                    or (_last_sword == "green" and recent_streak >= 2)
+                )
+                is_full_capped = (
+                    _safe_to_upsize
                     and (
                         recent_streak >= 2
                         or (
@@ -269,10 +274,17 @@ def estimate_raw_haul(
                 and not bool(getattr(raid_metrics, "any_red_or_yellow", False))
             ):
                 return float(raid_metrics.avg_haul), "raid_history_shrink"
-            return 0.0, "raid_history_zero"
-        if raid_metrics.avg_haul > 0.0:
+            _last_scout = float(target.get("last_scout_at") or 0.0)
+            _last_raid = float(getattr(raid_metrics, "last_raid_at", 0.0) or 0.0)
+            if not (_last_scout > 0.0 and _last_scout > _last_raid):
+                return 0.0, "raid_history_zero"
+        elif raid_metrics.avg_haul > 0.0:
             return float(raid_metrics.avg_haul), "raid_history_24h"
-        return 0.0, "raid_history_zero"
+        else:
+            _last_scout = float(target.get("last_scout_at") or 0.0)
+            _last_raid = float(getattr(raid_metrics, "last_raid_at", 0.0) or 0.0)
+            if not (_last_scout > 0.0 and _last_scout > _last_raid):
+                return 0.0, "raid_history_zero"
 
     scouted = float(target.get("scouted_resources") or 0.0)
     if scouted <= 0.0 and target.get("resources_json"):
@@ -291,8 +303,15 @@ def estimate_raw_haul(
     scout_est = scouted * max(0.05, min(1.0, float(scout_capture_ratio))) if scouted > 0.0 else 0.0
 
     # Fast-shrink: even after 1-2 raids, if actual haul is far below scout_est, shrink immediately
+    # (unless a fresh scout report arrived AFTER the last raid).
+    _fresh_scout_after_raid = (
+        raid_metrics is not None
+        and float(target.get("last_scout_at") or 0.0) > 0.0
+        and float(target.get("last_scout_at") or 0.0) > float(getattr(raid_metrics, "last_raid_at", 0.0) or 0.0)
+    )
     if (
         raid_metrics is not None
+        and not _fresh_scout_after_raid
         and raid_metrics.raid_count >= 1
         and raid_metrics.avg_haul > 0.0
         and (scout_est <= 0.0 or float(raid_metrics.avg_haul) < scout_est)

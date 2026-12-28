@@ -943,7 +943,13 @@ def build_manual_optimization_plan(
                             reason = "downsize_low_fill"
                             detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f} ref={ref_haul:.0f} n_min={n_min}"
                     elif (
-                        not m.any_red_or_yellow
+                        (
+                            not m.any_red_or_yellow
+                            or (
+                                str(getattr(m, "last_raid_sword", "") or "").strip().lower() == "green"
+                                and int(getattr(m, "recent_full_streak", 0) or 0) >= 2
+                            )
+                        )
                         and (
                             last_fill >= max(upsize_last_fill, 0.95)
                             or (int(getattr(m, "recent_full_streak", 0) or 0) >= 2 and last_fill >= 0.85)
@@ -1047,7 +1053,13 @@ def build_manual_optimization_plan(
                             reason = "downsize_low_fill_multi"
                             detail = f"avg_fill={avg_fill:.2f} last_fill={last_fill:.2f} ref={ref_haul:.0f} {units_map}->{cand_map}"
                     elif (
-                        not m.any_red_or_yellow
+                        (
+                            not m.any_red_or_yellow
+                            or (
+                                str(getattr(m, "last_raid_sword", "") or "").strip().lower() == "green"
+                                and int(getattr(m, "recent_full_streak", 0) or 0) >= 2
+                            )
+                        )
                         and (
                             last_fill >= max(upsize_last_fill, 0.95)
                             or (int(getattr(m, "recent_full_streak", 0) or 0) >= 2 and last_fill >= 0.85)
@@ -1890,7 +1902,17 @@ def apply_manual_optimization_plan(
     applied = 0
     consec_edit_fail = 0
     started_at = time.monotonic()
-    for act in plan.actions:
+    # Run safety deactivates/deletes/activates and full-bag upsizes before routine downsizings.
+    def _act_prio(a: ManualSlotAction) -> int:
+        if a.action in ("deactivate", "delete"):
+            return 0
+        if a.action == "activate":
+            return 1
+        if a.action == "update_troops" and str(a.reason or "").startswith("upsize_"):
+            return 2
+        return 3
+
+    for act in sorted(plan.actions, key=_act_prio):
         if applied >= max_actions:
             break
         if max_seconds > 0 and (time.monotonic() - started_at) >= max_seconds:

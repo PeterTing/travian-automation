@@ -431,9 +431,27 @@ def run_observation_scouts(db, server: str, lists: list[dict], slots: list[dict]
         if state == "scouted_ready" and not reason and _defense_left(t) > 0:
             continue  # catapult pending
 
-        # Unblock zero_haul_cranny observation targets that still have standing residence/wall
-        # but have NEVER been resource-scouted: without resource/cranny intel neither cranny
+        # Unblock zero_haul_cranny observation targets that lack complete defense intel or
+        # have never been resource-scouted with cranny intel: without intel neither cranny
         # classification nor catapult demolition can run.
+        if (
+            state == "scout_failed_inactive"
+            and is_zero_haul_lock
+            and t.get("has_defenders") == 0
+            and not has_complete_defense_intel(t)
+            and (_is_protected_alliance(t) or _is_protected_alliance(snap)) != "KOALA"
+        ):
+            db.update_target(
+                server,
+                vid,
+                state="scout_def_queued",
+                fail_reason=reason,
+                next_scout_after=None,
+                slot_active=0,
+                updated_at=ts,
+            )
+            out["queued"].append(f"{xy[0]}|{xy[1]}:need_def_intel_for_observation")
+            continue
         if (
             state == "scout_failed_inactive"
             and is_zero_haul_lock
