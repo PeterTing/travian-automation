@@ -639,17 +639,25 @@ def ensure_oasis_lists_first_ui(
         return {"ok": False, "moved": 0, "errors": ["missing_sort_index"]}
 
     dismiss_open_dialogs(page)
-    # Collapse expanded farm lists so all headers in a village fit on screen simultaneously
-    # AND Travian's dragAndDrop handles become active (opacity != 0).
+    # Collapse any expanded farm lists (where .slotsWrapper has non-zero height) so all
+    # headers in a village fit on one viewport (~42px each) for reliable drag-and-drop.
     try:
-        expanded = page.locator(".farmListWrapper.expanded a.expandCollapse, .farmList.expanded a.expandCollapse")
-        exp_cnt = expanded.count()
-        for idx in range(min(exp_cnt, 40)):
-            try:
-                expanded.nth(0).click(timeout=1_000, force=True)
-                page.wait_for_timeout(60)
-            except Exception:
-                break
+        collapsed_cnt = page.evaluate(
+            """() => {
+                let n = 0;
+                for (const wrap of document.querySelectorAll('.farmListWrapper, .dropContainer')) {
+                    const slots = wrap.querySelector('.slotsWrapper');
+                    const btn = wrap.querySelector('.farmListHeader a.expandCollapse');
+                    if (slots && btn && slots.offsetHeight > 0) {
+                        btn.click();
+                        n += 1;
+                    }
+                }
+                return n;
+            }"""
+        )
+        if collapsed_cnt:
+            page.wait_for_timeout(250)
     except Exception:
         pass
 
