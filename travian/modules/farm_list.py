@@ -772,8 +772,10 @@ def _ensure_farm_list_expanded(page, list_id: int) -> bool:
     toggle = wrapper.locator("a.expandCollapse")
     if toggle.count() == 0:
         return False
-    toggle.first.click(timeout=WAIT_FOR_TIMEOUT_MS)
-    _pause(page, 1, 2)
+    try:
+        toggle.first.evaluate("el => el.click()")
+    except Exception:
+        toggle.first.click(timeout=WAIT_FOR_TIMEOUT_MS)
     expanded = page.locator(f'.farmListWrapper.expanded:has([data-list="{list_id}"])')
     try:
         expanded.wait_for(timeout=WAIT_FOR_TIMEOUT_MS)
@@ -798,28 +800,43 @@ def activate_slot(page, list_id: int, slot_id) -> bool:
         return False
     if "disabled" not in ((row.first.get_attribute("class") or "").split()):
         return True
+    from travian.modules.farm_list_ui import context_menu_entry_dom_click, slot_menu_dom_click
+
     _dismiss_context_menu(page)
     menu = row.first.locator("td.openContextMenu a")
     if menu.count() == 0:
         return False
-    try:
-        menu.first.click(timeout=WAIT_FOR_TIMEOUT_MS)
-    except Exception:
+    if not slot_menu_dom_click(page, slot_id):
         try:
-            menu.first.evaluate("el => el.click()")
+            menu.first.click(timeout=min(WAIT_FOR_TIMEOUT_MS, 2_000), force=True)
         except Exception:
+            try:
+                menu.first.evaluate("el => el.click()")
+            except Exception:
+                return False
+    act_sel = ".contextMenuWrapper button.entry.activate"
+    button = page.locator(act_sel)
+    clicked_act = False
+    for poll_i in range(15):
+        if context_menu_entry_dom_click(page, act_sel):
+            clicked_act = True
+            break
+        if button.count() > 0:
+            break
+        if poll_i < 14:
+            page.wait_for_timeout(60)
+    if not clicked_act:
+        if button.count() == 0:
+            _dismiss_context_menu(page)
             return False
-    button = page.locator(".contextMenuWrapper button.entry.activate")
-    if button.count() == 0:
-        _dismiss_context_menu(page)
-        return False
-    try:
-        button.first.click(timeout=WAIT_FOR_TIMEOUT_MS)
-    except Exception:
-        try:
-            button.first.evaluate("el => el.click()")
-        except Exception:
-            return False
+        if not context_menu_entry_dom_click(page, act_sel):
+            try:
+                button.first.click(timeout=min(WAIT_FOR_TIMEOUT_MS, 2_000), force=True)
+            except Exception:
+                try:
+                    button.first.evaluate("el => el.click()")
+                except Exception:
+                    return False
     enabled = page.locator(f'tr.slot:not(.disabled):has(input[data-slot-id="{slot_id}"])')
     try:
         enabled.wait_for(timeout=WAIT_FOR_TIMEOUT_MS)
@@ -873,61 +890,63 @@ def _deactivate_row(page, row) -> dict | None:
     if "disabled" in ((row.get_attribute("class") or "").split()):
         return {"slot_id": slot_id, "already": True}
 
+    from travian.modules.farm_list_ui import context_menu_entry_dom_click, slot_menu_dom_click
+
     _dismiss_context_menu(page)
     menu = row.locator("td.openContextMenu a")
     if menu.count() == 0:
         _close_fail("no_menu")
         return None
-    try:
-        menu.first.scroll_into_view_if_needed(timeout=2_000)
-    except Exception:
-        pass
-    try:
-        menu.first.click(timeout=WAIT_FOR_TIMEOUT_MS, force=True)
-    except Exception as error:
+    if not slot_menu_dom_click(page, slot_id):
         try:
-            menu.first.evaluate("el => el.click()")
-        except Exception:
-            _close_fail(f"menu_click:{type(error).__name__}")
-            return None
-
-    button = page.locator(".contextMenuWrapper button.entry.deactivate")
-    try:
-        button.first.wait_for(state="visible", timeout=min(WAIT_FOR_TIMEOUT_MS, 2_500))
-    except Exception:
-        pass
-    if button.count() == 0:
-        # Retry opening the context menu once via live DOM lookup (virtualized rows can detach).
-        try:
-            page.evaluate(
-                """(slotId) => {
-                    const inp = document.querySelector('tr.slot input[data-slot-id="' + slotId + '"]');
-                    const r = inp ? inp.closest('tr.slot') : null;
-                    const a = r ? (r.querySelector('td.openContextMenu a') || r.querySelector('td.openContextMenu')) : null;
-                    if (a) { a.scrollIntoView({block: 'center'}); a.click(); }
-                }""",
-                str(slot_id),
-            )
-            button.first.wait_for(state="visible", timeout=min(WAIT_FOR_TIMEOUT_MS, 2_500))
+            menu.first.scroll_into_view_if_needed(timeout=1_000)
         except Exception:
             pass
-    if button.count() == 0:
-        entries = page.locator(".contextMenuWrapper button.entry")
         try:
-            names = ",".join((entries.nth(i).get_attribute("class") or "") for i in range(min(entries.count(), 6)))
-        except Exception:
-            names = "?"
-        _close_fail(f"no_deactivate_entry[{names}]")
-        _dismiss_context_menu(page)
-        return None
-    try:
-        button.first.click(timeout=WAIT_FOR_TIMEOUT_MS, force=True)
-    except Exception as error:
-        try:
-            button.first.evaluate("el => el.click()")
-        except Exception:
-            _close_fail(f"deactivate_click:{type(error).__name__}")
+            menu.first.click(timeout=min(WAIT_FOR_TIMEOUT_MS, 2_000), force=True)
+        except Exception as error:
+            try:
+                menu.first.evaluate("el => el.click()")
+            except Exception:
+                _close_fail(f"menu_click:{type(error).__name__}")
+                return None
+
+    deact_sel = ".contextMenuWrapper button.entry.deactivate"
+    button = page.locator(deact_sel)
+    clicked_deact = False
+    for poll_i in range(18):
+        if context_menu_entry_dom_click(page, deact_sel):
+            clicked_deact = True
+            break
+        if button.count() > 0:
+            break
+        if poll_i < 17:
+            page.wait_for_timeout(60)
+    if not clicked_deact:
+        if button.count() == 0:
+            try:
+                slot_menu_dom_click(page, slot_id)
+                button.first.wait_for(state="visible", timeout=min(WAIT_FOR_TIMEOUT_MS, 1_500))
+            except Exception:
+                pass
+        if button.count() == 0:
+            entries = page.locator(".contextMenuWrapper button.entry")
+            try:
+                names = ",".join((entries.nth(i).get_attribute("class") or "") for i in range(min(entries.count(), 6)))
+            except Exception:
+                names = "?"
+            _close_fail(f"no_deactivate_entry[{names}]")
+            _dismiss_context_menu(page)
             return None
+        if not context_menu_entry_dom_click(page, deact_sel):
+            try:
+                button.first.click(timeout=min(WAIT_FOR_TIMEOUT_MS, 2_000), force=True)
+            except Exception as error:
+                try:
+                    button.first.evaluate("el => el.click()")
+                except Exception:
+                    _close_fail(f"deactivate_click:{type(error).__name__}")
+                    return None
 
     disabled = page.locator(f'tr.slot.disabled:has(input[data-slot-id="{slot_id}"])')
     try:

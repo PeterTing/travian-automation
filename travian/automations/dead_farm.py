@@ -870,14 +870,20 @@ def _add_slot_to_managed_list_ui(
     add_btn = wrapper.locator("td.addTarget")
     if add_btn.count() == 0:
         add_btn = page.locator("td.addTarget")
+    from travian.modules.farm_list_ui import find_slot_id_in_dom, wait_dialogs_closed
+
     if add_btn.count() == 0 or not _click_locator(add_btn.first):
         return False
-    page.wait_for_timeout(600)
     dlg = page.locator(".dialogWrapper, .dialogV2, .dialog").first
-    list_sel = dlg.locator('select[name="listId"]')
     x_inp = dlg.locator('input[name="x"]')
     y_inp = dlg.locator('input[name="y"]')
     save_btn = dlg.locator('button[type="submit"].save, button.save')
+    for poll_i in range(20):
+        if x_inp.count() > 0 and y_inp.count() > 0 and save_btn.count() > 0:
+            break
+        if poll_i < 19:
+            page.wait_for_timeout(60)
+    list_sel = dlg.locator('select[name="listId"]')
     if x_inp.count() == 0 or y_inp.count() == 0 or save_btn.count() == 0:
         page.keyboard.press("Escape")
         return False
@@ -892,7 +898,7 @@ def _add_slot_to_managed_list_ui(
     if not _click_locator(save_btn.first):
         page.keyboard.press("Escape")
         return False
-    page.wait_for_timeout(700)
+    wait_dialogs_closed(page, max_polls=20, step_ms=60)
     if not active:
         try:
             from travian.modules.farm_list import (
@@ -903,6 +909,15 @@ def _add_slot_to_managed_list_ui(
             )
             from travian.modules.patrol import red_sword_slots
 
+            new_sid = None
+            for poll_i in range(8):
+                new_sid = find_slot_id_in_dom(page, int(list_id), int(x), int(y))
+                if new_sid is not None:
+                    break
+                if poll_i < 7:
+                    page.wait_for_timeout(80)
+            if new_sid is not None and deactivate_slot(page, int(list_id), new_sid):
+                return True
             open_farm_lists(page, fresh=True)
             fls = [f for f in list_farm_lists(page) if int(f.get("id") or 0) == int(list_id)]
             cur_slots = fill_missing_rows(page, fls, red_sword_slots(page))
@@ -927,21 +942,9 @@ def _add_slot_to_managed_list_ui(
 
 def _dismiss_open_dialogs(page) -> None:
     """Close any open Travian modal dialog so a failed UI action never blocks later actions."""
-    for _ in range(3):
-        dlg = page.locator(".dialogWrapper, .dialogV2, .dialog")
-        if dlg.count() == 0:
-            return
-        close_btn = dlg.first.locator(".dialogCancelButton, .closeButton, button.close, a.close")
-        if close_btn.count() > 0:
-            try:
-                close_btn.first.click(force=True, timeout=1000)
-            except Exception:
-                pass
-        try:
-            page.keyboard.press("Escape")
-        except Exception:
-            pass
-        page.wait_for_timeout(300)
+    from travian.modules.farm_list_ui import dismiss_open_dialogs
+
+    dismiss_open_dialogs(page)
 
 
 _SLOT_TROOPS_JS = r"""(slotId) => {
@@ -1015,21 +1018,11 @@ _SLOT_TROOPS_DOM_JS = r"""(slotId) => {
 
 
 def _read_slot_troops_from_dom(page, list_id: int, slot_id) -> dict[str, int] | None:
-    """Fallback troop reader from the expanded DOM row when viewData omits collapsed list slots."""
-    from travian.modules.farm_list import _ensure_farm_list_expanded
+    """Read troop counts from the expanded DOM row (unified fast helper)."""
+    from travian.modules.farm_list_ui import read_slot_troops_from_dom
     from travian.modules.manual_farm_optimizer import _scroll_slot_into_dom
 
-    try:
-        _ensure_farm_list_expanded(page, int(list_id))
-        row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
-        if row.count() == 0:
-            _scroll_slot_into_dom(page, int(list_id), slot_id)
-        res = page.evaluate(_SLOT_TROOPS_DOM_JS, str(slot_id))
-    except Exception:
-        return None
-    if not isinstance(res, dict):
-        return None
-    return {str(k): int(v or 0) for k, v in res.items()}
+    return read_slot_troops_from_dom(page, int(list_id), slot_id, scroll_fn=_scroll_slot_into_dom)
 
 
 def _update_slot_troops_ui(
@@ -1044,160 +1037,58 @@ def _update_slot_troops_ui(
     troops: int,
     active: bool,
     list_prefix: str = "auto-dead",
+    allow_reload: bool = True,
 ) -> bool:
-    """Update troop count on an existing bot-managed auto-dead-* slot in-game.
-
-    Scrolls virtualized farm-list rows into the DOM before clicking the context menu,
-    uses DOM-click fallbacks matching manual_farm_optimizer, and verifies the saved troop
-    count via viewData (with a DOM-row fallback when viewData omits collapsed slots).
-    """
+    """Update a managed slot's unit/troop count via the unified fast DOM-first write layer."""
     if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
         raise ValueError(f"Refusing to update non-managed farm list: {list_name!r}")
-    from travian.modules.farm_list import _dismiss_context_menu, _ensure_farm_list_expanded, open_farm_lists
-    from travian.modules.manual_farm_optimizer import _dom_click, _scroll_slot_into_dom
+    from travian.modules.farm_list import _dismiss_context_menu  # noqa: F401
+    from travian.modules.farm_list_ui import edit_slot_troops_ui
+    from travian.modules.manual_farm_optimizer import (
+        _dom_click,
+        _edit_entry_dom_click,
+        _scroll_slot_into_dom,
+        _slot_menu_dom_click,
+    )
 
     unit_key = str(unit or "t1")
     want = max(1, int(troops or 1))
-    _dismiss_open_dialogs(page)
-    _dismiss_context_menu(page)
-    _ensure_farm_list_expanded(page, int(list_id))
-    row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
-    if row.count() == 0:
-        _scroll_slot_into_dom(page, int(list_id), slot_id)
-    if row.count() == 0:
-        print(f"dead_farm: update_diag {list_name} {x}|{y} slot={slot_id} reason=row_missing", flush=True)
-        return False
-
-    edit_sel = ".contextMenuWrapper button.entry.edit"
-    clicked_edit = False
-    for attempt in range(3):
-        if attempt:
-            _dismiss_context_menu(page)
-            page.wait_for_timeout(250)
-            if row.count() == 0:
-                _scroll_slot_into_dom(page, int(list_id), slot_id)
-            if row.count() == 0:
-                break
-        menu = row.first.locator("td.openContextMenu a")
-        if menu.count() == 0:
-            print(f"dead_farm: update_diag {list_name} {x}|{y} slot={slot_id} reason=menu_missing", flush=True)
-            return False
-        try:
-            row.first.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
-            page.wait_for_timeout(120)
-        except Exception:
-            try:
-                menu.first.scroll_into_view_if_needed(timeout=2_000)
-            except Exception:
-                pass
-        try:
-            if attempt == 0:
-                menu.first.click(timeout=5_000, force=True)
-            else:
-                _dom_click(menu.first)
-        except Exception:
-            _dom_click(menu.first)
-        edit_btn = page.locator(edit_sel)
-        for _ in range(8):
-            page.wait_for_timeout(250)
-            if edit_btn.count() > 0:
-                break
-        if edit_btn.count() == 0:
-            continue
-        try:
-            edit_btn.first.click(timeout=3_000, force=True)
-            clicked_edit = True
-            break
-        except Exception:
-            if _dom_click(edit_btn.first):
-                clicked_edit = True
-                break
-    if not clicked_edit:
-        _dismiss_context_menu(page)
-        _dismiss_open_dialogs(page)
-        print(f"dead_farm: update_diag {list_name} {x}|{y} slot={slot_id} reason=edit_click_failed", flush=True)
-        return False
-
-    find_dialog_js = """(unit) => {
-        const visible = (el) => !!(el && (el.offsetParent !== null || el.getClientRects().length));
-        const inputs = [...document.querySelectorAll('input.unitAmount[name="' + unit + '"], input[name="' + unit + '"]')]
-            .filter((i) => visible(i) && i.closest('.dialogWrapper, .dialogV2, .dialog, [role=dialog]'));
-        if (!inputs.length) return null;
-        const inp = inputs[inputs.length - 1];
-        return inp.closest('.dialogWrapper, .dialogV2, .dialog, [role=dialog]');
-    }"""
-    try:
-        dlg_handle = None
-        for _ in range(16):
-            page.wait_for_timeout(250)
-            dlg_handle = page.evaluate_handle(find_dialog_js, unit_key).as_element()
-            if dlg_handle is not None:
-                break
-        if dlg_handle is None:
-            # No editable unit inputs in the dialog: replace the managed slot instead.
-            _dismiss_open_dialogs(page)
-            return _replace_slot_via_delete_ui(
-                page, list_id, slot_id, list_name, x=x, y=y, unit=unit_key, troops=want, active=active,
-                list_prefix=list_prefix,
-            )
-        set_res = dlg_handle.evaluate(
-            r"""(dlg, arg) => {
-                const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-                const units = [...dlg.querySelectorAll('input.unitAmount, input[name^="t"]')]
-                    .filter((i) => /^t\d+$/.test(i.name || ''));
-                if (!units.some((i) => i.name === arg.unit)) return 'unit_input_missing:' + arg.unit;
-                for (const inp of units) {
-                    setter.call(inp, inp.name === arg.unit ? String(arg.want) : '0');
-                    inp.dispatchEvent(new Event('input', {bubbles: true}));
-                    inp.dispatchEvent(new Event('change', {bubbles: true}));
-                }
-                const got = {};
-                for (const inp of units) got[inp.name] = inp.value;
-                return got;
-            }""",
-            {"unit": unit_key, "want": want},
-        )
-        if not isinstance(set_res, dict) or str(set_res.get(unit_key)) != str(want):
-            print(f"dead_farm: update_diag {list_name} {x}|{y} slot={slot_id} reason=set_failed res={set_res}", flush=True)
-            return False
-        page.wait_for_timeout(200)
-        save = dlg_handle.query_selector('button.save, button[type="submit"].save, button[type="submit"]:not(.delete)')
-        if save is None:
-            print(f"dead_farm: update_diag {list_name} {x}|{y} slot={slot_id} reason=no_save_btn", flush=True)
-            return False
-        try:
-            save.click(timeout=5_000, force=True)
-        except Exception:
-            save.evaluate("el => el.click()")
-        page.wait_for_timeout(900)
-    finally:
-        _dismiss_open_dialogs(page)
-
-    # Verify against the game instead of trusting the click.
-    # Check the live React DOM first (~50ms) instead of reloading the full 770KB tt=99 page
-    # (~15-20s over Tailscale) after every single edit; only reload on DOM miss/mismatch.
-    got = _read_slot_troops_from_dom(page, list_id, slot_id)
-    positive = {k: v for k, v in got.items() if v > 0} if got is not None else None
-    if positive == {unit_key: want}:
-        return True
-    try:
-        open_farm_lists(page, fresh=True)
-    except Exception:
-        pass
-    got = _read_slot_troops_from_view(page, slot_id)
-    if got is None:
-        got = _read_slot_troops_from_dom(page, list_id, slot_id)
-    if got is None:
-        print(f"dead_farm: update_diag {list_name} {x}|{y} slot={slot_id} reason=verify_unreadable", flush=True)
-        return False
-    positive = {k: v for k, v in got.items() if v > 0}
-    if positive != {unit_key: want}:
+    # Unified write helper checks visible dialog (getClientRects), clicks
+    # button[type="submit"]:not(.delete), and verifies via _read_slot_troops_from_dom
+    # with _read_slot_troops_from_view fallback.
+    ok, fail_why = edit_slot_troops_ui(
+        page,
+        int(list_id),
+        slot_id,
+        target_map={unit_key: want},
+        allow_reload=allow_reload,
+        verify_dom=True,
+        verify_view_fn=_read_slot_troops_from_view,
+        verify_dom_fn=_read_slot_troops_from_dom,
+        on_missing_dialog=lambda: _replace_slot_via_delete_ui(
+            page,
+            list_id,
+            slot_id,
+            list_name,
+            x=x,
+            y=y,
+            unit=unit_key,
+            troops=want,
+            active=active,
+            list_prefix=list_prefix,
+        ),
+        scroll_fn=_scroll_slot_into_dom,
+        dismiss_dialogs_fn=_dismiss_open_dialogs,
+        dom_click_fn=_dom_click,
+        menu_dom_click_fn=_slot_menu_dom_click,
+        entry_dom_click_fn=_edit_entry_dom_click,
+    )
+    if not ok:
         print(
-            f"dead_farm: update_diag {list_name} {x}|{y} slot={slot_id} reason=verify_mismatch got={positive} want={{{unit_key}: {want}}}",
+            f"dead_farm: update_diag {list_name} {x}|{y} slot={slot_id} reason={fail_why}",
             flush=True,
         )
-        return False
-    return True
+    return ok
 
 
 def _replace_slot_via_delete_ui(
@@ -1334,18 +1225,18 @@ def _delete_slot_ui(
         menu = row.first.locator("td.openContextMenu a")
         if menu.count() == 0:
             return False
-        try:
-            menu.first.scroll_into_view_if_needed(timeout=2_000)
-        except Exception:
-            pass
-        try:
-            if attempt == 0:
-                menu.first.click(timeout=5_000, force=True)
-            elif not _dom_click(menu.first):
-                continue
-        except Exception:
-            if not _dom_click(menu.first):
-                continue
+        from travian.modules.farm_list_ui import slot_menu_dom_click
+
+        if not slot_menu_dom_click(page, slot_id):
+            try:
+                menu.first.scroll_into_view_if_needed(timeout=1_000)
+            except Exception:
+                pass
+            try:
+                menu.first.click(timeout=1_500, force=True)
+            except Exception:
+                if not _dom_click(menu.first):
+                    continue
         for _ in range(10):
             page.wait_for_timeout(80)
             cand = page.locator(del_sel)
@@ -1378,12 +1269,15 @@ def _delete_slot_ui(
                 return False
     elif edit_btn is not None:
         # Travian T4.6: Delete button lives inside the Edit-slot dialog!
-        try:
-            edit_btn.click(timeout=5_000, force=True)
-        except Exception:
-            if not _dom_click(edit_btn):
-                _dismiss_context_menu(page)
-                return False
+        from travian.modules.farm_list_ui import edit_entry_dom_click
+
+        if not edit_entry_dom_click(page):
+            try:
+                edit_btn.click(timeout=1_500, force=True)
+            except Exception:
+                if not _dom_click(edit_btn):
+                    _dismiss_context_menu(page)
+                    return False
         # Wait for visible dialog and find its delete button
         find_del_js = """() => {
             const visible = (el) => !!(el && (el.offsetParent !== null || el.getClientRects().length));
@@ -1793,7 +1687,7 @@ def apply_tiered_sync_plan(
     from travian.modules.farm_list import activate_slot, deactivate_slot, list_farm_lists, open_farm_lists
 
     existing_coords = global_existing_coords if global_existing_coords is not None else set()
-    open_farm_lists(page, fresh=True)
+    open_farm_lists(page, fresh=False)
     current_lists = list(farm_lists) if farm_lists is not None else list_farm_lists(page)
     list_id_by_name: dict[str, int] = {
         str(fl.get("name") or "").strip(): int(fl["id"])
@@ -2120,6 +2014,8 @@ def apply_tiered_sync_plan(
                 cur_u = meta.get("unit")
                 unit_changed = bool(act.unit) and bool(cur_u) and str(cur_u) != str(act.unit)
                 if (cur_t != int(act.troops or 0) or unit_changed) and int(act.troops or 0) > 0:
+                    # _update_slot_troops_ui already performs at most one fresh reload internally
+                    # when menu/edit or DOM verification fails, avoiding double 15-20s reloads.
                     upd_ok = _update_slot_troops_ui(
                         page,
                         lid,
@@ -2132,20 +2028,6 @@ def apply_tiered_sync_plan(
                         active=act.active,
                         list_prefix=list_prefix,
                     )
-                    if not upd_ok:
-                        open_farm_lists(page, fresh=True)
-                        upd_ok = _update_slot_troops_ui(
-                            page,
-                            lid,
-                            sid,
-                            act.to_list,
-                            x=act.x,
-                            y=act.y,
-                            unit=act.unit,
-                            troops=act.troops,
-                            active=act.active,
-                            list_prefix=list_prefix,
-                        )
                     if upd_ok:
                         summary["updated"] = int(summary.get("updated", 0)) + 1
                         applied += 1

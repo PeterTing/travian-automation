@@ -1788,7 +1788,10 @@ def schedule_sends(rows_by_list: dict, state: dict, now: float, *, blocked=()) -
             sent, target = _row_times(state, key)
             if sent is None:
                 due.append(slot)
-                deadline = now if deadline is None else min(deadline, now)
+                # Treat never-sent active rows as one full cadence overdue so they are not
+                # permanently sorted behind overdue lists and starved by oasis preemption.
+                never_sent_dl = now - SEND_HARD_SECONDS
+                deadline = never_sent_dl if deadline is None else min(deadline, never_sent_dl)
                 continue
             hard = sent + SEND_HARD_SECONDS
             if now >= target or now >= hard:

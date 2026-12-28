@@ -1552,102 +1552,13 @@ def _zero_loss_floor(
         return floor
     return max(floor, int(sol.n_min))
 
-def _scroll_slot_into_dom(page, list_id: int, slot_id: Any, max_steps: int = 40) -> bool:
-    """Long farm lists only draw rows scrolled into view; scroll until the slot row exists.
+from travian.modules.farm_list_ui import (
+    dom_click as _dom_click,
+    edit_entry_dom_click as _edit_entry_dom_click,
+    scroll_slot_into_dom as _scroll_slot_into_dom,
+    slot_menu_dom_click as _slot_menu_dom_click,
+)
 
-    Returns True when the row is present in the DOM (after scrolling if needed).
-    """
-    sel = 'tr.slot:has(input[data-slot-id="' + str(slot_id) + '"])'
-    if page.locator(sel).count() > 0:
-        return True
-    rows = page.locator('.farmListWrapper:has([data-list="' + str(int(list_id)) + '"]) tr.slot')
-    stagnant = 0
-    for _ in range(max_steps):
-        before = rows.count()
-        if before == 0:
-            return False
-        try:
-            rows.last.scroll_into_view_if_needed(timeout=2_000)
-        except Exception:
-            return page.locator(sel).count() > 0
-        page.wait_for_timeout(200)
-        if page.locator(sel).count() > 0:
-            return True
-        if rows.count() == before:
-            stagnant += 1
-            if stagnant >= 3:
-                break
-        else:
-            stagnant = 0
-    return page.locator(sel).count() > 0
-
-
-def _dom_click(locator) -> bool:
-    """Dispatch a click on the element from the DOM.
-
-    Playwright clicks (even force=True) time out when the farm-list row keeps re-rendering
-    or something keeps the element from being stable; a DOM click does not wait for
-    stability and still triggers the React handlers.
-    """
-    try:
-        locator.evaluate(
-            """(el) => {
-                el.scrollIntoView({block: 'center'});
-                for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-                    const Ev = type.startsWith('pointer') && window.PointerEvent ? PointerEvent : MouseEvent;
-                    el.dispatchEvent(new Ev(type, {bubbles: true, cancelable: true, view: window}));
-                }
-            }"""
-        )
-        return True
-    except Exception:
-        return False
-
-
-
-def _slot_menu_dom_click(page, slot_id: Any) -> bool:
-    """Open a slot's context menu by re-finding the row in the live DOM.
-
-    Virtualized farm lists re-render rows while Playwright resolves a locator, so a
-    locator captured earlier can be detached (evaluate throws -> menu_click:dom_failed).
-    Looking the row up by data-slot-id at click time avoids the stale element.
-    """
-    try:
-        return bool(page.evaluate(
-            """(slotId) => {
-                const inp = document.querySelector('tr.slot input[data-slot-id="' + slotId + '"]');
-                const row = inp ? inp.closest('tr.slot') : null;
-                if (!row) return false;
-                const a = row.querySelector('td.openContextMenu a') || row.querySelector('td.openContextMenu');
-                if (!a) return false;
-                a.scrollIntoView({block: 'center'});
-                for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-                    const Ev = type.startsWith('pointer') && window.PointerEvent ? PointerEvent : MouseEvent;
-                    a.dispatchEvent(new Ev(type, {bubbles: true, cancelable: true, view: window}));
-                }
-                return true;
-            }""",
-            str(slot_id),
-        ))
-    except Exception:
-        return False
-
-
-def _edit_entry_dom_click(page) -> bool:
-    """Click the visible context-menu Edit entry from the live DOM (stale-locator safe)."""
-    try:
-        return bool(page.evaluate(
-            """() => {
-                const btns = [...document.querySelectorAll('.contextMenuWrapper button.entry.edit')]
-                    .filter((b) => b.offsetParent !== null || b.getClientRects().length);
-                const b = btns[btns.length - 1];
-                if (!b) return false;
-                b.click();
-                return true;
-            }"""
-        ))
-    except Exception:
-        return False
 
 def _edit_manual_slot_troops_ui(
     page,
@@ -1658,198 +1569,36 @@ def _edit_manual_slot_troops_ui(
     troops: int,
     troops_map: dict[str, int] | None = None,
     diag_log: list[str] | None = None,
+    allow_reload: bool = True,
 ) -> tuple[bool, str]:
-    """In-place edit of a manual farm-list slot's troop count (never deletes the slot).
+    """In-place edit of a manual farm-list slot troop count (never deletes the slot).
 
-    The edit dialog is located from the DOM directly (the visible dialog that holds
-    input.unitAmount[name=unit]) instead of nested Playwright dialog locators, which
-    previously resolved to a wrapper without the inputs (no_unit_inp).
-    Returns (ok, fail_reason).
+    Delegates to the unified fast DOM-first write layer in farm_list_ui.py.
     """
     from travian.automations.dead_farm import _dismiss_open_dialogs
-    from travian.modules.farm_list import _dismiss_context_menu, _ensure_farm_list_expanded
+    from travian.modules.farm_list_ui import edit_slot_troops_ui
 
-    _dismiss_open_dialogs(page)
-    _dismiss_context_menu(page)
-    if not _ensure_farm_list_expanded(page, int(list_id)):
-        return False, "not_expanded"
-    row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
-    if row.count() == 0:
-        _scroll_slot_into_dom(page, int(list_id), slot_id)
-    if row.count() == 0:
-        return False, "row_missing"
-    menu = row.first.locator("td.openContextMenu a")
-    if menu.count() == 0:
-        return False, "no_menu"
-    edit_sel = ".contextMenuWrapper button.entry.edit"
-    edit_btn = None
-    last_fail = "no_edit_btn"
-    reloaded = False
-    for attempt in range(4):
-        if attempt == 3:
-            # Row present in the DOM but its menu could not be opened on 3 tries (live
-            # >5000 tt 112|149 failed menu_click:dom_failed cycle after cycle): reload the
-            # farm-list page once so stale/virtualized rows are rebuilt, then try again.
-            if reloaded:
-                break
-            reloaded = True
-            try:
-                from travian.modules.farm_list import open_farm_lists
+    target_map: dict[str, int] = (
+        {str(u): max(1, int(cnt)) for u, cnt in troops_map.items() if int(cnt or 0) > 0}
+        if troops_map
+        else {str(unit): max(1, int(troops))}
+    )
+    if not target_map:
+        return False, "empty_target_map"
 
-                open_farm_lists(page, fresh=True)
-            except Exception:
-                break
-            _dismiss_open_dialogs(page)
-            _dismiss_context_menu(page)
-            if not _ensure_farm_list_expanded(page, int(list_id)):
-                return False, "not_expanded"
-            row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
-        if attempt:
-            _dismiss_context_menu(page)
-            page.wait_for_timeout(300)
-            if row.count() == 0:
-                _scroll_slot_into_dom(page, int(list_id), slot_id)
-            if row.count() == 0:
-                return False, "row_missing"
-            menu = row.first.locator("td.openContextMenu a")
-            if menu.count() == 0:
-                return False, "no_menu"
-        try:
-            menu.first.scroll_into_view_if_needed(timeout=2_000)
-        except Exception:
-            pass
-        clicked = False
-        if attempt == 0:
-            try:
-                menu.first.click(timeout=5_000, force=True)
-                clicked = True
-            except Exception as exc:
-                last_fail = f"menu_click:{type(exc).__name__}"
-        if not clicked:
-            # Re-locate the row by slot id: dismiss leftovers, centre it, then click fresh DOM.
-            _dismiss_open_dialogs(page)
-            _dismiss_context_menu(page)
-            if row.count() == 0:
-                _scroll_slot_into_dom(page, int(list_id), slot_id)
-            try:
-                row.first.evaluate("el => el.scrollIntoView({block: 'center'})")
-            except Exception:
-                pass
-            clicked = _slot_menu_dom_click(page, slot_id)
-            if not clicked and menu.count() > 0:
-                clicked = _dom_click(menu.first)
-            if not clicked:
-                last_fail = "menu_click:dom_failed"
-                continue
-        for _ in range(8):
-            page.wait_for_timeout(250)
-            cand = page.locator(edit_sel)
-            if cand.count() > 0:
-                edit_btn = cand
-                break
-        if edit_btn is not None:
-            break
-        last_fail = "no_edit_btn"
-    if edit_btn is None:
-        _dismiss_context_menu(page)
-        return False, last_fail
-    # Click the Edit entry from the live DOM first. The Playwright locator captured when the
-    # menu appeared can point at a stale/hidden context-menu copy; its actionability wait then
-    # burned the full timeout and the stale fallback click failed too (edit_click:TimeoutError).
-    clicked_edit = _edit_entry_dom_click(page)
-    last_edit_exc = "dom_failed"
-    if not clicked_edit:
-        try:
-            edit_btn.first.click(timeout=5_000, force=True)
-            clicked_edit = True
-        except Exception as exc:
-            last_edit_exc = type(exc).__name__
-            clicked_edit = _edit_entry_dom_click(page) or _dom_click(edit_btn.first)
-    if not clicked_edit:
-        # The menu may have closed/re-rendered: reopen this slot's menu and click Edit again.
-        _dismiss_context_menu(page)
-        page.wait_for_timeout(300)
-        if _slot_menu_dom_click(page, slot_id):
-            for _ in range(8):
-                page.wait_for_timeout(250)
-                if _edit_entry_dom_click(page):
-                    clicked_edit = True
-                    break
-    if not clicked_edit:
-        _dismiss_context_menu(page)
-        return False, f"edit_click:{last_edit_exc}"
-
-    find_dialog_js = """(unit) => {
-        const visible = (el) => !!(el && (el.offsetParent !== null || el.getClientRects().length));
-        const inputs = [...document.querySelectorAll('input.unitAmount[name="' + unit + '"], input[name="' + unit + '"]')]
-            .filter((i) => visible(i) && i.closest('.dialogWrapper, .dialogV2, .dialog, [role=dialog]'));
-        if (!inputs.length) return null;
-        const inp = inputs[inputs.length - 1];
-        return inp.closest('.dialogWrapper, .dialogV2, .dialog, [role=dialog]');
-    }"""
-    try:
-        target_map = (
-            {str(k): max(1, int(v)) for k, v in troops_map.items() if int(v or 0) > 0}
-            if troops_map
-            else {str(unit): max(1, int(troops))}
-        )
-        probe_unit = next(iter(sorted(target_map.keys())))
-        dlg_handle = None
-        for _ in range(16):
-            dlg_handle = page.evaluate_handle(find_dialog_js, probe_unit).as_element()
-            if dlg_handle is not None:
-                break
-            page.wait_for_timeout(250)
-        if dlg_handle is None:
-            if diag_log is not None and len(diag_log) < 3:
-                try:
-                    diag_log.append("no_dialog_with_unit_input:" + str(probe_unit) + " dialogs=" + str(page.evaluate(
-                        """() => [...document.querySelectorAll('.dialogWrapper, .dialogV2, .dialog')].map(d => d.querySelectorAll('input').length)"""
-                    )))
-                except Exception:
-                    pass
-            _dismiss_open_dialogs(page)
-            return False, "no_dialog_with_unit_input"
-
-        set_res = dlg_handle.evaluate(
-            """(dlg, targetMap) => {
-                const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-                const units = [...dlg.querySelectorAll('input.unitAmount')];
-                for (const u of Object.keys(targetMap)) {
-                    if (!units.some((i) => i.name === u)) return 'unit_input_missing:' + u;
-                }
-                for (const inp of units) {
-                    const want = Object.prototype.hasOwnProperty.call(targetMap, inp.name)
-                        ? String(Math.max(1, targetMap[inp.name]))
-                        : '0';
-                    setter.call(inp, want);
-                    inp.dispatchEvent(new Event('input', {bubbles: true}));
-                    inp.dispatchEvent(new Event('change', {bubbles: true}));
-                }
-                const got = {};
-                for (const inp of units) got[inp.name] = inp.value;
-                return got;
-            }""",
-            target_map,
-        )
-        if isinstance(set_res, str):
-            _dismiss_open_dialogs(page)
-            return False, set_res
-        if not isinstance(set_res, dict) or any(str(set_res.get(u)) != str(cnt) for u, cnt in target_map.items()):
-            _dismiss_open_dialogs(page)
-            return False, f"value_not_set:{set_res}"
-        page.wait_for_timeout(200)
-        save = dlg_handle.query_selector('button.save, button[type="submit"].save, button[type="submit"]:not(.delete)')
-        if save is None:
-            _dismiss_open_dialogs(page)
-            return False, "no_save_btn"
-        save.click(force=True)
-        page.wait_for_timeout(700)
-        _dismiss_open_dialogs(page)
-        return True, ""
-    finally:
-        _dismiss_open_dialogs(page)
-
+    return edit_slot_troops_ui(
+        page,
+        int(list_id),
+        slot_id,
+        target_map=target_map,
+        allow_reload=allow_reload,
+        verify_dom=False,
+        scroll_fn=_scroll_slot_into_dom,
+        dismiss_dialogs_fn=_dismiss_open_dialogs,
+        dom_click_fn=_dom_click,
+        menu_dom_click_fn=_slot_menu_dom_click,
+        entry_dom_click_fn=_edit_entry_dom_click,
+    )
 
 def apply_manual_optimization_plan(
     page,
@@ -1898,19 +1647,22 @@ def apply_manual_optimization_plan(
             ):
                 allowed_lids.add(int(fl["id"]))
 
-    open_farm_lists(page, fresh=True)
+    open_farm_lists(page, fresh=False)
     applied = 0
     consec_edit_fail = 0
     started_at = time.monotonic()
-    # Run safety deactivates/deletes/activates and full-bag upsizes before routine downsizings.
-    def _act_prio(a: ManualSlotAction) -> int:
+    # Run safety deactivates/deletes/activates and full-bag upsizes before routine downsizings,
+    # grouping same-list edits together to avoid redundant list expand/scroll thrashing.
+    def _act_prio(a: ManualSlotAction) -> tuple[int, int]:
         if a.action in ("deactivate", "delete"):
-            return 0
-        if a.action == "activate":
-            return 1
-        if a.action == "update_troops" and str(a.reason or "").startswith("upsize_"):
-            return 2
-        return 3
+            p = 0
+        elif a.action == "activate":
+            p = 1
+        elif a.action == "update_troops" and str(a.reason or "").startswith("upsize_"):
+            p = 2
+        else:
+            p = 3
+        return (p, int(a.list_id))
 
     for act in sorted(plan.actions, key=_act_prio):
         if applied >= max_actions:
@@ -1989,6 +1741,8 @@ def apply_manual_optimization_plan(
                 if consec_edit_fail >= 5:
                     summary["errors"].append("edit:circuit_breaker_tripped")
                     break
+                # _edit_manual_slot_troops_ui already performs at most one fresh reload on
+                # menu/edit failure (allow_reload=True), so avoid a second 15-20s reload here.
                 ok, fail_why = _edit_manual_slot_troops_ui(
                     page,
                     int(act.list_id),
@@ -1997,20 +1751,8 @@ def apply_manual_optimization_plan(
                     troops=int(act.to_troops),
                     troops_map=act.to_troops_map,
                     diag_log=summary["diag"],
+                    allow_reload=True,
                 )
-                if not ok and (
-                    fail_why in ("not_expanded", "row_missing") or str(fail_why).startswith(("menu_click:", "edit_click:"))
-                ):
-                    open_farm_lists(page, fresh=True)
-                    ok, fail_why = _edit_manual_slot_troops_ui(
-                        page,
-                        int(act.list_id),
-                        act.slot_id,
-                        unit=str(act.unit),
-                        troops=int(act.to_troops),
-                        troops_map=act.to_troops_map,
-                        diag_log=summary["diag"],
-                    )
                 if ok:
                     consec_edit_fail = 0
                     delta = int(act.from_troops) - int(act.to_troops)

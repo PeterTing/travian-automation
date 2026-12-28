@@ -243,5 +243,134 @@ class T83DeadFarmSingleAuthorityTests(unittest.TestCase):
         self.assertEqual(ordered_vids, [4, 3, 2, 1])
 
 
+
+    def test_schedule_sends_never_sent_row_not_starved_behind_slightly_overdue_list(self):
+        from travian.modules import farm_rules as rules
+        now = 10_000.0
+        rows = {
+            "2056": [{"list_id": 2056, "slot_id": 1, "x": 10, "y": 10, "active": True}],
+            "2234": [{"list_id": 2234, "slot_id": 2, "x": 137, "y": 95, "active": True}],
+        }
+        state = rules.normalize_rules({})
+        # List 2056 is 30s past hard deadline; list 2234 has never been sent (no row_sent entry).
+        state["row_sent"] = {"2056:10:10": now - rules.SEND_HARD_SECONDS - 30.0}
+        state["row_target"] = {"2056:10:10": now - 60.0}
+        batches = rules.schedule_sends(rows, state, now)
+        self.assertEqual([b["list_id"] for b in batches], ["2234", "2056"])
+
+
+
+    def test_unified_edit_slot_troops_ui_dom_first_zero_reload(self):
+        from unittest.mock import patch
+        from travian.modules import farm_list as fl
+        from travian.modules import farm_list_ui as flui
+
+        class _FakeSave:
+            def __init__(self, page):
+                self.page = page
+            def evaluate(self, js):
+                self.page.saved = True
+                self.page.dialog_open = False
+
+        class _FakeDlg:
+            def __init__(self, page):
+                self.page = page
+            def evaluate(self, js, target_map):
+                self.page.set_map = dict(target_map)
+                return {k: str(v) for k, v in target_map.items()}
+            def query_selector(self, sel):
+                return _FakeSave(self.page)
+
+        class _FakePage:
+            def __init__(self):
+                self.menu_open = False
+                self.dialog_open = False
+                self.saved = False
+                self.set_map = {}
+                self.wait_ms = []
+                self.pw_menu_clicks = 0
+                self.keyboard = self
+            def press(self, key):
+                self.dialog_open = False
+            def wait_for_timeout(self, ms):
+                self.wait_ms.append(ms)
+            def evaluate(self, js, arg=None):
+                if "openContextMenu" in js:
+                    self.menu_open = True
+                    return True
+                if "button.entry.edit" in js and self.menu_open:
+                    self.menu_open = False
+                    self.dialog_open = True
+                    return True
+                if "td.troops" in js:
+                    return dict(self.set_map) if self.saved else {"t4": 1}
+                return None
+            def evaluate_handle(self, js, arg=None):
+                page = self
+                class _H:
+                    def as_element(self_inner):
+                        return _FakeDlg(page) if page.dialog_open else None
+                return _H()
+            def locator(self, sel):
+                page = self
+                class _L:
+                    @property
+                    def first(self_inner):
+                        return self_inner
+                    def count(self_inner):
+                        if "dialog" in sel:
+                            return 1 if page.dialog_open else 0
+                        if "button.entry.edit" in sel:
+                            return 1 if page.menu_open else 0
+                        return 1
+                    def click(self_inner, **kw):
+                        page.pw_menu_clicks += 1
+                    def locator(self_inner, sub):
+                        return _L()
+                return _L()
+
+        page = _FakePage()
+        reloads = []
+        with patch.object(fl, "_dismiss_context_menu", lambda p: None),              patch.object(fl, "_ensure_farm_list_expanded", lambda p, lid: True),              patch.object(fl, "open_farm_lists", lambda p, fresh=False: reloads.append(fresh)):
+            ok, why = flui.edit_slot_troops_ui(
+                page, 2238, 999, target_map={"t1": 25}, verify_dom=True
+            )
+        self.assertTrue(ok, why)
+        self.assertEqual(why, "")
+        self.assertEqual(reloads, [])
+        self.assertEqual(page.pw_menu_clicks, 0)
+        self.assertEqual(page.set_map, {"t1": 25})
+        self.assertLessEqual(sum(page.wait_ms), 200)
+
+    def test_manual_opt_batches_by_list_id_and_avoids_fresh_reload(self):
+        from unittest.mock import patch
+        from travian.modules import farm_list as fl
+        from travian.modules import manual_farm_optimizer as mfo
+
+        plan = mfo.ManualOptimizationPlan(
+            lists_inspected=2,
+            active_rows_inspected=3,
+            actions=[
+                mfo.ManualSlotAction(action="update_troops", list_id=20, list_name="L20", village_id=100, slot_id=1, x=1, y=1, unit="t4", from_troops=1, to_troops=5, reason="upsize_full"),
+                mfo.ManualSlotAction(action="update_troops", list_id=10, list_name="L10", village_id=100, slot_id=2, x=2, y=2, unit="t4", from_troops=1, to_troops=5, reason="upsize_full"),
+                mfo.ManualSlotAction(action="update_troops", list_id=20, list_name="L20", village_id=100, slot_id=3, x=3, y=3, unit="t4", from_troops=1, to_troops=5, reason="upsize_full"),
+            ],
+        )
+        open_calls = []
+        edit_order = []
+
+        def _fake_edit(page, lid, sid, **kw):
+            edit_order.append((lid, sid))
+            return (False, "menu_click:dom_failed") if sid == 2 else (True, "")
+
+        with patch.object(fl, "open_farm_lists", lambda p, fresh=False: open_calls.append(fresh)),              patch.object(mfo, "_edit_manual_slot_troops_ui", side_effect=_fake_edit):
+            res = mfo.apply_manual_optimization_plan(object(), plan, dry_run=False)
+        # Entry uses fresh=False and failed edit does NOT trigger a second fresh=True reload
+        self.assertEqual(open_calls, [False])
+        # Same-priority upsizes are grouped by list_id (10 first, then both 20s together)
+        self.assertEqual(edit_order, [(10, 2), (20, 1), (20, 3)])
+        self.assertEqual(res["upsized"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()
