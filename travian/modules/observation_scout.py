@@ -325,7 +325,13 @@ def run_observation_scouts(db, server: str, lists: list[dict], slots: list[dict]
 
         def _defer_missing_defense_intel(tag: str) -> bool:
             pending = t.get("next_scout_after")
-            if pending is not None and ts < float(pending):
+            # A zero_haul_cranny cooldown set before entering 觀察 must not block fetching
+            # missing defense/cranny intel when the last defense scout is already stale or absent.
+            _ignore_zero_haul_cd = (
+                reason.startswith("zero_haul_cranny")
+                and (def_at <= 0 or ts - def_at >= interval_hours * 3600.0)
+            )
+            if not _ignore_zero_haul_cd and pending is not None and ts < float(pending):
                 return False
             if def_at > 0 and ts - def_at < interval_hours * 3600.0:
                 cooldown = def_at + interval_hours * 3600.0
@@ -358,6 +364,7 @@ def run_observation_scouts(db, server: str, lists: list[dict], slots: list[dict]
             and (
                 not is_zero_haul_lock
                 or cranny_exceeds_warehouse(_resources(t), ever_hauled=hauled)[0]
+                or (_resources(t) or {}).get("cranny") is None
                 or _defense_left(t) > 0
                 or _wall_left(t) > 0
             )

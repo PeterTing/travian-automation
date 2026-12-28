@@ -196,7 +196,19 @@ def send_rows(page, list_id, slot_ids, *, allow_whole_list: bool = False, timeou
         if button.count() == 0:
             return {"ok": False, "reason": "start button missing"}
         try:
-            if farm._is_disabled(button.first) or (hasattr(button.first, "is_disabled") and button.first.is_disabled()):
+            def _btn_disabled() -> bool:
+                return bool(
+                    farm._is_disabled(button.first)
+                    or (hasattr(button.first, "is_disabled") and button.first.is_disabled())
+                )
+
+            if _btn_disabled():
+                for _ in range(5):
+                    if hasattr(page, "wait_for_timeout"):
+                        page.wait_for_timeout(120)
+                    if not _btn_disabled():
+                        break
+            if _btn_disabled():
                 return {"ok": False, "reason": "start button disabled"}
         except Exception:
             pass
@@ -841,9 +853,27 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         lists,
         load_cranny_blocked_coords(DEFAULT_DB_PATH, SERVER),
     )
+    # Non-oasis rows whose latest report is red/yellow sword must not launch another wave
+    # while waiting for dead_farm / disposition to deactivate them.
+    non_oasis_bad_sword: set[str] = set()
+    for _lid, _rows in (rows_by_list or {}).items():
+        _fl = (lists or {}).get(str(_lid)) or {}
+        if _list_kind_for_priority(_fl, _rows or ()) == "oasis":
+            continue
+        for _sl in _rows or ():
+            if not _sl.get("active"):
+                continue
+            _col = str(
+                _sl.get("last_raid_color")
+                or (_sl.get("last_raid") or {}).get("color")
+                or _sl.get("sword_color")
+                or ""
+            ).strip().lower()
+            if _col in ("red", "yellow"):
+                non_oasis_bad_sword.add(row_key(_sl))
     # farm.disabled_villages: never send from those villages' lists (oasis or not).
     disabled_rows = disabled_village_row_keys(rows_by_list, disabled_farm_list_ids(lists))
-    hold_extra = clearing_blocked | grace_blocked | bad_sword_blocked | cranny_blocked | disabled_rows
+    hold_extra = clearing_blocked | grace_blocked | bad_sword_blocked | non_oasis_bad_sword | cranny_blocked | disabled_rows
     send_blocked = lane.blocked() | hold_extra
     # Lists the game refused a moment ago wait out their retry time instead of being tried every few seconds.
     lane.backoff = {key: until for key, until in lane.backoff.items() if until > now}

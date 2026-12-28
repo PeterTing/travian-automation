@@ -1070,10 +1070,10 @@ def _update_slot_troops_ui(
 
     edit_sel = ".contextMenuWrapper button.entry.edit"
     clicked_edit = False
-    for attempt in range(2):
+    for attempt in range(3):
         if attempt:
             _dismiss_context_menu(page)
-            page.wait_for_timeout(200)
+            page.wait_for_timeout(250)
             if row.count() == 0:
                 _scroll_slot_into_dom(page, int(list_id), slot_id)
             if row.count() == 0:
@@ -1083,9 +1083,13 @@ def _update_slot_troops_ui(
             print(f"dead_farm: update_diag {list_name} {x}|{y} slot={slot_id} reason=menu_missing", flush=True)
             return False
         try:
-            menu.first.scroll_into_view_if_needed(timeout=2_000)
+            row.first.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})")
+            page.wait_for_timeout(120)
         except Exception:
-            pass
+            try:
+                menu.first.scroll_into_view_if_needed(timeout=2_000)
+            except Exception:
+                pass
         try:
             if attempt == 0:
                 menu.first.click(timeout=5_000, force=True)
@@ -1094,7 +1098,7 @@ def _update_slot_troops_ui(
         except Exception:
             _dom_click(menu.first)
         edit_btn = page.locator(edit_sel)
-        for _ in range(6):
+        for _ in range(8):
             page.wait_for_timeout(250)
             if edit_btn.count() > 0:
                 break
@@ -3644,8 +3648,10 @@ def run_dead_farm_cycle(
     # auto-dead-failed (inactive) with fail_reason=zero_haul_cranny for a cooldown, then allow a
     # fresh probe.
     try:
+        from travian.modules.dead_farm_scout import cranny_rescout_cooldown_seconds as _cranny_cd_s
+
         zero_notes = []
-        cooldown_s = float(get_param(config, "dead_farm.rescout_cooldown_hours")) * 3600.0
+        cooldown_s = _cranny_cd_s(float(get_param(config, "dead_farm.rescout_cooldown_hours")))
         live_zero_booty: dict[int, int] = {}
         live_booty_positive: set[int] = set()
         live_rows_seen: set[int] = set()

@@ -331,7 +331,14 @@ def open_village_lists(page, village_id) -> None:
     if village_id:
         url += f"&newdid={int(village_id)}"
     for attempt in range(2):
-        _goto(page, url)
+        try:
+            _goto(page, url)
+        except Exception as exc:
+            if "interrupted by another navigation" in str(exc).lower():
+                page.wait_for_timeout(800)
+                _goto(page, url)
+            else:
+                raise
         if _wait_farm_list_container(page, FARM_LIST_OPEN_TIMEOUT_MS):
             return
         if attempt == 0:
@@ -350,7 +357,14 @@ def open_farm_lists(page, fresh: bool = False) -> None:
     if not gold_club_activated(page):
         raise RuntimeError("Gold Club is not activated")
     for attempt in range(2):
-        _goto(page, f"{SERVER}/building?id=16&tt=99")
+        try:
+            _goto(page, f"{SERVER}/building?id=16&tt=99")
+        except Exception as exc:
+            if "interrupted by another navigation" in str(exc).lower():
+                page.wait_for_timeout(800)
+                _goto(page, f"{SERVER}/building?id=16&tt=99")
+            else:
+                raise
         if _wait_farm_list_container(page, FARM_LIST_OPEN_TIMEOUT_MS):
             print(f"farm list opened via {page.url}", flush=True)
             return

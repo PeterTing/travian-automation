@@ -444,6 +444,10 @@ def evaluate_village_unit_option(
         candidates.append(needed_for_haul)
     if max_wave_troops is not None:
         cap = int(max_wave_troops)
+        if haul_source == "raid_history_full_upsize" and raw_haul > float(cap * carry_per_unit):
+            # High-loot full-bag targets (e.g. 100k+ lootable hitting 7500/7500 at 100 troops)
+            # must be allowed to scale past the routine 100-troop cap when the village has troops.
+            cap = max(cap, min(300, max(unit_floor, int(raw_haul // carry_per_unit))))
         if cap < unit_floor:
             return None
         candidates = [min(c, cap) for c in candidates]
@@ -1423,31 +1427,34 @@ def rebalance_surplus_blocked_allocations(
                 tiered[int(dest.village_id)].append(best)
             moves.append((int(opt.target_village_id), src, int(dest.village_id), str(best.unit), int(best.wave_troops)))
 
-    # Also rescue targets left in unprofitable_village_ids solely because their nearest raider
-    # ran out of troops/units (e.g. 08 exhausted t1/t4/t6 while 02/07-1C/09-3C/10-Roman-3C hold idle troops).
+    # Also rescue targets left in unprofitable_village_ids or skipped_no_troops_ids solely because
+    # their nearest raider ran out of troops/units (e.g. 08 exhausted t4/t6 while holding 11k idle t1,
+    # or 02/07-1C/10-Roman-3C hold idle troops). Never leave an actively raiding zero-loss target in
+    # unprofitable_village_ids where sync would delete/deactivate it.
     unprof_map: dict[int, list[int]] = {vid: list(p.unprofitable_village_ids) for vid, p in plans.items()}
+    skipped_map: dict[int, list[int]] = {vid: list(p.skipped_no_troops_ids) for vid, p in plans.items()}
     for src in list(unprof_map.keys()):
         remaining_unprof: list[int] = []
-        for uvid in unprof_map[src]:
-            uvid_i = int(uvid)
+        remaining_skipped: list[int] = []
+        rescue_items = [(int(u), "unprof") for u in unprof_map[src]] + [(int(u), "skipped") for u in skipped_map.get(src, [])]
+        for uvid_i, origin_bucket in rescue_items:
             target = targets_by_vid.get(uvid_i)
             if target is None or str(target.get("state") or "") not in (STATE_SCOUTED_READY, STATE_ACTIVE):
-                remaining_unprof.append(uvid_i)
+                (remaining_unprof if origin_bucket == "unprof" else remaining_skipped).append(uvid_i)
                 continue
             if str(target.get("fail_reason") or "").startswith("zero_haul_cranny"):
-                remaining_unprof.append(uvid_i)
+                (remaining_unprof if origin_bucket == "unprof" else remaining_skipped).append(uvid_i)
                 continue
             m = metrics_map.get(uvid_i)
             stage = "tier" if (m is not None and m.raid_count >= max(1, int(probe_min_raids))) else "probe"
             tx, ty = int(target["x"]), int(target["y"])
-            # Do not yank rows actively running on src.
-            if current_active.get(int(src), {}).get(uvid_i):
-                remaining_unprof.append(uvid_i)
-                continue
             placed = False
-            # Try active holder first if another enabled village already holds it.
+            # Try src itself first (an idle unit with remaining budget, e.g. 08's t1), then active
+            # holder on another village, then nearest other enabled raider.
             holder = holder_map.get(uvid_i)
             cand_order = []
+            if src in by_vid:
+                cand_order.append(by_vid[src])
             if holder is not None and holder != src and holder in by_vid and holder in plans:
                 cand_order.append(by_vid[holder])
             cand_order.extend(sorted(
@@ -1470,8 +1477,9 @@ def rebalance_surplus_blocked_allocations(
                 placed = True
                 break
             if not placed:
-                remaining_unprof.append(uvid_i)
+                (remaining_unprof if origin_bucket == "unprof" else remaining_skipped).append(uvid_i)
         unprof_map[src] = remaining_unprof
+        skipped_map[src] = remaining_skipped
 
     out = {
         vid: replace(
@@ -1479,6 +1487,7 @@ def rebalance_surplus_blocked_allocations(
             probe_allocations=probes[vid],
             tiered_allocations=tiered[vid],
             unprofitable_village_ids=unprof_map[vid],
+            skipped_no_troops_ids=skipped_map[vid],
         )
         for vid, p in plans.items()
     }

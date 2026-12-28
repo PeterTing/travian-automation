@@ -956,7 +956,7 @@ def build_manual_optimization_plan(
                         )
                     ):
                         _streak = int(getattr(m, "recent_full_streak", 0) or 0)
-                        _mult = 1.50 if _streak >= 3 else 1.30
+                        _mult = 2.00 if _streak >= 5 else (1.50 if _streak >= 3 else 1.30)
                         cand = min(cur_troops + max_upsize_step, max(cur_troops + 1, int(math.ceil(cur_troops * _mult))))
                         if cand > cur_troops:
                             want = cand
