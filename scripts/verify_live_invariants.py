@@ -371,6 +371,8 @@ def verify_invariants(
     }
     missing_eligible = []
     for vid, d in dft.items():
+        if vid not in vsnap:
+            continue
         if d.get("alliance_id") == OWN_ALLIANCE_ID:
             continue
         if d.get("player_id") in locked_players:
@@ -500,6 +502,20 @@ def verify_invariants(
             haul = sum(int(v or 0) for v in rr.values()) if isinstance(rr, dict) else 0
             if bmax <= 0 or haul < bmax * 0.95 or lr.get("icon") != 1:
                 continue
+            # Estimate current configured carry capacity using tribe carry table; skip if already upsized above last wave's bootyMax.
+            _own_tribe = int((vsnap.get(svid) or {}).get("tribe_id") or 0)
+            _CARRY = {
+                1: {"t1": 50, "t2": 20, "t3": 50, "t5": 100, "t6": 70},
+                2: {"t1": 60, "t2": 40, "t3": 50, "t5": 110, "t6": 80},
+                3: {"t1": 35, "t2": 45, "t4": 75, "t5": 35, "t6": 65},
+                6: {"t1": 15, "t2": 50, "t3": 45, "t5": 50, "t6": 70},
+                7: {"t1": 50, "t2": 30, "t4": 75, "t5": 105, "t6": 80},
+                8: {"t1": 50, "t2": 20, "t4": 30, "t5": 60, "t6": 75},
+            }.get(_own_tribe, {})
+            if _CARRY:
+                cur_carry = sum(cnt * _CARRY.get(u, 0) for u, cnt in troops.items())
+                if cur_carry > bmax * 1.15:
+                    continue
             rh = db.execute(
                 """
                 SELECT haul_total, carry_capacity, sword_color

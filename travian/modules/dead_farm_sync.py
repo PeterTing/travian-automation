@@ -372,7 +372,7 @@ def build_tiered_sync_plan(
                 troops=opt.wave_troops,
                 active=True,
                 efficiency_ratio=opt.efficiency_ratio,
-                reason=f"tier_assigned:{tier_list}",
+                reason=f"tier_assigned:{tier_list}" + ("|full_upsize" if getattr(opt, "haul_source", "") == "raid_history_full_upsize" else ""),
             ))
             continue
 
@@ -505,3 +505,19 @@ def apply_surplus_activation(
     if need_waiting_create and waiting_list_name and waiting_list_name not in existing_set and waiting_list_name not in lists_to_create:
         lists_to_create = sorted(set(lists_to_create) | {waiting_list_name})
     return replace(plan, lists_to_create=lists_to_create, actions=actions), log
+
+
+def prioritize_tiered_actions(actions: list[TieredSlotAction]) -> list[TieredSlotAction]:
+    """Order executable sync actions so safety, full-bag upsizes, and new/reopened adds run before routine tweaks."""
+    def _key(a: TieredSlotAction) -> int:
+        if a.action in ("deactivate", "delete"):
+            return 0
+        if a.action == "update_troops" and "full_upsize" in (a.reason or ""):
+            return 1
+        if a.action in ("add", "move") and a.active:
+            return 2
+        if a.action == "update_troops":
+            return 3
+        return 4
+
+    return sorted(actions, key=_key)

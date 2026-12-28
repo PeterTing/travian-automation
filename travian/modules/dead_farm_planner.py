@@ -1294,6 +1294,7 @@ def rebalance_surplus_blocked_allocations(
     # active holder (treated as blocked on src) so brief surplus spikes on src never yank
     # active rows back and cause delete/re-add churn.
     blocked: list[tuple[int, DeadFarmOption, str]] = []
+    active_full_blocked: list[tuple[int, DeadFarmOption, str]] = []
     for vid in plans:
         rows = [(o, "probe") for o in probes[vid]] + [(o, "tier") for o in tiered[vid]]
         act = current_active.get(int(vid), {})
@@ -1321,6 +1322,8 @@ def rebalance_surplus_blocked_allocations(
                 budget[unit] -= need
                 continue
             if act.get(tvid):
+                if getattr(opt, "haul_source", "") == "raid_history_full_upsize":
+                    active_full_blocked.append((int(vid), opt, stage))
                 continue
             blocked.append((int(vid), opt, stage))
 
@@ -1365,6 +1368,20 @@ def rebalance_surplus_blocked_allocations(
             if best is not None:
                 return best[1]
         return None
+
+    # Active full-bag rows whose planned unit lacks surplus (e.g. oasis-reserved t4 on 08)
+    # switch in-place to an idle unit on the SAME village that has surplus (e.g. 08's idle t1/t6),
+    # rather than staying frozen at low troops while thousands of troops sit idle at home.
+    for src, opt, stage in active_full_blocked:
+        target = targets_by_vid.get(int(opt.target_village_id))
+        src_budget = left.get(src)
+        if target is None or src_budget is None or src not in by_vid:
+            continue
+        alt_same = _best_owned(by_vid[src], target, stage, src_budget)
+        if alt_same is not None:
+            src_budget[str(alt_same.unit)] -= max(1, int(alt_same.wave_troops or 0))
+            _place(int(opt.target_village_id), src, src, stage, alt_same)
+            moves.append((int(opt.target_village_id), src, src, str(alt_same.unit), int(alt_same.wave_troops)))
 
     # Keep a row on the village that already holds it (from an earlier rebalance) while that
     # village can still staff it, so rows do not bounce back to a nearest village that cannot.

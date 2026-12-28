@@ -171,5 +171,77 @@ class T83DeadFarmSingleAuthorityTests(unittest.TestCase):
             self.assertEqual(out[0]["reason"], "demolished_ready_reopen")
 
 
+
+    def test_rebalance_switches_active_full_bag_to_same_village_idle_unit_when_planned_unit_lacks_surplus(self):
+        # Village 08 (Gaul, tribe 3) has t4 reserved for oases (surplus=8), but 12,000 idle t1 & 600 idle t6.
+        # Active full-bag target planned t4=300 must switch in-place on 08 to t1/t6 that has surplus.
+        v08 = VillageSupply(17314, "08", -140, 152, 3, {"t1": 12000, "t4": 500, "t6": 600})
+        target = {
+            "village_id": 18271,
+            "x": -122,
+            "y": -148,
+            "state": "scouted_ready",
+            "tribe_id": 1,
+            "population": 300,
+            "wall_level": 0,
+            "residence_level": 0,
+            "palace_level": 0,
+            "command_center_level": 0,
+            "resources_json": json.dumps({"wood": 50000, "clay": 50000, "iron": 50000, "crop": 50000, "cranny": 0, "lootable": 200000}),
+        }
+        metrics = RaidMetrics(
+            village_id=18271, window_hours=24.0, raid_count=12, total_haul=90000,
+            avg_haul=7500.0, avg_fill_ratio=1.0, any_red_or_yellow=False,
+            last_raid_at=2000.0, last_raid_haul=7500, last_raid_capacity=7500,
+            last_raid_fill_ratio=1.0, last_raid_sword="green",
+            steady_haul=7500.0, recent_avg_fill_ratio=1.0, recent_full_streak=10,
+        )
+        blocked_opt = DeadFarmOption(
+            target_village_id=18271, target_x=-122, target_y=-148,
+            source_village_id=17314, source_village_name="08", tribe=3,
+            unit="t4", category="cavalry", n_min=1, wave_troops=300, waves_in_flight=4,
+            committed_troops=1200, distance=102.0, round_trip_hr=6.0, tied_up_crop=100.0,
+            expected_haul=22500.0, haul_source="raid_history_full_upsize",
+            efficiency_ratio=3.0, net_resources_per_hr=3000.0,
+            marginal_yield_per_troop_hr=2.5, off_loss_rate=0.0,
+        )
+        plans = {
+            17314: PerVillagePlan(
+                source_village_id=17314, source_village_name="08",
+                scout_village_id=None, scout_village_name=None,
+                probe_allocations=[], tiered_allocations=[blocked_opt],
+                unprofitable_village_ids=[], skipped_no_troops_ids=[], remaining_surplus={},
+            ),
+        }
+        out, _moves = rebalance_surplus_blocked_allocations(
+            plans,
+            [v08],
+            {18271: target},
+            budgets={17314: {"t1": 12000, "t4": 8, "t6": 600}},
+            current_active={17314: {18271: True}},
+            holders={18271: 17314},
+            oasis_units_by_village={17314: {"t4", "t6"}},
+            raid_metrics_by_vid={18271: metrics},
+        )
+        opts = out[17314].tiered_allocations
+        self.assertEqual(len(opts), 1)
+        self.assertIn(opts[0].unit, ("t1", "t6"))
+        self.assertNotEqual(opts[0].unit, "t4")
+        self.assertGreater(opts[0].wave_troops, 0)
+
+
+
+    def test_prioritize_tiered_actions_orders_safety_full_upsize_and_add_before_routine_updates(self):
+        from travian.modules.dead_farm_sync import TieredSlotAction, prioritize_tiered_actions
+        actions = [
+            TieredSlotAction("update_troops", 1, 1, 1, "auto-dead-1-10", "auto-dead-1-10", "t6", 5, True, 2.0, "tier_assigned:auto-dead-1-10"),
+            TieredSlotAction("add", 2, 2, 2, None, "auto-dead-1-10", "t6", 5, True, 2.0, "tier_assigned:auto-dead-1-10"),
+            TieredSlotAction("update_troops", 3, 3, 3, "auto-dead-1-10", "auto-dead-1-10", "t6", 15, True, 2.0, "tier_assigned:auto-dead-1-10|full_upsize"),
+            TieredSlotAction("deactivate", 4, 4, 4, "auto-dead-1-10", "auto-dead-1-10", "t6", 5, False, 0.0, "zero_haul"),
+        ]
+        ordered_vids = [a.village_id for a in prioritize_tiered_actions(actions)]
+        self.assertEqual(ordered_vids, [4, 3, 2, 1])
+
+
 if __name__ == "__main__":
     unittest.main()

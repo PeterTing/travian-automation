@@ -1863,8 +1863,9 @@ def apply_tiered_sync_plan(
     # 2. Apply slot actions (strictly capped and strictly guarded)
     applied = 0
     consec_del_fail = 0
+    from travian.modules.dead_farm_sync import prioritize_tiered_actions
     started_at = time.monotonic()
-    for act in sync_plan.actions:
+    for act in prioritize_tiered_actions(list(sync_plan.actions)):
         if act.action == "noop":
             continue
         if applied >= max_actions or (max_seconds > 0 and (time.monotonic() - started_at) >= max_seconds):
