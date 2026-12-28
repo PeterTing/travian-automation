@@ -1174,6 +1174,12 @@ def _update_slot_troops_ui(
         _dismiss_open_dialogs(page)
 
     # Verify against the game instead of trusting the click.
+    # Check the live React DOM first (~50ms) instead of reloading the full 770KB tt=99 page
+    # (~15-20s over Tailscale) after every single edit; only reload on DOM miss/mismatch.
+    got = _read_slot_troops_from_dom(page, list_id, slot_id)
+    positive = {k: v for k, v in got.items() if v > 0} if got is not None else None
+    if positive == {unit_key: want}:
+        return True
     try:
         open_farm_lists(page, fresh=True)
     except Exception:
