@@ -435,8 +435,11 @@ def evaluate_village_unit_option(
     # Size wave n >= n_min: either n_min or enough to carry raw_haul, picking
     # the size with higher net resources/hour that still clears eff_floor.
     unit_floor = max(sol.n_min, min_troops_for_unit(village.tribe, unit))
+    floor_for_haul = max(unit_floor, int(raw_haul // carry_per_unit))
     needed_for_haul = max(unit_floor, math.ceil(raw_haul / carry_per_unit))
     candidates = [unit_floor]
+    if floor_for_haul > unit_floor:
+        candidates.append(floor_for_haul)
     if needed_for_haul > unit_floor:
         candidates.append(needed_for_haul)
     if max_wave_troops is not None:

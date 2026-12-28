@@ -1726,18 +1726,64 @@ def live_rows(rows: list, blocked=()) -> list:
     ]
 
 
+STRAGGLER_COALESCE_MARGIN_SECONDS = 10.0
+
+
+def list_coalesce_wait(
+    open_rows: list,
+    state: dict,
+    now: float,
+    *,
+    margin: float = STRAGGLER_COALESCE_MARGIN_SECONDS,
+) -> float | None:
+    """If due rows can wait safely for slightly later rows in the same list, return that wake time.
+
+    Prevents a 1-row straggler (e.g. opened or retried 10-30 s earlier than the main batch) from
+    sending alone and staying permanently desynchronized, while guaranteeing no due row waits
+    within 'margin' seconds of SEND_HARD_SECONDS (10:50).
+    """
+    if len(open_rows) <= 1:
+        return None
+    due_hard: float | None = None
+    waiting_earliests: list[float] = []
+    for slot in open_rows:
+        sent, target = _row_times(state, row_key(slot))
+        if sent is None:
+            return None
+        hard = sent + SEND_HARD_SECONDS
+        if now >= target or now >= hard:
+            due_hard = hard if due_hard is None else min(due_hard, hard)
+        elif now - sent < SEND_EARLIEST_SECONDS:
+            waiting_earliests.append(sent + SEND_EARLIEST_SECONDS)
+    if due_hard is None or not waiting_earliests:
+        return None
+    cap = due_hard - margin
+    catchable = [e for e in waiting_earliests if now < e <= cap]
+    if not catchable:
+        return None
+    return max(catchable)
+
+
 def schedule_sends(rows_by_list: dict, state: dict, now: float, *, blocked=()) -> list[dict]:
     """Lists to send now, most urgent first.
 
     A row is due at its random target (10:00-10:40), at 10:50 at the latest, or at
     once when it has no clock. When a list sends, its other rows that are past 10:00
     go along, so a list's rows stay together and no row leaves before 10:00.
+    If a few straggler rows are due slightly before the rest of the same list reaches
+    10:00 and can safely wait with margin before 10:50, hold the list briefly so all
+    rows re-synchronize into one batch.
     """
     batches = []
     for list_id, rows in rows_by_list.items():
+        open_rows = live_rows(rows, blocked)
+        if not open_rows:
+            continue
+        if list_coalesce_wait(open_rows, state, now) is not None:
+            continue
         due, ready = [], []
         deadline = None
-        for slot in live_rows(rows, blocked):
+        for slot in open_rows:
             key = row_key(slot)
             sent, target = _row_times(state, key)
             if sent is None:
@@ -1766,6 +1812,16 @@ def next_send_at(rows_by_list: dict, state: dict, now: float, *, blocked=(), ref
     """
     soonest = now + refresh
     for rows in rows_by_list.values():
+        unblocked = live_rows(rows, blocked)
+        coalesce = list_coalesce_wait(unblocked, state, now)
+        if coalesce is not None:
+            soonest = min(soonest, coalesce)
+            for slot in live_rows(rows):
+                if row_key(slot) in blocked:
+                    sent, target = _row_times(state, row_key(slot))
+                    when = now if sent is None else target
+                    soonest = min(soonest, max(when, now + HELD_POLL_SECONDS))
+            continue
         for slot in live_rows(rows):
             sent, target = _row_times(state, row_key(slot))
             when = now if sent is None else target

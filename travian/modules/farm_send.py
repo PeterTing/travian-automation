@@ -21,6 +21,8 @@ import time
 
 from travian.modules.farm_rules import (
     SEND_EARLIEST_SECONDS,
+    SEND_HARD_SECONDS,
+    STRAGGLER_COALESCE_MARGIN_SECONDS,
     classify_list,
     SEND_TARGET_LATEST_SECONDS,
     Alerts,
@@ -73,7 +75,7 @@ IDLE_POLL_SECONDS = 5
 # send cycle instead; oasis lists never get a surplus_village and are never paused here.
 SURPLUS_HOLD_BACKOFF_SECONDS = (300, 420)
 SURPLUS_HOME_CACHE_SECONDS = 90.0
-OASIS_PREEMPT_LEAD_SECONDS = 25.0
+OASIS_PREEMPT_LEAD_SECONDS = 10.0
 ERROR_COOLDOWN_SECONDS = 15 * 60
 
 
@@ -734,16 +736,24 @@ def _earliest_oasis_due(
         if bo > now:
             earliest = bo if earliest is None else min(earliest, bo)
             continue
+        list_due: float | None = None
+        list_min_hard: float | None = None
+        list_earliests: list[float] = []
+        all_have_sent = True
         for slot in open_rows:
             key = row_key(slot)
             rt = float(retry_map.get(key, 0.0) or 0.0)
             if rt > now:
                 due = rt
+                all_have_sent = False
             else:
                 raw_target = targets.get(key)
                 raw_sent = sent_map.get(key)
                 if raw_sent is not None:
                     sent_f = float(raw_sent)
+                    hard_f = sent_f + SEND_HARD_SECONDS
+                    list_min_hard = hard_f if list_min_hard is None else min(list_min_hard, hard_f)
+                    list_earliests.append(sent_f + SEND_EARLIEST_SECONDS)
                     if raw_target is None or not (
                         sent_f + SEND_EARLIEST_SECONDS <= float(raw_target) <= sent_f + SEND_TARGET_LATEST_SECONDS
                     ):
@@ -752,7 +762,20 @@ def _earliest_oasis_due(
                         due = float(raw_target)
                 else:
                     due = float(raw_target or 0.0)
-            earliest = due if earliest is None else min(earliest, due)
+                    all_have_sent = False
+            list_due = due if list_due is None else min(list_due, due)
+        if (
+            list_due is not None
+            and all_have_sent
+            and len(open_rows) > 1
+            and list_min_hard is not None
+        ):
+            cap = list_min_hard - STRAGGLER_COALESCE_MARGIN_SECONDS
+            catchable = [e for e in list_earliests if list_due < e <= cap]
+            if catchable:
+                list_due = max(list_due, max(catchable))
+        if list_due is not None:
+            earliest = list_due if earliest is None else min(earliest, list_due)
     return earliest
 
 
