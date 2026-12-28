@@ -639,6 +639,20 @@ def ensure_oasis_lists_first_ui(
         return {"ok": False, "moved": 0, "errors": ["missing_sort_index"]}
 
     dismiss_open_dialogs(page)
+    # Collapse expanded farm lists so all headers in a village fit on screen simultaneously
+    # AND Travian's dragAndDrop handles become active (opacity != 0).
+    try:
+        expanded = page.locator(".farmListWrapper.expanded a.expandCollapse, .farmList.expanded a.expandCollapse")
+        exp_cnt = expanded.count()
+        for idx in range(min(exp_cnt, 40)):
+            try:
+                expanded.nth(0).click(timeout=1_000, force=True)
+                page.wait_for_timeout(60)
+            except Exception:
+                break
+    except Exception:
+        pass
+
     moved = 0
     errors: list[str] = []
     for move in moves[:max(1, int(max_drags))]:
@@ -650,37 +664,37 @@ def ensure_oasis_lists_first_ui(
             if src.count() == 0 or dst.count() == 0:
                 errors.append(f"handle_missing:{oid}->{tid}")
                 continue
-            src.scroll_into_view_if_needed(timeout=2_000)
-            sbox = src.bounding_box()
             dst.scroll_into_view_if_needed(timeout=2_000)
-            dbox = dst.bounding_box()
-            # Re-read src after scrolling dst; if both aren't on screen simultaneously, scroll midway.
             src.scroll_into_view_if_needed(timeout=2_000)
-            sbox = src.bounding_box()
-            if not sbox or not dbox:
+            # Hover the drag handle so CSS :hover transitions opacity from 0 -> 1 before mousedown.
+            try:
+                src.hover(timeout=1_500, force=True)
+                page.wait_for_timeout(120)
+            except Exception:
+                pass
+            sbox = src.bounding_box(timeout=2_000)
+            dbox_now = dst.bounding_box(timeout=2_000)
+            if not sbox or not dbox_now:
                 errors.append(f"no_bbox:{oid}->{tid}")
                 continue
-            sx = sbox["x"] + sbox["width"] / 2.0
-            sy = sbox["y"] + sbox["height"] / 2.0
-            # Re-compute target y relative to viewport after src scroll.
-            dbox_now = dst.bounding_box()
-            if not dbox_now:
-                errors.append(f"no_dst_bbox:{oid}->{tid}")
-                continue
+            # Aim near top-left edge of div.dragAndDrop so r.target is div.dragAndDrop itself
+            # (not a nested icon/svg child) and matches a.classList.contains("dragAndDrop").
+            sx = sbox["x"] + 3.0
+            sy = sbox["y"] + 3.0
             dx = dbox_now["x"] + dbox_now["width"] / 2.0
-            # Aim slightly above the top list's header center so Travian's dropContainer assigns sortIndex=1.
-            dy = max(10.0, dbox_now["y"] + 4.0)
+            dy = max(10.0, dbox_now["y"] + dbox_now["height"] / 2.0)
             page.mouse.move(sx, sy)
+            page.wait_for_timeout(60)
             page.mouse.down()
             page.wait_for_timeout(80)
-            # Intermediate steps so React registers window mousemove + activeDropContainer.
+            # Intermediate steps so React registers window mousemove + closestDropContainer.
             steps = 8
             for step in range(1, steps + 1):
                 frac = step / steps
                 page.mouse.move(sx + (dx - sx) * frac, sy + (dy - sy) * frac)
                 page.wait_for_timeout(25)
             page.mouse.up()
-            page.wait_for_timeout(450)
+            page.wait_for_timeout(500)
             moved += 1
         except Exception as exc:
             try:
