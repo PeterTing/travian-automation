@@ -49,11 +49,19 @@ _SLOT_TROOPS_DOM_JS = r"""(slotId) => {
     if (!row) return null;
     const cell = row.querySelector('td.troops, td.troop, td[class*="troop"]') || row;
     const out = {};
-    for (const icon of cell.querySelectorAll('i[class*="u"], img[class*="u"]')) {
+    for (const icon of cell.querySelectorAll('i[class*="unit"], i[class*="u"], img[class*="u"]')) {
         const cls = icon.className || '';
-        const m = cls.match(/\bu(\d+)\b/) || cls.match(/unit[^\d]*(\d+)/i);
-        if (!m) continue;
-        const unitIdx = ((Number(m[1]) - 1) % 10) + 1;
+        // Travian T4.6 renders: <i class="unit_small tribe3 t4"></i><span class="value">12</span>
+        // Match explicit t1..t10 token FIRST so "tribe3" is NEVER mistaken for unit index 3!
+        let unitKey = null;
+        const mt = cls.match(/\b(t(?:10|[1-9]))\b/);
+        if (mt) {
+            unitKey = mt[1];
+        } else {
+            const mu = cls.match(/\bu(\d+)\b/);
+            if (!mu) continue;
+            unitKey = 't' + (((Number(mu[1]) - 1) % 10) + 1);
+        }
         let txt = '';
         if (icon.nextElementSibling && /\d/.test(icon.nextElementSibling.textContent || '')) {
             txt = icon.nextElementSibling.textContent || '';
@@ -64,7 +72,7 @@ _SLOT_TROOPS_DOM_JS = r"""(slotId) => {
         }
         const nm = txt.replace(/[,\s\u202c\u202d]+/g, '').match(/(\d+)/);
         const cnt = nm ? Number(nm[1]) : 0;
-        if (cnt > 0) out['t' + unitIdx] = (out['t' + unitIdx] || 0) + cnt;
+        if (cnt > 0) out[unitKey] = (out[unitKey] || 0) + cnt;
     }
     return Object.keys(out).length ? out : null;
 }"""
