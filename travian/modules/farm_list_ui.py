@@ -45,19 +45,24 @@ _SET_TROOPS_JS = r"""(dlg, targetMap) => {
 _SLOT_TROOPS_DOM_JS = r"""(slotId) => {
     const inp = document.querySelector('input[data-slot-id="' + slotId + '"]');
     if (!inp) return null;
-    const row = inp.closest('tr.slot');
+    const row = inp.closest('tr.slot') || inp.closest('tr');
     if (!row) return null;
-    const cell = row.querySelector('td.troops, td.troop');
-    if (!cell) return null;
+    const cell = row.querySelector('td.troops, td.troop, td[class*="troop"]') || row;
     const out = {};
     for (const icon of cell.querySelectorAll('i[class*="u"], img[class*="u"]')) {
         const cls = icon.className || '';
         const m = cls.match(/\bu(\d+)\b/) || cls.match(/unit[^\d]*(\d+)/i);
         if (!m) continue;
         const unitIdx = ((Number(m[1]) - 1) % 10) + 1;
-        const host = icon.parentElement;
-        const txt = (host ? host.textContent : '') || '';
-        const nm = txt.match(/(\d+)/);
+        let txt = '';
+        if (icon.nextElementSibling && /\d/.test(icon.nextElementSibling.textContent || '')) {
+            txt = icon.nextElementSibling.textContent || '';
+        } else if (icon.nextSibling && /\d/.test(icon.nextSibling.textContent || '')) {
+            txt = icon.nextSibling.textContent || '';
+        } else if (icon.parentElement) {
+            txt = icon.parentElement.textContent || '';
+        }
+        const nm = txt.replace(/[,\s\u202c\u202d]+/g, '').match(/(\d+)/);
         const cnt = nm ? Number(nm[1]) : 0;
         if (cnt > 0) out['t' + unitIdx] = (out['t' + unitIdx] || 0) + cnt;
     }
@@ -168,18 +173,26 @@ def scroll_slot_into_dom(page, list_id: int, slot_id: Any, max_steps: int = 40) 
     return page.locator(sel).count() > 0
 
 
-def dom_click(locator) -> bool:
-    """Dispatch pointer/mouse click events from the DOM (immune to Playwright stability waits)."""
+def dom_click(locator, *, timeout_ms: int = 1_500) -> bool:
+    """Dispatch pointer/mouse click events from the DOM with a short timeout (never 30s hang)."""
+    js = """(el) => {
+        el.scrollIntoView({block: 'center', inline: 'nearest'});
+        for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+            const Ev = type.startsWith('pointer') && window.PointerEvent ? PointerEvent : MouseEvent;
+            try {
+                el.dispatchEvent(new Ev(type, {bubbles: true, cancelable: true, view: window}));
+            } catch (e) {
+                el.dispatchEvent(new MouseEvent(type, {bubbles: true, cancelable: true}));
+            }
+        }
+        try { if (typeof el.click === 'function') el.click(); } catch (e) {}
+    }"""
     try:
-        locator.evaluate(
-            """(el) => {
-                el.scrollIntoView({block: 'center'});
-                for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-                    const Ev = type.startsWith('pointer') && window.PointerEvent ? PointerEvent : MouseEvent;
-                    el.dispatchEvent(new Ev(type, {bubbles: true, cancelable: true, view: window}));
-                }
-            }"""
-        )
+        try:
+            locator.evaluate(js, timeout=timeout_ms)
+        except TypeError:
+            # Test fakes may define evaluate(js) without timeout kwarg
+            locator.evaluate(js)
         return True
     except Exception:
         return False
@@ -190,15 +203,21 @@ def slot_menu_dom_click(page, slot_id: Any) -> bool:
     try:
         return bool(page.evaluate(
             """(slotId) => {
-                const inp = document.querySelector('tr.slot input[data-slot-id="' + slotId + '"]');
-                const row = inp ? inp.closest('tr.slot') : null;
+                const inp = document.querySelector('input[data-slot-id="' + slotId + '"]');
+                const row = inp ? (inp.closest('tr.slot') || inp.closest('tr')) : null;
                 if (!row) return false;
-                const a = row.querySelector('td.openContextMenu a') || row.querySelector('td.openContextMenu');
+                const a = row.querySelector('td.openContextMenu a')
+                    || row.querySelector('td.openContextMenu button')
+                    || row.querySelector('td.openContextMenu');
                 if (!a) return false;
                 a.scrollIntoView({block: 'center', inline: 'nearest'});
                 for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
                     const Ev = type.startsWith('pointer') && window.PointerEvent ? PointerEvent : MouseEvent;
-                    a.dispatchEvent(new Ev(type, {bubbles: true, cancelable: true, view: window}));
+                    try {
+                        a.dispatchEvent(new Ev(type, {bubbles: true, cancelable: true, view: window}));
+                    } catch (e) {
+                        a.dispatchEvent(new MouseEvent(type, {bubbles: true, cancelable: true}));
+                    }
                 }
                 return true;
             }""",
@@ -362,6 +381,9 @@ def open_slot_context_menu_and_click(
 
         # DOM-first menu click (~5ms, avoids 5s Playwright stability timeouts on virtualized rows).
         clicked = _mclick(page, slot_id)
+        if not clicked:
+            _scroll(page, int(list_id), slot_id)
+            clicked = _mclick(page, slot_id)
         if not clicked and attempt == 0:
             try:
                 menu.first.scroll_into_view_if_needed(timeout=1_000)

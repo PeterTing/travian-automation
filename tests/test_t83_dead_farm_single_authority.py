@@ -372,5 +372,18 @@ class T83DeadFarmSingleAuthorityTests(unittest.TestCase):
         self.assertEqual(res["upsized"], 2)
 
 
+    def test_dom_click_enforces_short_timeout_no_30s_hang(self):
+        from travian.modules import farm_list_ui as flui
+
+        seen = []
+
+        class _Loc:
+            def evaluate(self, js, timeout=None):
+                seen.append(timeout)
+
+        self.assertTrue(flui.dom_click(_Loc()))
+        self.assertEqual(seen, [1_500])
+
+
 if __name__ == "__main__":
     unittest.main()
