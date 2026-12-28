@@ -5429,7 +5429,17 @@ def run_dead_farm_cycle(
             _cata_targets = [
                 dict(
                     _t,
-                    _allow_wall=(str(_t.get("fail_reason") or "") == "observation_wall_target"),
+                    _allow_wall=(
+                        str(_t.get("fail_reason") or "") == "observation_wall_target"
+                        or (
+                            int(_t.get("wall_level") or 0) > 0
+                            and int(_t.get("residence_level") or 0) <= 0
+                            and int(_t.get("palace_level") or 0) <= 0
+                            and int(_t.get("command_center_level") or 0) <= 0
+                            and str(_t.get("farm_list_name") or "").strip().lower()
+                            in ("auto-dead-waiting", "waiting", "觀察")
+                        )
+                    ),
                     _defense_scout_at=_cata_def_scout_at.get(int(_t["village_id"])),
                     _pop_drop=_cata_pop_drops.get(int(_t["village_id"])),
                     _ever_hauled=(int(_t["village_id"]) in _cata_ever_hauled),
