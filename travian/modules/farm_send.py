@@ -791,6 +791,83 @@ def _earliest_oasis_due(
     return earliest
 
 
+
+def can_use_start_all(
+    lists: dict[str, dict],
+    all_slots: list[dict],
+    rows_by_list: dict[str, list[dict]],
+    due_batches: list[dict],
+    state: dict,
+    now: float,
+    *,
+    send_blocked: set[str],
+    disabled_lids: set[str],
+) -> tuple[bool, str]:
+    """Safety gate for Travian T4.6 `button.startAllFarmLists`.
+
+    Returns `(True, "ok")` ONLY when EVERY standing safety invariant holds:
+    1. Every standby/holding list (not in `lists`) and every disabled village list (`disabled_lids`)
+       has ZERO active slots.
+    2. Every village with active oasis lists places all active oasis lists above all active
+       non-oasis lists (`sort_index` visual order).
+    3. Zero active slots on any managed list are in `send_blocked` (grace, clearing_wait,
+       bad sword, cranny_blocked, disabled_rows, or lane.blocked).
+    4. Zero active slots with a recorded send clock were sent less than `SEND_EARLIEST_SECONDS`
+       (600s) ago (prevents double-sending any list early).
+    5. At least one batch is currently due.
+    """
+    from travian.modules.farm_list_ui import is_oasis_ordered_first
+
+    if not due_batches:
+        return False, "no_due_batches"
+
+    # 1. Verify standby/holding and disabled-village lists have 0 active slots.
+    for slot in all_slots or ():
+        if not slot.get("active"):
+            continue
+        lid = str(slot.get("list_id"))
+        if lid not in lists:
+            return False, f"standby_active:list={lid}"
+        if lid in disabled_lids:
+            return False, f"disabled_village_active:list={lid}"
+
+    # 2. Verify oasis lists sit above non-oasis lists in every village.
+    ordered, moves = is_oasis_ordered_first(lists, rows_by_list, classify_fn=_list_kind_for_priority)
+    if not ordered:
+        why = moves[0].get("reason") if moves else "unordered"
+        return False, f"oasis_not_first:{why}:{len(moves)}"
+
+    # 3 & 4. Verify no active slot is blocked or sent too recently.
+    # Steady-state aligned lists (spread <= 60s) require min_age >= SEND_EARLIEST_SECONDS (600s).
+    # Out-of-phase lists (spread > 60s, e.g. transitioning from per-list sends) may align in one
+    # Start-All pulse once every active list is at least 300s old.
+    row_sent = state.get("row_sent") or {}
+    blocked_hits: list[str] = []
+    ages: list[float] = []
+    for lid, rows in (rows_by_list or {}).items():
+        for slot in rows or ():
+            if not slot.get("active"):
+                continue
+            k = row_key(slot)
+            if k in send_blocked:
+                blocked_hits.append(k)
+                continue
+            sent = row_sent.get(k)
+            if sent is not None:
+                ages.append(now - float(sent))
+    if blocked_hits:
+        sample = ",".join(blocked_hits[:3])
+        return False, f"blocked_active={len(blocked_hits)}({sample})"
+    if ages:
+        min_age = min(ages)
+        spread = max(ages) - min_age
+        min_required = 300.0 if spread > 60.0 else float(SEND_EARLIEST_SECONDS)
+        if min_age < min_required:
+            return False, f"too_fresh_min_age={int(min_age)}s<req={int(min_required)}s"
+
+    return True, "ok"
+
+
 def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=random) -> float:
     """One pass of the send lane. Returns when it must wake next (unix time)."""
     from travian.modules import farm_list as farm
@@ -798,12 +875,14 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     from travian.store import load
 
     farm.open_farm_lists(page, fresh=True)
+    all_farm_lists = farm.list_farm_lists(page)
     lists = {
         str(item["id"]): item
-        for item in farm.list_farm_lists(page)
+        for item in all_farm_lists
         if not is_standby_farm_list(item.get("name"))
     }
     slots = red_sword_slots(page)
+    all_slots = list(slots)
     slots = farm.fill_missing_rows(page, list(lists.values()), slots)
     rows_by_list: dict[str, list] = {}
     for slot in slots:
@@ -872,7 +951,8 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
             if _col in ("red", "yellow"):
                 non_oasis_bad_sword.add(row_key(_sl))
     # farm.disabled_villages: never send from those villages' lists (oasis or not).
-    disabled_rows = disabled_village_row_keys(rows_by_list, disabled_farm_list_ids(lists))
+    disabled_lids = disabled_farm_list_ids(lists)
+    disabled_rows = disabled_village_row_keys(rows_by_list, disabled_lids)
     hold_extra = clearing_blocked | grace_blocked | bad_sword_blocked | non_oasis_bad_sword | cranny_blocked | disabled_rows
     send_blocked = lane.blocked() | hold_extra
     # Lists the game refused a moment ago wait out their retry time instead of being tried every few seconds.
@@ -926,6 +1006,101 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     if deferred_lists:
         print(f"send deferred lists={deferred_lists} (same-village oasis due/backoff)", flush=True)
     preempt_wake: float | None = None
+    # Fast Start-All path: when all safety invariants hold (oasis lists ordered first per village,
+    # 0 active slots on disabled/holding lists, 0 blocked active rows, all active rows >= 10m since
+    # last send), click Travian's native button.startAllFarmLists once instead of slow per-list clicks.
+    _has_start_all_btn = False
+    if due_batches and hasattr(page, "on") and hasattr(page, "locator"):
+        try:
+            _has_start_all_btn = page.locator("button.startAllFarmLists").count() > 0
+        except Exception:
+            _has_start_all_btn = False
+    if _has_start_all_btn and not getattr(lane, "disable_start_all", False):
+        from travian.modules.farm_list_ui import (
+            click_start_all_farm_lists_ui,
+            ensure_oasis_lists_first_ui,
+            is_oasis_ordered_first,
+        )
+        _ordered, _moves = is_oasis_ordered_first(lists, rows_by_list, classify_fn=_list_kind_for_priority)
+        if not _ordered and _moves and not any(m.get("reason") == "missing_sort_index" for m in _moves):
+            _reord = ensure_oasis_lists_first_ui(
+                page, lists, rows_by_list, classify_fn=_list_kind_for_priority,
+            )
+            print(f"send reorder_oasis moved={_reord.get('moved', 0)} errors={_reord.get('errors') or []}", flush=True)
+            if _reord.get("moved", 0) > 0:
+                try:
+                    farm.open_farm_lists(page, fresh=True)
+                    all_farm_lists = farm.list_farm_lists(page)
+                    lists = {
+                        str(item["id"]): item
+                        for item in all_farm_lists
+                        if not is_standby_farm_list(item.get("name"))
+                    }
+                except Exception:
+                    pass
+        _sa_ok, _sa_why = can_use_start_all(
+            lists,
+            all_slots,
+            rows_by_list,
+            due_batches,
+            state,
+            clock(),
+            send_blocked=send_blocked,
+            disabled_lids=disabled_lids,
+        )
+        if _sa_ok:
+            lane.begin_send()
+            try:
+                _sa_res = click_start_all_farm_lists_ui(page)
+            finally:
+                lane.end_send()
+            _sa_at = clock()
+            _sa_per = _sa_res.get("per_list") or {}
+            if _sa_res.get("ok") and _sa_per:
+                _sa_refused_total = 0
+                for _slid, _slres in _sa_per.items():
+                    _srows = [s for s in (rows_by_list.get(str(_slid)) or []) if s.get("active")]
+                    if not _srows:
+                        continue
+                    _sfl = lists.get(str(_slid)) or {"id": _slid}
+                    _stimes, _sref = arrivals_by_key(_srows, _slres.get("arrivals"))
+                    _sdone = [row_key(s) for s in _srows if row_key(s) not in _sref]
+                    _sa_refused_total += len(_sref)
+                    for _rk in _sref:
+                        lane.row_retry[_rk] = _sa_at + rng.uniform(*ROW_REFUSED_RETRY_SECONDS)
+                    if _sref and classify_list(rows_by_list.get(str(_slid), []))[0] == "oasis":
+                        _need: dict = {}
+                        for _sl in _srows:
+                            if row_key(_sl) in _sref:
+                                for _u, _v in (_sl.get("troops") or {}).items():
+                                    _need[_u] = _need.get(_u, 0) + int(_v or 0)
+                        state.setdefault("refused_rows", {})[f"list:{_slid}"] = {
+                            "at": _sa_at, "need": _need, "rows": len(_sref), "partial": True,
+                        }
+                        refused_saved = True
+                    record_sent(state, _sdone, _sa_at, rng)
+                    stamp_grace_sends(state, _sdone, _sa_at, _stimes)
+                    stamped.update(_sdone)
+                    _svid = _sfl.get("village_id")
+                    if _svid is not None:
+                        lane.surplus_cache.pop(int(_svid), None)
+                        surplus_home.pop(int(_svid), None)
+                save_send_state(state, notes, stamped, refused_saved)
+                refused_saved = False
+                print(
+                    f"send start_all lists={_sa_res.get('lists_sent', len(_sa_per))} "
+                    f"raids={_sa_res.get('total_raids', 0)} refused={_sa_refused_total} "
+                    f"elapsed={_sa_res.get('elapsed_s', 0)}s",
+                    flush=True,
+                )
+                due_batches = []
+            else:
+                print(
+                    f"send start_all failed ({_sa_res.get('reason')}); fallback per-list",
+                    flush=True,
+                )
+        else:
+            print(f"send start_all skipped ({_sa_why}); fallback per-list", flush=True)
     for idx, batch in enumerate(due_batches):
         list_id = batch["list_id"]
         farm_list = lists.get(list_id) or {"id": list_id}

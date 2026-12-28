@@ -543,3 +543,290 @@ def edit_slot_troops_ui(
     if positive != norm_target:
         return False, f"verify_mismatch:got={positive}:want={norm_target}"
     return True, ""
+
+
+# ------------------------------------------------------------------ oasis-first drag-and-drop & Start All UI
+
+
+def is_oasis_ordered_first(
+    lists: dict[str, dict],
+    rows_by_list: dict[str, list[dict]],
+    *,
+    classify_fn: Callable[[dict, list[dict]], str] | None = None,
+) -> tuple[bool, list[dict]]:
+    """Check whether every village places all active oasis lists above all active non-oasis lists.
+
+    Travian T4.6 `button.startAllFarmLists` dispatches lists strictly in `(village, sortIndex)`
+    top-to-bottom visual order. Keeping oasis lists at the top of each village ensures oasis
+    raids always claim troops before dead-farm/manual lists.
+
+    Returns `(all_ordered, moves_needed)` where each move dict is:
+      `{"village_id": int, "oasis_list_id": str, "target_list_id": str, "oasis_sort": int, "target_sort": int}`
+    """
+    from travian.modules.farm_rules import classify_list
+
+    def _kind(fl: dict, rows: list[dict]) -> str:
+        if classify_fn is not None:
+            return classify_fn(fl, rows)
+        k, _ = classify_list(rows)
+        if k == "oasis":
+            return "oasis"
+        name = str(fl.get("name") or "").lower()
+        if "oasis" in name or "綠洲" in name or "绿洲" in name:
+            return "oasis"
+        return "other"
+
+    by_village: dict[int, list[dict]] = {}
+    for lid, fl in (lists or {}).items():
+        rows = rows_by_list.get(str(lid)) or []
+        active_cnt = sum(1 for r in rows if r.get("active"))
+        if active_cnt <= 0:
+            continue
+        vid = fl.get("village_id")
+        if vid is None:
+            continue
+        si = fl.get("sort_index")
+        if si is None:
+            # Missing sort_index -> cannot verify order safely.
+            return False, [{"village_id": int(vid), "oasis_list_id": str(lid), "target_list_id": "", "reason": "missing_sort_index"}]
+        by_village.setdefault(int(vid), []).append({
+            "id": str(lid),
+            "sort_index": int(si),
+            "kind": _kind(fl, rows),
+            "name": str(fl.get("name") or lid),
+        })
+
+    moves: list[dict] = []
+    for vid, items in by_village.items():
+        items.sort(key=lambda x: x["sort_index"])
+        oases = [x for x in items if x["kind"] == "oasis"]
+        others = [x for x in items if x["kind"] != "oasis"]
+        if not oases or not others:
+            continue
+        min_other = others[0]
+        # Any oasis list sitting below the topmost non-oasis list must be dragged above it.
+        # Process in reverse visual order so dragging each to the very top preserves relative oasis order.
+        misplaced = [o for o in oases if o["sort_index"] > min_other["sort_index"]]
+        for o in reversed(misplaced):
+            moves.append({
+                "village_id": vid,
+                "oasis_list_id": o["id"],
+                "target_list_id": items[0]["id"],
+                "oasis_sort": o["sort_index"],
+                "target_sort": items[0]["sort_index"],
+                "name": o["name"],
+            })
+    return (len(moves) == 0), moves
+
+
+def ensure_oasis_lists_first_ui(
+    page,
+    lists: dict[str, dict],
+    rows_by_list: dict[str, list[dict]],
+    *,
+    classify_fn: Callable[[dict, list[dict]], str] | None = None,
+    max_drags: int = 12,
+) -> dict[str, Any]:
+    """Drag misplaced active oasis lists above non-oasis lists using Travian's native drag handle.
+
+    Strictly Playwright UI mouse drag-and-drop (`div.dragAndDrop[data-list=...]` -> top
+    `.farmListHeader` inside the same village). Idempotent: performs 0 drags when already ordered.
+    """
+    ok, moves = is_oasis_ordered_first(lists, rows_by_list, classify_fn=classify_fn)
+    if ok:
+        return {"ok": True, "moved": 0, "errors": []}
+    if any(m.get("reason") == "missing_sort_index" for m in moves):
+        return {"ok": False, "moved": 0, "errors": ["missing_sort_index"]}
+
+    dismiss_open_dialogs(page)
+    moved = 0
+    errors: list[str] = []
+    for move in moves[:max(1, int(max_drags))]:
+        oid = str(move["oasis_list_id"])
+        tid = str(move["target_list_id"])
+        try:
+            src = page.locator(f'div.dragAndDrop[data-list="{oid}"]').first
+            dst = page.locator(f'div.dragAndDrop[data-list="{tid}"]').first
+            if src.count() == 0 or dst.count() == 0:
+                errors.append(f"handle_missing:{oid}->{tid}")
+                continue
+            src.scroll_into_view_if_needed(timeout=2_000)
+            sbox = src.bounding_box()
+            dst.scroll_into_view_if_needed(timeout=2_000)
+            dbox = dst.bounding_box()
+            # Re-read src after scrolling dst; if both aren't on screen simultaneously, scroll midway.
+            src.scroll_into_view_if_needed(timeout=2_000)
+            sbox = src.bounding_box()
+            if not sbox or not dbox:
+                errors.append(f"no_bbox:{oid}->{tid}")
+                continue
+            sx = sbox["x"] + sbox["width"] / 2.0
+            sy = sbox["y"] + sbox["height"] / 2.0
+            # Re-compute target y relative to viewport after src scroll.
+            dbox_now = dst.bounding_box()
+            if not dbox_now:
+                errors.append(f"no_dst_bbox:{oid}->{tid}")
+                continue
+            dx = dbox_now["x"] + dbox_now["width"] / 2.0
+            # Aim slightly above the top list's header center so Travian's dropContainer assigns sortIndex=1.
+            dy = max(10.0, dbox_now["y"] + 4.0)
+            page.mouse.move(sx, sy)
+            page.mouse.down()
+            page.wait_for_timeout(80)
+            # Intermediate steps so React registers window mousemove + activeDropContainer.
+            steps = 8
+            for step in range(1, steps + 1):
+                frac = step / steps
+                page.mouse.move(sx + (dx - sx) * frac, sy + (dy - sy) * frac)
+                page.wait_for_timeout(25)
+            page.mouse.up()
+            page.wait_for_timeout(450)
+            moved += 1
+        except Exception as exc:
+            try:
+                page.mouse.up()
+            except Exception:
+                pass
+            errors.append(f"drag_error:{oid}:{type(exc).__name__}")
+    return {"ok": len(errors) == 0 and moved > 0, "moved": moved, "errors": errors}
+
+
+def _parse_start_all_send_payload(body: dict) -> tuple[str | None, dict]:
+    """Parse a single `POST /api/v1/farm-list/send` JSON response captured during Start All."""
+    lists_arr = body.get("lists")
+    if not isinstance(lists_arr, list) or not lists_arr:
+        return None, {}
+    item = lists_arr[0] if isinstance(lists_arr[0], dict) else {}
+    lid = item.get("id")
+    if lid is None:
+        return None, {}
+    lid_s = str(lid)
+    targets = item.get("targets") or []
+    arrivals: dict[str, Any] = {}
+    raids_sent = 0
+    errors: list[str] = []
+    for t in targets:
+        if not isinstance(t, dict):
+            continue
+        tid = t.get("id")
+        err = t.get("error")
+        if err:
+            if tid is not None:
+                arrivals[str(tid)] = None
+            errors.append(str(err))
+        else:
+            raids_sent += 1
+            if tid is not None:
+                # Travian returns arrival timestamp (unix seconds) or remaining seconds if present.
+                arrivals[str(tid)] = t.get("arrival") or t.get("arrivalTime") or True
+    ok = raids_sent > 0 or (len(targets) > 0 and not errors)
+    reason = "; ".join(dict.fromkeys(errors))[:200] if errors else ""
+    return lid_s, {
+        "ok": ok,
+        "raids_sent": raids_sent,
+        "arrivals": arrivals,
+        "reason": reason,
+        "targets_total": len(targets),
+        "errors_count": len(errors),
+    }
+
+
+def click_start_all_farm_lists_ui(
+    page,
+    *,
+    timeout_ms: int = 90_000,
+    idle_done_ms: int = 2_500,
+) -> dict[str, Any]:
+    """Click Travian T4.6's native `button.startAllFarmLists` and collect per-list send results.
+
+    Attaches a strictly read-only `page.on("response", ...)` observer for `/api/v1/farm-list/send`
+    responses triggered by the browser's own Start All loop. Never intercepts or modifies requests.
+    """
+    dismiss_open_dialogs(page)
+    btn = page.locator("button.startAllFarmLists").first
+    if btn.count() == 0:
+        return {"ok": False, "reason": "no_start_all_button", "per_list": {}, "total_raids": 0}
+    try:
+        classes = (btn.get_attribute("class") or "").split()
+        if "disabled" in classes or btn.is_disabled():
+            return {"ok": False, "reason": "start_all_disabled", "per_list": {}, "total_raids": 0}
+    except Exception:
+        pass
+
+    per_list: dict[str, dict] = {}
+    last_rx_at = [time.monotonic()]
+    started_at = time.monotonic()
+
+    def _on_response(resp) -> None:
+        try:
+            url = str(getattr(resp, "url", "") or "")
+            if "/api/v1/farm-list/send" not in url:
+                return
+            last_rx_at[0] = time.monotonic()
+            if getattr(resp, "status", 0) != 200:
+                return
+            body = resp.json()
+            if isinstance(body, dict):
+                lid_s, parsed = _parse_start_all_send_payload(body)
+                if lid_s:
+                    per_list[lid_s] = parsed
+        except Exception:
+            pass
+
+    attached = False
+    if hasattr(page, "on"):
+        try:
+            page.on("response", _on_response)
+            attached = True
+        except Exception:
+            attached = False
+
+    try:
+        btn.scroll_into_view_if_needed(timeout=2_000)
+        btn.click(timeout=5_000)
+        deadline = time.monotonic() + max(5.0, float(timeout_ms) / 1000.0)
+        saw_cancel = False
+        while time.monotonic() < deadline:
+            page.wait_for_timeout(250)
+            cancel_cnt = 0
+            try:
+                cancel_cnt = page.locator("button.cancelStartAllFarmLists").count()
+            except Exception:
+                cancel_cnt = 0
+            if cancel_cnt > 0:
+                saw_cancel = True
+                continue
+            # Cancel button gone (or never showed because few lists finished immediately).
+            idle_ms = (time.monotonic() - last_rx_at[0]) * 1000.0
+            if saw_cancel and idle_ms >= 600:
+                break
+            if per_list and idle_ms >= float(idle_done_ms):
+                break
+            if not saw_cancel and not per_list and (time.monotonic() - started_at) >= 5.0:
+                break
+        # Dismiss any error summary modal that Start All may pop up when some lists had no troops.
+        dismiss_open_dialogs(page)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "reason": f"click_error:{type(exc).__name__}",
+            "per_list": per_list,
+            "total_raids": sum(int(v.get("raids_sent") or 0) for v in per_list.values()),
+            "elapsed_s": round(time.monotonic() - started_at, 2),
+        }
+    finally:
+        if attached and hasattr(page, "remove_listener"):
+            try:
+                page.remove_listener("response", _on_response)
+            except Exception:
+                pass
+
+    total_raids = sum(int(v.get("raids_sent") or 0) for v in per_list.values())
+    return {
+        "ok": len(per_list) > 0,
+        "reason": "" if per_list else "no_send_responses",
+        "per_list": per_list,
+        "total_raids": total_raids,
+        "lists_sent": len(per_list),
+        "elapsed_s": round(time.monotonic() - started_at, 2),
+    }

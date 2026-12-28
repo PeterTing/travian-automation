@@ -700,6 +700,7 @@ def list_farm_lists(page) -> list:
                 village_id: farmList.ownerVillage ? farmList.ownerVillage.id : null,
                 village: farmList.ownerVillage ? villages[farmList.ownerVillage.id] || "" : "",
                 only_losses: Boolean(farmList.onlyLosses),
+                sort_index: farmList.sortIndex ?? null,
             }));
         }"""
     )
