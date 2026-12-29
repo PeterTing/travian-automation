@@ -1596,6 +1596,17 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 all_oasis_rows.append(slot)
                 if oasis_row_action(slot, state, now) in {"ok", "clear", "grace", "candidate"}:
                     rows.append(slot)
+        # Closest oasis first across lists. List order put farther oasis-2 ahead of
+        # oasis-1 on 08, so oasis-1 stayed fully closed while oasis-2 kept farther rows.
+        rows.sort(
+            key=lambda s: (
+                s.get("distance") is None,
+                float(s.get("distance") or 0.0),
+                int(s.get("list_id") or 0),
+                s.get("order") is None,
+                s.get("order") or 0,
+            )
+        )
         if not rows:
             return None
         # Oasis rows the game refused for lack of troops: plan again now, not at the next 20-minute plan.
@@ -2198,9 +2209,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
 
         tribe_for_plan = tribe_of(village_key)
         for slot in to_clear:
-            if reopen_floor_short and row_key(slot) in plan_open_ids:
-                print(f"farm reopen stopped {farm_list.get('name')} {slot['x']}|{slot['y']} floor_short", flush=True)
-                continue
+            # floor_short on one row must not skip the rest of the oasis list.
+            # Each later row is still tried; a row that cannot be cleared is skipped on its own.
             key = row_key(slot)
             # Out of the send lane from the clearing wave until its own single send is stamped.
             hold([key])

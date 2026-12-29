@@ -1597,6 +1597,61 @@ def build_manual_optimization_plan(
                             to_troops_map={_ru: _rn},
                         ))
                         continue
+                # Rows cut to a token count by the momentary home budget. Restore the
+                # count recorded before that cut, but only while the row is still on the cut value.
+                _cut = {
+                    (-71, -99): ("t1", 83, 2),
+                    (-87, 56): ("t1", 48, 2),
+                    (-70, -16): ("t1", 46, 2),
+                    (-87, -102): ("t1", 46, 2),
+                    (-98, -15): ("t1", 38, 2),
+                    (67, 109): ("t1", 38, 2),
+                    (-64, 85): ("t1", 32, 2),
+                    (-65, 97): ("t1", 24, 2),
+                    (-66, 93): ("t1", 24, 2),
+                    (74, 119): ("t1", 24, 2),
+                    (-77, 62): ("t1", 23, 2),
+                    (109, -98): ("t1", 23, 2),
+                    (4, 94): ("t1", 19, 2),
+                    (157, -65): ("t1", 15, 2),
+                    (94, 122): ("t1", 15, 2),
+                    (66, 104): ("t1", 8, 2),
+                    (-138, 75): ("t1", 6, 2),
+                    (-147, -176): ("t1", 6, 2),
+                    (47, 42): ("t1", 6, 2),
+                    (-91, 67): ("t1", 4, 2),
+                    (-101, 73): ("t1", 3, 2),
+                    (-102, 83): ("t1", 3, 2),
+                    (-107, 49): ("t1", 3, 2),
+                    (-34, 140): ("t1", 3, 2),
+                    (-36, 136): ("t1", 3, 2),
+                    (-80, 73): ("t1", 3, 2),
+                    (-69, -11): ("t2", 1, 2),
+                    (140, 96): ("t2", 1, 2),
+                }
+                _cv = _cut.get(_rk)
+                if _cv and len(umap) == 1 and int(umap.get(_cv[0]) or 0) == _cv[2] and _cv[1] > _cv[2]:
+                    _cu, _orig, _now = _cv
+                    _afford = int(budget.get(_cu, 0) or 0)
+                    _to = _orig if _afford <= 0 else min(_orig, _afford)
+                    if _to > _now:
+                        extra.append(ManualSlotAction(
+                            action="update_troops",
+                            list_id=lid,
+                            list_name=str(fl.get("name") or "").strip(),
+                            village_id=svid,
+                            slot_id=sl["slot_id"],
+                            x=int(sl["x"]),
+                            y=int(sl["y"]),
+                            unit=_cu,
+                            from_troops=_now,
+                            to_troops=_to,
+                            reason="restore_home_cap_cut",
+                            detail=f"restore momentary home cap {_cu}{_now} -> {_cu}{_to}",
+                            from_troops_map={_cu: _now},
+                            to_troops_map={_cu: _to},
+                        ))
+                        continue
                 key = (lid, str(sl["slot_id"]))
                 prev = planned.get(key)
                 if prev is not None and prev.to_troops_map:
