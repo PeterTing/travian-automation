@@ -1274,7 +1274,7 @@ CLEAR_SKIP_TEXT = {
 
 REOPEN_BATCH_SIZE = 5
 CLEAR_JOB_SECONDS = 120.0
-TRIM_JOB_SECONDS = 180.0
+TRIM_JOB_SECONDS = 300.0
 TRIM_INITIAL_SECONDS = 30.0
 _rule_batches: dict = {}
 
@@ -3160,20 +3160,58 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         )
         disabled = disabled_farm_list_ids(lists)
         candidates = []
-        for led in ledgers.values():
-            for sl, new in led.trimmed:
-                k = row_key(sl)
-                # Only continue work already planned; a fresh main round adds new work.
-                if k in queue and str(sl.get("list_id")) not in disabled and sl.get("active"):
-                    candidates.append((sl, new))
+        recalculated = {
+            row_key(sl): (led, sl, new)
+            for led in ledgers.values()
+            for sl, new in led.trimmed
+        }
+        dropped: dict[str, int] = {}
+
+        def drop(k, why):
+            queue.pop(k, None)
+            dropped[why] = dropped.get(why, 0) + 1
+
+        current = {row_key(sl): sl for sl in slots}
+        village_of = {str(fl["id"]): fl.get("village_id") for fl in lists}
+        for k in list(queue):
+            sl = current.get(k)
+            if sl is None:
+                # An incompletely read list must not erase saved work.
+                lid = str(k).split(":", 1)[0]
+                if lid not in village_of or not by_list.get(lid):
+                    continue
+                drop(k, "missing")
+                continue
+            lid = str(sl.get("list_id"))
+            if lid in disabled or not sl.get("active"):
+                drop(k, "disabled_or_inactive")
+                continue
+            troops = troop_ledger.clean(sl.get("troops"))
+            saved = troop_ledger.clean((queue.get(k) or {}).get("troops"))
+            if not troops:
+                continue
+            vid = village_of.get(lid)
+            led = ledgers.get(int(vid)) if vid is not None else None
+            if k in recalculated:
+                new = dict(recalculated[k][2])
+            else:
+                new = dict(troops)
+                for u, cap in saved.items():
+                    if u not in troops or troops[u] <= cap:
+                        continue
+                    if led is not None and int(led.non_oasis_need.get(u, 0)) <= int(led.non_oasis_budget.get(u, 0)):
+                        continue
+                    new[u] = cap
+            if new == troops:
+                drop(k, "already_trimmed_or_capacity_returned")
+                continue
+            candidates.append((sl, new))
+        if dropped:
+            print(f"farm trim job dropped {dropped}", flush=True)
         candidates.sort(key=lambda pair: (
             int((queue.get(row_key(pair[0])) or {}).get("attempts") or 0),
             -troop_ledger.distance_of(pair[0]) if troop_ledger.distance_of(pair[0]) != float("inf") else float("-inf"),
         ))
-        valid = {row_key(sl) for sl, _ in candidates}
-        for k in list(queue):
-            if k not in valid:
-                queue.pop(k, None)
 
         started = time.monotonic()
         paused = _paused_total()
@@ -3433,6 +3471,47 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             }
             for _, sl, new in trim_queue
         }
+        if separate_jobs:
+            # A deferred reduction remains pending until it is written or is no longer needed.
+            current_slots = {row_key(sl): sl for sl in slots}
+            village_lists = {str(fl["id"]): fl.get("village_id") for fl in lists}
+            for k, pending in previous_trim.items():
+                if k in trim_state:
+                    continue
+                sl = current_slots.get(k)
+                if sl is None or not sl.get("active"):
+                    continue
+                lid = str(sl.get("list_id"))
+                if lid in disabled:
+                    continue
+                vid = village_lists.get(lid)
+                led = ledgers.get(int(vid)) if vid is not None else None
+                troops = troop_ledger.clean(sl.get("troops"))
+                target = dict(troops)
+                for u, cap in troop_ledger.clean((pending or {}).get("troops")).items():
+                    if (led is not None and u in troops and troops[u] > cap
+                            and int(led.non_oasis_need.get(u, 0)) > int(led.non_oasis_budget.get(u, 0))):
+                        target[u] = cap
+                if target and target != troops:
+                    trim_state[k] = dict(pending, troops=target)
+            # Recover reductions whose queue entry was lost, using the persisted allocation caps.
+            for vid, led in ledgers.items():
+                for k, caps in (led.row_caps or {}).items():
+                    if k in trim_state:
+                        continue
+                    sl = current_slots.get(k)
+                    if sl is None or not sl.get("active") or str(sl.get("list_id")) in disabled:
+                        continue
+                    if kinds.get(str(sl.get("list_id"))) != "farm":
+                        continue
+                    troops = troop_ledger.clean(sl.get("troops"))
+                    target = dict(troops)
+                    for u, cap in troop_ledger.clean(caps).items():
+                        if (u in troops and troops[u] > cap
+                                and int(led.non_oasis_need.get(u, 0)) > int(led.non_oasis_budget.get(u, 0))):
+                            target[u] = cap
+                    if target and target != troops:
+                        trim_state[k] = {"troops": target, "attempts": 0}
         state["trim_queue"] = trim_state
         if separate_jobs:
             _save_rules(state)

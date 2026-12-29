@@ -1714,36 +1714,42 @@ def plan_village(
     kept_plans: list[tuple[dict, dict]] = []
     keep, close, opened = [], [], []
 
-    # Closest first, whether the row is currently open or closed. A farther row that is
-    # already open must not keep the budget while a closer closed row stays off.
-    # 08 oasis-1 is nearer than oasis-2 but later in list order, and was left at 0/85.
-    over = False
+    # Existing open rows keep their troops whenever the village can still afford them.
+    # A closer closed row never displaces an affordable open row: that closed row may
+    # still need clearing, and closing used to cancel the planned replacements as well.
     skipped_unsendable: list = []
+    over = False
     for slot, plan in plans:
-        active = bool(slot.get("active"))
-        if over:
-            if active:
-                close.append(slot)
+        if not slot.get("active"):
             continue
-        if not active and open_limit is not None and len(opened) >= open_limit:
-            continue
-        margin = 1.0 if active else (1.0 - REOPEN_HEADROOM)
         trial = steady_troop_need(kept_plans + [(slot, plan)], gap=gap)
-        if all(value <= oasis_budget.get(key, 0) * margin for key, value in trial.items()):
+        if not over and all(value <= oasis_budget.get(key, 0) for key, value in trial.items()):
             used = trial
             kept_plans.append((slot, plan))
             keep.append(slot)
-            if not active:
-                opened.append(slot)
             continue
-        if not active:
+        over = True
+        close.append(slot)
+
+    # Only remaining capacity opens more rows, nearest first.
+    if not close:
+        for slot, plan in plans:
+            if slot.get("active"):
+                continue
+            if open_limit is not None and len(opened) >= open_limit:
+                break
+            trial = steady_troop_need(kept_plans + [(slot, plan)], gap=gap)
+            if all(value <= oasis_budget.get(key, 0) * (1.0 - REOPEN_HEADROOM) for key, value in trial.items()):
+                used = trial
+                kept_plans.append((slot, plan))
+                keep.append(slot)
+                opened.append(slot)
+                continue
             alone = steady_troop_need([(slot, plan)], gap=gap)
             if not all(value <= oasis_budget.get(key, 0) * (1.0 - REOPEN_HEADROOM) for key, value in alone.items()):
                 skipped_unsendable.append(slot)
                 continue
-        over = True
-        if active:
-            close.append(slot)
+            break
     keep.sort(key=lambda slot: rows.index(slot))
     last = keep[-1] if keep else None
     return {

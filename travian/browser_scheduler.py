@@ -114,9 +114,18 @@ class PersistentFairQueue:
             if exclude_id is None:
                 row = c.execute("SELECT 1 FROM browser_tasks WHERE status='queued' LIMIT 1").fetchone()
             else:
-                row = c.execute(
-                    "SELECT 1 FROM browser_tasks WHERE status='queued' AND id<>? LIMIT 1", (exclude_id,)
-                ).fetchone()
+                current = c.execute("SELECT group_name FROM browser_tasks WHERE id=?", (exclude_id,)).fetchone()
+                if current is not None and current["group_name"] in FARM_STATE_JOBS:
+                    # Other farm-state jobs cannot run while this one holds the farm state.
+                    row = c.execute(
+                        """SELECT 1 FROM browser_tasks WHERE status='queued' AND id<>?
+                           AND group_name NOT IN (?,?,?) LIMIT 1""",
+                        (exclude_id, *FARM_STATE_JOBS),
+                    ).fetchone()
+                else:
+                    row = c.execute(
+                        "SELECT 1 FROM browser_tasks WHERE status='queued' AND id<>? LIMIT 1", (exclude_id,)
+                    ).fetchone()
             return row is not None
 
     def get(self, timeout: float | None = None) -> dict:
