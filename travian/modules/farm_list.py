@@ -813,9 +813,13 @@ def activate_slot(page, list_id: int, slot_id) -> bool:
     from travian.modules import target_admission
     if not target_admission.slot_write_allowed(page, list_id, slot_id, "open"):
         return False
-    from travian.modules.troop_gateway import activation_allowed
-    if not activation_allowed(page, int(list_id), slot_id):
+    from travian.modules import troop_gateway
+    troop_gateway._local.replacement = None
+    if not troop_gateway.activation_allowed(page, int(list_id), slot_id):
         return False
+    replacement = troop_gateway.last_replacement(list_id, slot_id)
+    if replacement is not None:
+        slot_id = replacement
     if not _ensure_farm_list_expanded(page, int(list_id)):
         return False
     row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
@@ -2787,10 +2791,14 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             lane.yield_to_send()
             unit = next(iter(new))
             with troop_gateway.write_reason(reason):
+                troop_gateway._local.replacement = None
                 ok, why = _edit_manual_slot_troops_ui(
                     page, int(sl["list_id"]), sl["slot_id"],
                     unit=unit, troops=int(new[unit]), troops_map=dict(new),
                 )
+                replacement = troop_gateway.last_replacement(sl["list_id"], sl["slot_id"])
+                if replacement is not None:
+                    sl["slot_id"] = replacement
             if ok:
                 sl["troops"] = dict(new)
                 changed += 1
@@ -2801,12 +2809,17 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             )
             return ok
 
-        # Invalid active rows first; inactive rows are repaired when the planner activates them.
+        # Invalid active rows first, plus rows previously closed because their troops were unavailable.
         invalid = []
         for sl in slots:
             lid = str(sl.get("list_id"))
             fl = info.get(lid) or {}
-            if not sl.get("active") or lid in disabled or fl.get("village_id") is None:
+            retry_closed = (
+                not sl.get("active")
+                and isinstance((state.get("closed") or {}).get(row_key(sl)), dict)
+                and state["closed"][row_key(sl)].get("reason") == "troops_unavailable"
+            )
+            if (not sl.get("active") and not retry_closed) or lid in disabled or fl.get("village_id") is None:
                 continue
             if kinds.get(lid) == "holding":
                 continue
@@ -2817,7 +2830,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             # and the village's stable allocation determine whether the configured row is valid.
             total = troop_ledger.clean(supply["total"])
             troops = troop_ledger.clean(sl.get("troops"))
-            if not troops or any(total.get(u, 0) < n for u, n in troops.items()):
+            if retry_closed or not troops or any(total.get(u, 0) < n for u, n in troops.items()):
                 invalid.append((sl, fl, supply))
 
         for sl, fl, supply in invalid:
@@ -2835,8 +2848,20 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 fixed = troop_ledger.replacement_troops(current, caps, supply.get("home"), supply.get("tribe"), preferred)
             else:
                 fixed = troop_gateway.normalize(current, supply, str(fl.get("name") or ""))
-            ok = bool(fixed) and write(sl, fixed, "repair_unsendable_row")
-            if not ok:
+            was_closed = not sl.get("active")
+            already_valid = was_closed and bool(fixed) and troop_ledger.clean(fixed) == current
+            ok = already_valid or (bool(fixed) and write(sl, fixed, "repair_unsendable_row"))
+            if ok and was_closed and kinds.get(lid) == "farm" and slot_color(sl) not in ("red", "yellow"):
+                from travian.modules.target_admission import write_decision
+                decision = write_decision(
+                    page, sl["x"], sl["y"], operation="open", list_id=int(lid),
+                    list_name=str(fl.get("name") or ""),
+                )
+                if not decision.blocked and activate_slot(page, int(lid), sl["slot_id"]):
+                    sl["active"] = True
+                    state.get("closed", {}).pop(row_key(sl), None)
+                    print(f"farm ledger reopened repaired row list={lid} {sl.get('x')}|{sl.get('y')}", flush=True)
+            if not ok and not was_closed:
                 if close_row(fl, sl, "troops_unavailable", None):
                     sl["active"] = False
                     closed += 1
@@ -2844,23 +2869,10 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         ledgers = build()
         troop_ledger.save_allocations(ledgers)
 
-        # Apply far-row reductions farthest first. Bound one round; remaining rows are planned next round.
-        trim_queue = []
-        for led in ledgers.values():
-            for sl, new in led.trimmed:
-                trim_queue.append((troop_ledger.distance_of(sl), sl, new))
-        trim_queue.sort(key=lambda item: -item[0] if item[0] != float("inf") else float("-inf"))
-        trim_started = time.time()
-        trimmed_count = 0
-        for _, sl, new in trim_queue:
-            if time.time() - trim_started > 120:
-                break
-            if write(sl, new, "ledger_trim_far_non_oasis"):
-                trimmed_count += 1
-
         # Active oasis rows that repeatedly cannot leave: use one available unit from
         # the same village instead of requiring several units simultaneously.
         switched = 0
+        switch_started = time.time()
         now_switch = time.time() if live_clock else now
         for vid, led in ledgers.items():
             if not led.total:
@@ -2894,7 +2906,9 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             if not candidates:
                 continue
             # Rank alternatives by troops home now and by remaining oasis allocation.
-            for sl in candidates[:12]:
+            for sl in candidates[:60]:
+                if time.time() - switch_started > 180:
+                    break
                 troops = troop_ledger.clean(sl.get("troops"))
                 from travian.modules.dead_farm_combat import get_unit_stats
                 def attack(u):
@@ -2917,6 +2931,19 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     steady = int((p or {}).get("need", {}).get(u, 0))
                     if int(home_n) >= size and steady <= int(led.oasis_budget.get(u, 0)):
                         options.append((int(home_n), int(led.oasis_budget.get(u, 0)), u, size))
+                if not options and len(troops) > 1:
+                    # Home troops may all be returning. A single allocated unit still makes the
+                    # next dispatch possible without waiting for several unit types together.
+                    for u, budget in led.oasis_budget.items():
+                        if not troop_ledger.raiding_unit(tribe, u) or attack(u) <= 0:
+                            continue
+                        size = max(1, int(math.ceil(needed_attack / attack(u)))) if needed_attack else 1
+                        plan = row_plan_need(dict(sl, troops={u: size}), tribe, PLAN_GAP_SECONDS, world_speed,
+                                             *speed_inputs(state, str(vid), now_switch))
+                        steady = int((plan or {}).get("need", {}).get(u, 0))
+                        used = int(led.oasis_need.get(u, 0))
+                        if size <= int(led.total.get(u, 0)) and used + steady <= int(budget):
+                            options.append((0, int(budget) - used, u, size))
                 if not options:
                     break
                 _, _, u, size = max(options)
@@ -2924,6 +2951,20 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 if new != troops and write(sl, new, "oasis_starved_use_available_unit"):
                     switched += 1
                     led.home[u] = max(0, int(led.home.get(u, 0)) - size)
+
+        # Apply far-row reductions farthest first. Bound one round; remaining rows are planned next round.
+        trim_queue = []
+        for led in ledgers.values():
+            for sl, new in led.trimmed:
+                trim_queue.append((troop_ledger.distance_of(sl), sl, new))
+        trim_queue.sort(key=lambda item: -item[0] if item[0] != float("inf") else float("-inf"))
+        trim_started = time.time()
+        trimmed_count = 0
+        for _, sl, new in trim_queue:
+            if time.time() - trim_started > 120:
+                break
+            if write(sl, new, "ledger_trim_far_non_oasis"):
+                trimmed_count += 1
 
         if changed:
             ledgers = build()

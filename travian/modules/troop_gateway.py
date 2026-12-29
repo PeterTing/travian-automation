@@ -5,6 +5,7 @@ import functools
 import inspect
 import json
 import math
+import re
 import sys
 import threading
 import time
@@ -308,6 +309,155 @@ def _finish(write_id: int, status: str, after: dict | None, detail: str = "", sl
         )
 
 
+def _retry_edit_with_playwright(page, list_id, slot_id, final: dict) -> tuple[bool, str]:
+    """Retry a mismatched edit with Playwright input events, as a user would fill the dialog."""
+    from travian.modules import farm_list_ui as ui
+    from travian.modules.farm_list_ui import (
+        dom_click as _dom_click,
+        edit_entry_dom_click as _edit_entry_dom_click,
+        scroll_slot_into_dom as _scroll_slot_into_dom,
+        slot_menu_dom_click as _slot_menu_dom_click,
+    )
+    ui.dismiss_open_dialogs(page)
+    ok, why = ui.open_slot_context_menu_and_click(
+        page, int(list_id), slot_id, ".contextMenuWrapper button.entry.edit",
+        allow_reload=True, scroll_fn=_scroll_slot_into_dom,
+        dom_click_fn=_dom_click, menu_dom_click_fn=_slot_menu_dom_click,
+        entry_dom_click_fn=_edit_entry_dom_click,
+    )
+    if not ok:
+        return False, why
+    try:
+        primary = next(iter(final))
+        dlg = None
+        for _ in range(40):
+            handle = page.evaluate_handle(ui._FIND_DIALOG_JS, primary)
+            dlg = handle.as_element()
+            if dlg is not None:
+                break
+            page.wait_for_timeout(100)
+        if dlg is None:
+            return False, "no_dialog_with_unit_input"
+        inputs = dlg.query_selector_all("input.unitAmount, input[name^='t']")
+        seen = set()
+        for inp in inputs:
+            name = inp.get_attribute("name") or ""
+            if not re.fullmatch(r"t\d+", name):
+                continue
+            seen.add(name)
+            if inp.is_visible():
+                inp.fill(str(int(final.get(name, 0))), timeout=3000)
+                inp.dispatch_event("change")
+                inp.dispatch_event("blur")
+            elif name in final:
+                return False, f"unit_input_hidden:{name}"
+        if not set(final).issubset(seen):
+            return False, "unit_input_missing"
+        save = dlg.query_selector('button.save, button[type="submit"].save, button[type="submit"]:not(.delete)')
+        if save is None:
+            return False, "no_save_btn"
+        save.click(timeout=3000)
+        ui.wait_dialogs_closed(page, max_polls=30, step_ms=100)
+        return True, ""
+    finally:
+        ui.dismiss_open_dialogs(page)
+
+
+def _recreate_unsendable_row(page, list_id, current: dict, final: dict) -> tuple[bool, str]:
+    """Replace an unsendable non-oasis row that the game refuses to edit, only when nothing is in flight."""
+    from travian.modules import farm_disposition as disp
+    from travian.modules.farm_list import activate_slot, deactivate_slot
+    from travian.modules.target_admission import write_decision
+
+    x, y = current.get("x"), current.get("y")
+    if x is None or y is None:
+        return False, "replacement_unknown_coordinates"
+    current = _fresh(page, list_id, x=x, y=y)
+    if not current.get("found") or current.get("slot_id") is None:
+        return False, "replacement_row_missing"
+    if int(current.get("running") or 0) > 0:
+        return False, "replacement_waits_for_inflight"
+    if _kind(str(current.get("list_name") or "")) == "oasis":
+        return False, "replacement_oasis_unsupported"
+    decision = write_decision(page, x, y, operation="add", list_id=int(list_id))
+    if decision.blocked:
+        return False, "replacement_admission_blocked"
+    sid = current["slot_id"]
+    sid = int(sid) if str(sid).isdigit() else sid
+    was_active = bool(current.get("active"))
+    original_active = was_active or bool(getattr(_local, "original_active", False))
+    if was_active and not deactivate_slot(page, int(list_id), sid):
+        return False, "replacement_deactivate_failed"
+    if not disp._delete(page, int(list_id), sid):
+        return False, "replacement_delete_failed"
+    add = inspect.unwrap(disp._add_row)
+    _local.current = {"target": dict(final), "list_id": int(list_id)}
+    try:
+        added = False
+        for _ in range(2):
+            existing = _fresh(page, list_id, x=x, y=y)
+            if existing.get("found"):
+                added = ledger.clean(existing.get("troops")) == final
+                break
+            if add(page, int(list_id), int(x), int(y), dict(final)):
+                added = True
+                break
+    finally:
+        _local.current = None
+    if not added:
+        existing = _fresh(page, list_id, x=x, y=y)
+        added = bool(existing.get("found") and ledger.clean(existing.get("troops")) == final)
+    if not added:
+        print(f"troop gateway replacement lost row list={list_id} {x}|{y} troops={final}", flush=True)
+        return False, "replacement_add_failed"
+    new = _fresh(page, list_id, x=x, y=y)
+    new_id = new.get("slot_id")
+    if new_id is None:
+        return False, "replacement_readback_missing"
+    _local.replacement = (str(list_id), str(sid), int(new_id) if str(new_id).isdigit() else new_id)
+    print(
+        f"troop gateway replaced unsendable row list={list_id} {x}|{y} old_slot={sid} "
+        f"new_slot={new_id} deleted=1 added=1 troops={final}",
+        flush=True,
+    )
+    if original_active and not new.get("active"):
+        mapping = _local.replacement
+        opened = activate_slot(page, int(list_id), int(new_id) if str(new_id).isdigit() else new_id)
+        _local.replacement = mapping
+        if not opened:
+            return True, "replacement_added_inactive"
+    return True, "replaced"
+
+
+def _recover_edit(page, list_id, row, current, final, supply, list_name):
+    """Recover an edit whose saved value did not match, using verified UI operations."""
+    rx, ry = row.get("x"), row.get("y")
+    sid = current.get("slot_id") or row.get("slot_id")
+    notes = []
+    if not current.get("found") or sid is None:
+        return current, notes
+    try:
+        ok, why = _retry_edit_with_playwright(page, list_id, int(sid) if str(sid).isdigit() else sid, final)
+        notes.append(f"playwright_retry={ok}:{why}")
+    except Exception as exc:
+        notes.append(f"playwright_retry={type(exc).__name__}")
+    current = _fresh(page, list_id, x=rx, y=ry) if rx is not None else read_row(page, list_id, slot_id=sid)
+    if current.get("found") and ledger.clean(current.get("troops")) == final:
+        return current, notes
+    valid, _ = validate(ledger.clean(current.get("troops")), supply, list_name)
+    if current.get("found") and not valid:
+        try:
+            _local.original_active = bool(row.get("active"))
+            ok, why = _recreate_unsendable_row(page, list_id, current, final)
+            notes.append(f"recreate={ok}:{why}")
+        except Exception as exc:
+            notes.append(f"recreate={type(exc).__name__}")
+        finally:
+            _local.original_active = False
+        current = _fresh(page, list_id, x=rx, y=ry) if rx is not None else current
+    return current, notes
+
+
 def execute(
     page,
     list_id: int,
@@ -432,7 +582,20 @@ def execute(
         after = fresh
         actual = ledger.clean(fresh.get("troops")) if fresh.get("found") and fresh.get("troops") is not None else None
 
+    recovery_notes = []
+    if actual != final and operation == "edit" and after.get("found") and hasattr(page, "evaluate_handle"):
+        after, recovery_notes = _recover_edit(page, list_id, row, after, final, supply, list_name)
+        actual = ledger.clean(after.get("troops")) if after.get("found") and after.get("troops") is not None else None
+
     sid = after.get("slot_id") if after.get("slot_id") is not None else slot_id
+    if actual == final and recovery_notes:
+        new_sid = sid
+        extra = "; ".join(recovery_notes)
+        replaced_inactive = "replacement_added_inactive" in extra
+        _finish(wid, "verified", actual, extra, slot_id=new_sid)
+        if replaced_inactive:
+            return fail("troop_gateway:replacement_added_inactive")
+        return (True, "") if isinstance(result, tuple) else (True if isinstance(result, bool) else result)
     if actual == final and wrote:
         _finish(wid, "verified", actual, f"written={final}" if detail else "", slot_id=sid)
         return result
@@ -444,7 +607,7 @@ def execute(
         return (True, "") if isinstance(result, tuple) else (True if isinstance(result, bool) else result)
 
     status = "readback_mismatch" if wrote else "write_failed"
-    _finish(wid, status, actual, f"result={result}; expected={final}", slot_id=sid)
+    _finish(wid, status, actual, f"result={result}; expected={final}" + ("; " + "; ".join(recovery_notes) if recovery_notes else ""), slot_id=sid)
     print(
         f"troop gateway {status} list={list_id} {rx}|{ry} before={before} expected={final} after={actual}",
         flush=True,
@@ -452,6 +615,14 @@ def execute(
     if after:
         deactivate_if_needed(after)
     return fail(f"troop_gateway:{status}")
+
+
+def last_replacement(list_id, slot_id):
+    value = getattr(_local, "replacement", None)
+    _local.replacement = None
+    if value and value[0] == str(list_id) and value[1] == str(slot_id):
+        return value[2]
+    return None
 
 
 def activation_allowed(page, list_id, slot_id) -> bool:
@@ -470,6 +641,7 @@ def activation_allowed(page, list_id, slot_id) -> bool:
         print(f"troop gateway denied activation list={list_id} slot={slot_id}: {why}", flush=True)
         return False
     from travian.modules.manual_farm_optimizer import _edit_manual_slot_troops_ui
+    _local.replacement = None
     unit = next(iter(fixed))
     with write_reason(f"repair_before_activation:{why}"):
         changed, detail = _edit_manual_slot_troops_ui(

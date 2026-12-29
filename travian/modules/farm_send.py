@@ -833,7 +833,9 @@ def _send_round_due(page, lane: SendLane, *, notify=print, clock=time.time, rng=
                                 if row_key(_sl) in set(_sdone):
                                     continue
                                 _run = int(_sl.get("runningAttacks") or _sl.get("running") or 0)
-                                if _run <= 0:
+                                _last = float((state.get("row_sent") or {}).get(row_key(_sl)) or 0)
+                                # Older waves still travelling do not mean this row was offered a recent dispatch.
+                                if _run <= 0 or not _last or _sa_at - _last >= schedule.START_ALL_INTERVAL_SECONDS:
                                     _oasis_idle_refused += 1
                                 if _sfl.get("village_id") is not None:
                                     _bag = _refused_units.setdefault(str(_sfl["village_id"]), {"at": _sa_at, "units": []})

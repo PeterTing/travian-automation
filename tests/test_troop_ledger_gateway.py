@@ -107,6 +107,37 @@ class TroopLedgerGatewayTests(unittest.TestCase):
         close.assert_called_once()
         self.assertFalse(hasattr(self, "written"))
 
+    def test_mismatched_unsendable_edit_recovers_and_records_verified_result(self):
+        self.row["troops"] = {"t1": 8}
+        self.page.evaluate_handle = lambda *a, **k: None
+        calls = []
+
+        def recreate(page, list_id, current, final):
+            calls.append(dict(final))
+            self.row.update(troops=dict(final), slot_id="10", active=True)
+            return True, "replaced"
+
+        with patch.object(gateway, "_fresh", side_effect=lambda *a, **k: dict(self.row)), \
+             patch.object(gateway, "_retry_edit_with_playwright", return_value=(False, "unchanged")), \
+             patch.object(gateway, "_recreate_unsendable_row", side_effect=recreate):
+            self.row["troops"] = {"t1": 8}
+            result = self.execute({"t4": 4}, lambda troops: (True, ""))
+        self.assertEqual(result, (True, ""))
+        self.assertEqual(calls, [{"t4": 4}])
+        rec = self.records()[-1]
+        self.assertEqual(rec["status"], "verified")
+        self.assertEqual(rec["slot_id"], "10")
+        self.assertEqual(rec["after_json"], '{"t4": 4}')
+
+    def test_recreation_never_deletes_row_with_inflight_troops(self):
+        current = dict(self.row, troops={"t1": 8}, running=2)
+        with patch.object(gateway, "_fresh", return_value=current), \
+             patch("travian.modules.farm_disposition._delete") as delete:
+            ok, why = gateway._recreate_unsendable_row(self.page, 2168, current, {"t4": 4})
+        self.assertFalse(ok)
+        self.assertEqual(why, "replacement_waits_for_inflight")
+        delete.assert_not_called()
+
     def test_village_allocation_reserves_unused_t1_and_trims_far_rows(self):
         lists = [
             {"id": 483, "name": "oasis-1", "village_id": 17314},
