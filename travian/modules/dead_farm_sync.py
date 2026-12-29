@@ -238,7 +238,10 @@ def build_tiered_sync_plan(
             continue
 
         # 2. Unprofitable -> delete from managed lists (history kept in SQLite)
-        if vid in unprofitable_set or state == STATE_PAUSED_UNPROFITABLE:
+        # A stale paused_unprofitable stamp must not block a target the planner allocated
+        # this cycle. Live 99|93 Natars stayed absent with lootable 9597 because the old
+        # stamp won over the current probe/tier allocation.
+        if (vid in unprofitable_set or state == STATE_PAUSED_UNPROFITABLE) and vid not in alloc_by_vid and vid not in probe_by_vid:
             if delete_ineligible:
                 if cur_list:
                     actions.append(TieredSlotAction(
