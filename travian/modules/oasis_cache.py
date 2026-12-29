@@ -315,6 +315,14 @@ class OasisCache:
             self._failed_batches = 0 if saved else self._failed_batches + 1
             self._save(saved)
 
+    def peek(self, x: int, y: int) -> dict | None:
+        if not self.enabled:
+            return None
+        xy = (int(x), int(y))
+        if self._invalid_reason(xy) is not None:
+            return None
+        return copy.deepcopy(self.entries[xy]["data"])
+
     def read(self, page, x: int, y: int) -> dict:
         if not self.enabled:
             return self.fallback(page, x, y)

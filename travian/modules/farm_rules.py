@@ -1657,6 +1657,38 @@ def substitute_fits(
     return all(value <= int(total.get(key, 0) or 0) * (1.0 - REOPEN_HEADROOM) for key, value in need.items())
 
 
+def alternative_oasis_troops(slot: dict, tribe, oasis_rows: list, budget: dict) -> list[dict]:
+    """Equivalent single-cavalry waves using units already sent by this village's oases."""
+    troops = {str(u): int(v or 0) for u, v in (slot.get("troops") or {}).items() if int(v or 0) > 0}
+    if not troops or tribe not in CAVALRY:
+        return []
+    cavalry = CAVALRY[tribe]
+    if any(u not in cavalry for u in troops):
+        return []
+    from travian.modules.dead_farm_combat import get_unit_stats
+
+    def stats(u):
+        return get_unit_stats(int(tribe), u) or {}
+
+    attack = sum(float(stats(u).get("attack") or 0) * n for u, n in troops.items())
+    carry = sum(float(stats(u).get("carry") or 0) * n for u, n in troops.items())
+    used = {str(u) for other in oasis_rows for u, n in (other.get("troops") or {}).items()
+            if int(n or 0) > 0 and str(u) in cavalry}
+    options = []
+    for u in cavalry:
+        if u not in used or (len(troops) == 1 and u in troops):
+            continue
+        a = float(stats(u).get("attack") or 0)
+        c = float(stats(u).get("carry") or 0)
+        if a <= 0 or c <= 0 or int(budget.get(u, 0) or 0) <= 0:
+            continue
+        size = max(1, math.ceil(attack / a), math.ceil(carry / c))
+        if size <= int(budget.get(u, 0) or 0):
+            options.append((int(budget[u]), u, {u: size}))
+    options.sort(key=lambda item: (-item[0], item[1]))
+    return [item[2] for item in options]
+
+
 def plan_village(
     rows: list,
     tribe,
@@ -1673,13 +1705,17 @@ def plan_village(
     total_owned: dict | None = None,
     non_oasis_reserved: dict | None = None,
     require_total_owned: bool = False,
+    priority_open: set[str] | None = None,
+    alternative_troops: dict | None = None,
 ) -> dict:
     """Which oasis rows of one village fit the troops.
 
     rows: open rows and candidate rows in list order, then row order. Owned troops
     are estimated as home + the waves of every open row that are on the road.
-    Rows are added in order until one does not fit; that row and every row after it
-    are over the limit and all of them close at once. Candidate rows need a 1.5% margin
+    Existing open rows are considered first. Remaining candidates are then considered
+    in order; a candidate that does not fit is skipped without excluding later ones.
+    priority_open rows (verified safe) get capacity before rows that need clearing.
+    Candidate rows need a small margin
     so a row is not opened and closed again on small changes; open_limit=0 opens none.
     There is no per-round cap: every off row that fits the troops with the margin opens (open_limit=None).
     """
@@ -1731,25 +1767,76 @@ def plan_village(
         over = True
         close.append(slot)
 
-    # Only remaining capacity opens more rows, nearest first.
+    # Only remaining capacity opens more rows. Each unit has its own budget, so one
+    # unsuitable candidate must not prevent a later candidate using spare units.
+    rewrites: dict[str, dict] = {}
+    alternatives = alternative_troops or {}
+
+    def fits(trial):
+        return all(value <= oasis_budget.get(key, 0) * (1.0 - REOPEN_HEADROOM) for key, value in trial.items())
+
     if not close:
-        for slot, plan in plans:
-            if slot.get("active"):
-                continue
+        candidates = [(slot, plan) for slot, plan in plans if not slot.get("active")]
+        if priority_open:
+            candidates.sort(key=lambda item: 0 if row_key(item[0]) in priority_open else 1)
+
+        def try_open(slot, plan):
+            nonlocal used
+            trial = steady_troop_need(kept_plans + [(slot, plan)], gap=gap)
+            if not fits(trial):
+                return False
+            used = trial
+            kept_plans.append((slot, plan))
+            keep.append(slot)
+            opened.append(slot)
+            return True
+
+        deferred = []
+        safe_deferred = []
+
+        def apply_alternatives(items):
+            # Safe rows whose configured units are exhausted may use another cavalry
+            # unit that this village already uses for oases. The caller persists the
+            # proposed troops through the write gateway before opening the row.
+            remaining = []
+            for slot, plan in items:
+                k = row_key(slot)
+                changed = False
+                if open_limit is None or len(opened) < open_limit:
+                    options = alternatives.get(k) or []
+                    for troops in options:
+                        alt = row_plan_need(dict(slot, troops=troops), tribe, gap, world_speed, artifact, ts_level)
+                        if alt is not None and try_open(slot, alt):
+                            rewrites[k] = dict(troops)
+                            changed = True
+                            break
+                if not changed:
+                    remaining.append((slot, plan))
+            return remaining
+
+        safe_done = False
+        for index, (slot, plan) in enumerate(candidates):
+            is_safe = bool(priority_open and row_key(slot) in priority_open)
+            if not is_safe and not safe_done:
+                safe_done = True
+                deferred.extend(apply_alternatives(safe_deferred))
+                safe_deferred = []
             if open_limit is not None and len(opened) >= open_limit:
                 break
-            trial = steady_troop_need(kept_plans + [(slot, plan)], gap=gap)
-            if all(value <= oasis_budget.get(key, 0) * (1.0 - REOPEN_HEADROOM) for key, value in trial.items()):
-                used = trial
-                kept_plans.append((slot, plan))
-                keep.append(slot)
-                opened.append(slot)
+            if try_open(slot, plan):
                 continue
             alone = steady_troop_need([(slot, plan)], gap=gap)
-            if not all(value <= oasis_budget.get(key, 0) * (1.0 - REOPEN_HEADROOM) for key, value in alone.items()):
+            if not fits(alone):
                 skipped_unsendable.append(slot)
-                continue
-            break
+            if is_safe:
+                safe_deferred.append((slot, plan))
+            else:
+                deferred.append((slot, plan))
+        if not safe_done:
+            deferred.extend(apply_alternatives(safe_deferred))
+        for k in rewrites:
+            skipped_unsendable = [slot for slot in skipped_unsendable if row_key(slot) != k]
+
     keep.sort(key=lambda slot: rows.index(slot))
     last = keep[-1] if keep else None
     return {
@@ -1761,6 +1848,7 @@ def plan_village(
         "oasis_budget": oasis_budget,
         "used": used,
         "skipped_unsendable": skipped_unsendable,
+        "rewrites": rewrites,
         "last": None if last is None else {"list_id": last["list_id"], "order": last.get("order")},
     }
 
