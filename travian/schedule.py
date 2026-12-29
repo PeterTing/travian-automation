@@ -36,6 +36,10 @@ def enqueue_due(tasks, inflight, now: float | None = None) -> None:
         task["inflight"] = key
         tasks.put(task)
         print(f"queued {module.name}", flush=True)
+        if module.name == "dead_farm":
+            consume = getattr(module, "consume_trigger", None)
+            if callable(consume):
+                consume()
     for chat_id in config["allow_chat_ids"]:
         chat_id = str(chat_id)
         for module in NOTIFICATIONS.values():

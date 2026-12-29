@@ -48,9 +48,31 @@ def is_enabled(config: dict) -> bool:
     return bool(get_param(config, "dead_farm.enabled"))
 
 
+TRIGGER_PATH = Path(__file__).resolve().parents[2] / "data" / "trigger_dead_farm"
+
+
+def trigger_requested() -> bool:
+    """External trigger file. bot_config is cached in memory, so editing clocks there is ignored."""
+    try:
+        return TRIGGER_PATH.is_file()
+    except OSError:
+        return False
+
+
+def consume_trigger() -> None:
+    try:
+        TRIGGER_PATH.unlink()
+    except FileNotFoundError:
+        return
+    except OSError as error:
+        print(f"dead_farm: trigger file not removed: {error}", flush=True)
+
+
 def run(config: dict, now: float) -> dict | None:
     if not is_enabled(config):
         return None
+    if trigger_requested():
+        return {"function": "dead_farm", "params": {"action": "cycle"}}
     if now < float(config.get("clocks", {}).get("dead_farm") or 0):
         return None
     return {"function": "dead_farm", "params": {"action": "cycle"}}
