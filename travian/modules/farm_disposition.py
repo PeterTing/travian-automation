@@ -120,6 +120,14 @@ def running_attacks(slot: dict) -> bool:
                 return True
         except (TypeError, ValueError):
             pass
+    # A known zero in-flight count means the waves have landed. is_running can stay true
+    # after the count drops to 0 and previously left duplicate rows undeleted.
+    if slot.get("running") is not None:
+        try:
+            if int(slot.get("running") or 0) <= 0:
+                return False
+        except (TypeError, ValueError):
+            pass
     return bool(slot.get("is_running"))
 
 
@@ -1140,6 +1148,12 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
                     summary["errors"].append(f"deactivate:{_label(d)}")
                 continue
             if running_attacks(sl):
+                if d.get("reason") == "duplicate_pending_delete":
+                    print(
+                        f"farm disposition skip delete {_label(d)} reason=duplicate_pending_delete "
+                        f"running={sl.get('running')} is_running={sl.get('is_running')} running_known={sl.get('running_known')}",
+                        flush=True,
+                    )
                 continue
             if _delete(page, d["list_id"], d["slot_id"]):
                 summary["deleted"].append(f"{_label(d)} ({d['reason']})")

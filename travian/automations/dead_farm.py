@@ -2891,6 +2891,51 @@ def run_dead_farm_cycle(
     except Exception as _ms_exc:
         print(f"dead_farm: manual sword enrollment skipped {type(_ms_exc).__name__}: {_ms_exc}", flush=True)
 
+    # Peter 2026-12-29: 88|-74 (kemerova capital) has no defense scout. Queue one so wall/palace
+    # can be checked before any demolition. Do not treat this as a raid allocation.
+    try:
+        from travian.modules.dead_farm_scout import STATE_SCOUT_DEF_QUEUED as _KEM_DEF_Q
+        from travian.modules.dead_farm_map import DeadFarmCandidate as _ManualCand
+        _kem = db.get_target(server, 7341)
+        _kem_scouted = False
+        if _kem is not None and any(_kem.get(k) is not None for k in ("wall_level", "residence_level", "palace_level")):
+            _kem_scouted = True
+        if not _kem_scouted:
+            if _kem is None:
+                _snap_k = None
+                with db._connect() as _kc:
+                    _snap_k = _kc.execute(
+                        "SELECT village_id, x, y, tribe_id, village_name, player_id, player_name, alliance_id, alliance_name, population "
+                        "FROM village_snapshots WHERE village_id = 7341 ORDER BY snapshot_date DESC LIMIT 1"
+                    ).fetchone()
+                if _snap_k is not None:
+                    _cand_k = _ManualCand(
+                        village_id=7341,
+                        x=int(_snap_k["x"]),
+                        y=int(_snap_k["y"]),
+                        tribe_id=int(_snap_k["tribe_id"] or 1),
+                        village_name=str(_snap_k["village_name"] or ""),
+                        player_id=int(_snap_k["player_id"]) if _snap_k["player_id"] is not None else None,
+                        player_name=str(_snap_k["player_name"] or ""),
+                        alliance_id=int(_snap_k["alliance_id"]) if _snap_k["alliance_id"] is not None else None,
+                        alliance_name=str(_snap_k["alliance_name"] or ""),
+                        population=int(_snap_k["population"] or 0),
+                        inactive_days=0,
+                        distance=0.0,
+                    )
+                    db.upsert_candidate(server, _cand_k, pending_list_name="manual:dead", now=ts)
+            db.update_target(
+                server,
+                7341,
+                state=_KEM_DEF_Q,
+                fail_reason="",
+                next_scout_after=None,
+                updated_at=ts,
+            )
+            print("dead_farm: queued defense scout for 88|-74 (kemerova capital)", flush=True)
+    except Exception as _kem_exc:
+        print(f"dead_farm: 88|-74 defense scout queue skipped {type(_kem_exc).__name__}: {_kem_exc}", flush=True)
+
     # Peter 2026-12-23: observation lists are scouted periodically (defense + resources) through the
     # same scout queue; the decision after the reports is made here too. Observation rows are still
     # never raided by the observation list.
@@ -4707,7 +4752,7 @@ def run_dead_farm_cycle(
                 if _fl.get("id") is None or _fl.get("village_id") is None:
                     continue
                 _lrows = _m_rows_by_lid.get(int(_fl["id"]), [])
-                if _m_is_opt2(_fl, _lrows) and any(not r.get("active") for r in _lrows):
+                if _m_is_opt2(_fl, _lrows):
                     _svid = int(_fl["village_id"])
                     if _svid not in m_surplus_budgets:
                         _extra_vids.add(_svid)
@@ -4883,6 +4928,86 @@ def run_dead_farm_cycle(
             except Exception as _rl_exc:
                 if _rl_try == 1:
                     print(f"dead_farm: post-safety reload skipped {type(_rl_exc).__name__}: {_rl_exc}", flush=True)
+
+    # Scouted lootable targets that the allocator never placed stay absent forever, because
+    # sync only considers allocated or already-listed targets. Add those absent eligible
+    # targets to the nearest raid village probe list before UI sync.
+    try:
+        from travian.modules.dead_farm_map import toroidal_distance as _abs_dist
+        from travian.modules.dead_farm_sync import TieredSlotAction as _AbsAct, TieredSyncPlan as _AbsPlan
+        from travian.modules.farm_disposition import _lootable_of as _abs_loot
+        _present = set(all_existing_coords or set())
+        _allocated = set()
+        for _vp in per_village_plans.values():
+            for _o in list(_vp.probe_allocations) + list(_vp.tiered_allocations):
+                _allocated.add(int(_o.target_village_id))
+        _raiders = [v for v in villages_list if int(v.village_id) in per_village_plans]
+        _added_absent = []
+        for _t in all_targets:
+            _tvid = int(_t["village_id"])
+            _xy = (int(_t["x"]), int(_t["y"]))
+            if _xy in _present or _tvid in _allocated:
+                continue
+            if str(_t.get("state") or "") != "scouted_ready":
+                continue
+            if _t.get("has_defenders") not in (0, False):
+                continue
+            if _abs_loot(_t) <= 0:
+                continue
+            _an = str(_t.get("alliance_name") or "").strip().upper()
+            if _an == "ASI":
+                continue
+            if _tvid in excluded_vids or _xy in player_locked_coords:
+                continue
+            _nat = int(_t.get("tribe_id") or 0) == 5 or str(_t.get("player_name") or "").lower() == "natars"
+            if not _nat and int(_t.get("inactive_days") or 0) < int(inactive_days):
+                continue
+            if int(_t.get("population") or 0) < int(min_pop):
+                continue
+            _best = None
+            for _v in _raiders:
+                _d = _abs_dist(_v.x, _v.y, _xy[0], _xy[1], map_radius=map_radius)
+                if _d > float(max_distance):
+                    continue
+                if _best is None or _d < _best[0]:
+                    _best = (_d, _v)
+            if _best is None:
+                continue
+            _src = _best[1]
+            _unit = None
+            _avail = _src.available_troops or {}
+            for _u, _c in sorted(_avail.items(), key=lambda kv: -int(kv[1] or 0)):
+                if int(_c or 0) > 0 and str(_u) in ("t1", "t2", "t3", "t4", "t5", "t6"):
+                    _unit = str(_u)
+                    break
+            if _unit is None:
+                _unit = "t1"
+            _vid = int(_src.village_id)
+            _plan = sync_plans.get(_vid)
+            if _plan is None:
+                continue
+            _act = _AbsAct(
+                action="add",
+                village_id=_tvid,
+                x=_xy[0],
+                y=_xy[1],
+                from_list=None,
+                to_list=probe_list_name,
+                unit=_unit,
+                troops=2,
+                active=True,
+                efficiency_ratio=None,
+                reason="absent_lootable_add",
+            )
+            sync_plans[_vid] = _AbsPlan(
+                lists_to_create=list(_plan.lists_to_create),
+                actions=[_act] + list(_plan.actions),
+            )
+            _added_absent.append(f"{_xy[0]}|{_xy[1]}->{_src.name}")
+        if _added_absent:
+            print(f"dead_farm: absent lootable adds planned={_added_absent}", flush=True)
+    except Exception as _abs_exc:
+        print(f"dead_farm: absent lootable add planning skipped {type(_abs_exc).__name__}: {_abs_exc}", flush=True)
 
     # 4. Apply tiered sync plans to bot-managed auto-dead-* lists (never touches non-auto-dead-* lists).
     # Pass 4a: execute all deactivate actions across all villages FIRST so moved/duplicate rows
@@ -5490,8 +5615,6 @@ def run_dead_farm_cycle(
                             and int(_t.get("residence_level") or 0) <= 0
                             and int(_t.get("palace_level") or 0) <= 0
                             and int(_t.get("command_center_level") or 0) <= 0
-                            and str(_t.get("farm_list_name") or "").strip().lower()
-                            in ("auto-dead-waiting", "waiting", "觀察")
                         )
                     ),
                     _defense_scout_at=_cata_def_scout_at.get(int(_t["village_id"])),

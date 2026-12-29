@@ -23,6 +23,7 @@ from typing import Any
 
 from travian.modules.dead_farm_combat import (
     get_unit_stats,
+    is_raiding_unit,
     min_troops_for_unit,
     solve_min_zero_loss_troops,
 )
@@ -1517,12 +1518,91 @@ def build_manual_optimization_plan(
         saved = a.from_troops - a.to_troops
         return (6 if saved > 0 else 7, -saved, a.list_id, f"{a.x}|{a.y}")
 
-    # 21-2C (#2168) 88|-74 is waiting for Peter's troop decision (t6 434 -> 490 -> 506).
-    # manual_opt is the only writer of this manual list; hold every action on that row.
-    actions = [
-        a for a in actions
-        if not (int(a.village_id) == 7739 and int(a.x) == 88 and int(a.y) == -74)
-    ]
+    # Peter 2026-12-29: a row must never be set above what the source village can send.
+    # Cap is home troops after oasis reserve (village_surplus_budgets). Once wall and
+    # residence are gone, size by carry/loot, still capped by affordable troops.
+    # 88|-74 on 21-2C was raised 434 -> 490 -> 506 while only ~16 t6 were home.
+    if village_surplus_budgets:
+        planned = {
+            (int(a.list_id), str(a.slot_id)): a
+            for a in actions
+            if a.action == "update_troops"
+        }
+        drop_keys = set()
+        extra = []
+        for fl in farm_lists or []:
+            if fl.get("id") is None or fl.get("village_id") is None:
+                continue
+            lid = int(fl["id"])
+            if lid not in opt_lids:
+                continue
+            svid = int(fl["village_id"])
+            budget = village_surplus_budgets.get(svid)
+            if not isinstance(budget, dict):
+                continue
+            tribe = int((village_tribes or {}).get(svid) or 0)
+            for sl in rows_by_lid.get(lid, []):
+                if not sl.get("active") or sl.get("slot_id") is None or sl.get("x") is None:
+                    continue
+                umap, _, _ = _raiding_units_map(sl.get("troops") or {})
+                if not umap:
+                    continue
+                key = (lid, str(sl["slot_id"]))
+                prev = planned.get(key)
+                if prev is not None and prev.to_troops_map:
+                    umap = {str(u): int(c) for u, c in prev.to_troops_map.items() if int(c or 0) > 0}
+                elif prev is not None and prev.unit and "," not in str(prev.unit):
+                    umap = {str(prev.unit): int(prev.to_troops)}
+                over = False
+                for u, cnt in umap.items():
+                    afford = int(budget.get(u, 0) or 0)
+                    if afford > 0 and int(cnt) > afford:
+                        over = True
+                if not over:
+                    continue
+                # Prefer the affordable raiding unit that can carry the most.
+                best_u = None
+                best_carry = -1
+                best_n = 0
+                for u, afford in budget.items():
+                    afford_n = int(afford or 0)
+                    if afford_n <= 0:
+                        continue
+                    st = get_unit_stats(tribe, str(u)) if tribe else None
+                    if not st or not is_raiding_unit(tribe, str(u)):
+                        continue
+                    carry = int(st.get("carry") or 0) * afford_n
+                    if carry > best_carry:
+                        best_carry = carry
+                        best_u = str(u)
+                        best_n = afford_n
+                if not best_u or best_n <= 0:
+                    continue
+                cur_total = sum(int(v or 0) for v in umap.values())
+                if prev is not None:
+                    drop_keys.add(key)
+                extra.append(ManualSlotAction(
+                    action="update_troops",
+                    list_id=lid,
+                    list_name=str(fl.get("name") or "").strip(),
+                    village_id=svid,
+                    slot_id=sl["slot_id"],
+                    x=int(sl["x"]),
+                    y=int(sl["y"]),
+                    unit=best_u,
+                    from_troops=cur_total,
+                    to_troops=best_n,
+                    reason="cap_to_affordable",
+                    detail=f"cur={umap} affordable={best_u}{best_n} budget={budget}",
+                    from_troops_map=dict(umap),
+                    to_troops_map={best_u: best_n},
+                ))
+        if drop_keys:
+            actions = [
+                a for a in actions
+                if not (a.action == "update_troops" and (int(a.list_id), str(a.slot_id)) in drop_keys)
+            ]
+        actions.extend(extra)
     actions.sort(key=_act_priority)
     return ManualOptimizationPlan(
         lists_inspected=len(opt_lists),

@@ -883,16 +883,28 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
 
     farm.open_farm_lists(page, fresh=True)
     all_farm_lists = farm.list_farm_lists(page)
+    if isinstance(all_farm_lists, str):
+        try:
+            import json as _json
+            all_farm_lists = _json.loads(all_farm_lists)
+        except Exception:
+            all_farm_lists = []
+    if not isinstance(all_farm_lists, list):
+        all_farm_lists = []
     lists = {
         str(item["id"]): item
         for item in all_farm_lists
-        if not is_standby_farm_list(item.get("name"))
+        if isinstance(item, dict) and item.get("id") is not None and not is_standby_farm_list(item.get("name"))
     }
     slots = red_sword_slots(page)
     all_slots = list(slots)
     slots = farm.fill_missing_rows(page, list(lists.values()), slots)
     rows_by_list: dict[str, list] = {}
-    for slot in slots:
+    if isinstance(slots, str):
+        slots = []
+    for slot in slots or []:
+        if not isinstance(slot, dict):
+            continue
         lid = str(slot.get("list_id"))
         if lid in lists:
             rows_by_list.setdefault(lid, []).append(slot)
@@ -949,9 +961,11 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         for _sl in _rows or ():
             if not _sl.get("active"):
                 continue
+            _lr = _sl.get("last_raid")
+            _lr_color = _lr.get("color") if isinstance(_lr, dict) else None
             _col = str(
                 _sl.get("last_raid_color")
-                or (_sl.get("last_raid") or {}).get("color")
+                or _lr_color
                 or _sl.get("sword_color")
                 or ""
             ).strip().lower()
@@ -1453,7 +1467,9 @@ def send_loop(stopped, lane: SendLane = LANE, notify=print) -> None:
                         print("send lane redirected to login, logging in again", flush=True)
                         login(page)
                         return
+                    import traceback
                     print(f"send lane round failed: {type(error).__name__}: {str(error)[:200]}", flush=True)
+                    print("send lane traceback: " + " | ".join(traceback.format_exc().strip().splitlines()[-8:]), flush=True)
                     report(f"【執行錯誤】\n- 送單這一輪失敗：{type(error).__name__}", type(error).__name__)
 
                 drive(
