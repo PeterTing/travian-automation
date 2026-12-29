@@ -2811,13 +2811,15 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
 
         # Invalid active rows first, plus rows previously closed because their troops were unavailable.
         invalid = []
+        pending_repairs = troop_ledger.pending_repair_rows()
         for sl in slots:
             lid = str(sl.get("list_id"))
             fl = info.get(lid) or {}
-            retry_closed = (
-                not sl.get("active")
-                and isinstance((state.get("closed") or {}).get(row_key(sl)), dict)
-                and state["closed"][row_key(sl)].get("reason") == "troops_unavailable"
+            closed_info = (state.get("closed") or {}).get(row_key(sl))
+            closed_reason = closed_info.get("reason") if isinstance(closed_info, dict) else None
+            retry_closed = not sl.get("active") and (
+                closed_reason == "troops_unavailable"
+                or (closed_reason is None and row_key(sl) in pending_repairs)
             )
             if (not sl.get("active") and not retry_closed) or lid in disabled or fl.get("village_id") is None:
                 continue
@@ -2865,6 +2867,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 if close_row(fl, sl, "troops_unavailable", None):
                     sl["active"] = False
                     closed += 1
+                    _save_rules(state)
 
         ledgers = build()
         troop_ledger.save_allocations(ledgers)

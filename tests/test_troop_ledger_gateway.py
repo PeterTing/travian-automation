@@ -138,6 +138,17 @@ class TroopLedgerGatewayTests(unittest.TestCase):
         self.assertEqual(why, "replacement_waits_for_inflight")
         delete.assert_not_called()
 
+    def test_failed_repair_remains_retryable_from_audit_after_restart(self):
+        self.row["troops"] = {"t1": 8}
+        with gateway.write_reason("repair_unsendable_row"), \
+             patch.object(gateway, "_fresh", side_effect=lambda *a, **k: dict(self.row)), \
+             patch("travian.modules.farm_list.deactivate_slot", return_value="closed"):
+            self.execute({"t4": 4}, lambda troops: (True, ""))
+        self.assertEqual(ledger.pending_repair_rows(), {"2168:88:-74"})
+        with gateway.write_reason("repair_unsendable_row"):
+            self.execute({"t4": 4}, self.save)
+        self.assertEqual(ledger.pending_repair_rows(), set())
+
     def test_village_allocation_reserves_unused_t1_and_trims_far_rows(self):
         lists = [
             {"id": 483, "name": "oasis-1", "village_id": 17314},

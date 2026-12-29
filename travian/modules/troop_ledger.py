@@ -505,3 +505,24 @@ def save_allocations(ledgers: dict[int, VillageLedger]) -> None:
                    updated_at=excluded.updated_at""",
                 (int(vid), json.dumps(led.summary()), now),
             )
+
+
+def pending_repair_rows() -> set[str]:
+    """Rows whose latest audited write was a failed repair; survives planner restarts."""
+    out: set[str] = set()
+    seen: set[str] = set()
+    with connect() as c:
+        rows = c.execute(
+            """SELECT list_id,x,y,reason,status FROM troop_writes
+               WHERE x IS NOT NULL AND y IS NOT NULL ORDER BY id DESC"""
+        ).fetchall()
+    for r in rows:
+        key = f"{r['list_id']}:{r['x']}:{r['y']}"
+        if key in seen:
+            continue
+        seen.add(key)
+        if r["reason"] == "repair_unsendable_row" and r["status"] in (
+            "readback_mismatch", "write_failed", "rejected", "error", "pending"
+        ):
+            out.add(key)
+    return out
