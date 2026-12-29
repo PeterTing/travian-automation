@@ -1556,7 +1556,10 @@ def build_manual_optimization_plan(
                 over = False
                 for u, cnt in umap.items():
                     afford = int(budget.get(u, 0) or 0)
-                    if afford > 0 and int(cnt) > afford:
+                    # A zero affordable count means this unit cannot be sent.
+                    # Requiring afford > 0 left rows such as 88|-74 t6=506 unchanged
+                    # when that unit's surplus was 0 or the budget omitted it.
+                    if int(cnt) > afford:
                         over = True
                 if not over:
                     continue
@@ -1740,14 +1743,16 @@ def apply_manual_optimization_plan(
     # Run safety deactivates/deletes/activates and full-bag upsizes before routine downsizings,
     # grouping same-list edits together to avoid redundant list expand/scroll thrashing.
     def _act_prio(a: ManualSlotAction) -> tuple[int, int]:
-        if a.action in ("deactivate", "delete"):
+        if a.action == "update_troops" and a.reason == "cap_to_affordable":
             p = 0
-        elif a.action == "activate":
+        elif a.action in ("deactivate", "delete"):
             p = 1
-        elif a.action == "update_troops" and str(a.reason or "").startswith("upsize_"):
+        elif a.action == "activate":
             p = 2
-        else:
+        elif a.action == "update_troops" and str(a.reason or "").startswith("upsize_"):
             p = 3
+        else:
+            p = 4
         return (p, int(a.list_id))
 
     for act in sorted(plan.actions, key=_act_prio):

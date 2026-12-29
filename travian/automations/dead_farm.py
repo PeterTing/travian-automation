@@ -3188,6 +3188,14 @@ def run_dead_farm_cycle(
         if str(t.get("state") or "") == "scout_res_queued"
         and t.get("has_defenders") == 0
     }
+    # Targets already on a farm list are normally excluded from scouting. A queued
+    # defense/resource scout is different: listed rows such as 88|-74 and stale-wall
+    # targets requeued by catapult still need that intel before demolition.
+    queued_intel_coords = {
+        (int(t["x"]), int(t["y"]))
+        for t in db.list_targets(server)
+        if str(t.get("state") or "") in ("scout_def_queued", "scout_res_queued")
+    }
     scout_actions = plan_next_scouts(
         db,
         server,
@@ -3200,6 +3208,7 @@ def run_dead_farm_cycle(
             - waiting_coords
             - demolished_wall_res_coords
             - res_queued_coords
+            - queued_intel_coords
         ),
         excluded_alliances=excl_alliances,
         excluded_players=excl_players,
@@ -4847,6 +4856,16 @@ def run_dead_farm_cycle(
                 catapult_completed_at_by_vid=m_cata_done,
                 sword_reopen_holds=((config.get("automations") or {}).get("farm_list") or {}).get("rules") or {},
                 map_radius=map_radius,
+            )
+            _cap_acts = [
+                f"{a.x}|{a.y}:{a.unit}{a.from_troops}->{a.to_troops}"
+                for a in m_plan.actions
+                if a.reason == "cap_to_affordable"
+            ]
+            print(
+                f"dead_farm: manual_opt cap_to_affordable planned={_cap_acts} "
+                f"budget_7739={m_surplus_budgets.get(7739)}",
+                flush=True,
             )
             m_max_acts = int(get_param(config, "dead_farm.manual_max_actions_per_cycle") or 150)
             from travian.modules.farm_list_ui import format_ui_timing as _fmt_ui_t, reset_ui_timing as _rst_ui_t
