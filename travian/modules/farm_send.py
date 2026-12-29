@@ -818,7 +818,7 @@ def sync_start_all_holds(
     send_blocked: set[str],
     disabled_lids: set[str],
     surplus_held: set[str],
-    limit: int = 30,
+    limit: int = 220,
 ) -> dict:
     """Make "active" mean "should be sent" so Start All can be pressed.
 
