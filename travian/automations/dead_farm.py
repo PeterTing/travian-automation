@@ -4946,8 +4946,10 @@ def run_dead_farm_cycle(
         for _t in all_targets:
             _tvid = int(_t["village_id"])
             _xy = (int(_t["x"]), int(_t["y"]))
-            if _xy in _present or _tvid in _allocated:
+            if _xy in _present:
                 continue
+            # Allocated-but-absent targets still need an add: surplus rebalance can count
+            # them while the UI never writes the row.
             if str(_t.get("state") or "") != "scouted_ready":
                 continue
             if _t.get("has_defenders") not in (0, False):
