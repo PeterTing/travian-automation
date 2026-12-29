@@ -939,10 +939,24 @@ def _add_slot_to_managed_list_ui(
     unit_inp = dlg.locator(f'input[name="{unit_key}"]')
     if unit_inp.count() > 0:
         _set_input(unit_inp.first, str(max(1, int(troops or 1))))
+    _diag = None
+    try:
+        from travian.automations.add_target_diag import AddTargetDiag
+
+        _diag = AddTargetDiag(page, int(list_id), list_name, x=int(x), y=int(y), unit=unit, troops=troops, active=active)
+        _diag.attach()
+        _diag.capture_before_save()
+    except Exception:
+        _diag = None
     if not _click_locator(save_btn.first):
+        if _diag is not None:
+            _diag.capture_pre_reload()
+            _diag.emit("save_click_failed")
         page.keyboard.press("Escape")
         return False
     wait_dialogs_closed(page, max_polls=20, step_ms=60)
+    if _diag is not None:
+        _diag.capture_after_save()
     if not active:
         try:
             from travian.modules.farm_list import (
@@ -961,7 +975,11 @@ def _add_slot_to_managed_list_ui(
                 if poll_i < 7:
                     page.wait_for_timeout(80)
             if new_sid is not None and deactivate_slot(page, int(list_id), new_sid):
+                if _diag is not None:
+                    _diag.detach()
                 return True
+            if _diag is not None:
+                _diag.capture_pre_reload()
             open_farm_lists(page, fresh=True)
             fls = [f for f in list_farm_lists(page) if int(f.get("id") or 0) == int(list_id)]
             cur_slots = fill_missing_rows(page, fls, red_sword_slots(page))
@@ -995,6 +1013,9 @@ def _add_slot_to_managed_list_ui(
             try:
                 from travian.modules.farm_list import fill_missing_rows, list_farm_lists, open_farm_lists
                 from travian.modules.patrol import red_sword_slots
+                if _diag is not None:
+                    # Phase 0: capture the game's modal/error text BEFORE the reload wipes it.
+                    _diag.capture_pre_reload()
                 open_farm_lists(page, fresh=True)
                 fls = [f for f in list_farm_lists(page) if int(f.get("id") or 0) == int(list_id)]
                 cur_slots = fill_missing_rows(page, fls, red_sword_slots(page))
@@ -1018,10 +1039,17 @@ def _add_slot_to_managed_list_ui(
             except Exception:
                 detail = ""
             print(f"dead_farm: add not present after save {list_name} {x}|{y} dialog={detail!r}", flush=True)
+            if _diag is not None:
+                _diag.emit("not_present_after_save")
             return False
     except Exception as exc:
         print(f"dead_farm: add verify failed {list_name} {x}|{y}: {type(exc).__name__}: {exc}", flush=True)
+        if _diag is not None:
+            _diag.capture_pre_reload()
+            _diag.emit("verify_exception")
         return False
+    if _diag is not None:
+        _diag.detach()
     return True
 
 
