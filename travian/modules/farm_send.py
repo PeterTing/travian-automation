@@ -836,11 +836,30 @@ def sync_start_all_holds(
     def _toggle(slot, lid, turn_on: bool) -> bool:
         sid = slot.get("slot_id")
         if sid is None or not str(lid).isdigit():
+            print(f"send start_all hold toggle failed {lid} {slot.get('x')}|{slot.get('y')} slot=missing", flush=True)
             return False
-        try:
+        def _once() -> bool:
             if turn_on:
                 return bool(farm.activate_slot(page, int(lid), sid))
             return bool(farm.deactivate_slot(page, int(lid), sid))
+        try:
+            if _once():
+                return True
+            # Long lists virtualize rows; bring the slot into the DOM and retry once.
+            try:
+                from travian.modules.farm_list_ui import scroll_slot_into_dom
+                scroll_slot_into_dom(page, int(lid), sid)
+            except Exception:
+                pass
+            if _once():
+                return True
+            why = getattr(farm, "LAST_CLOSE_FAIL", "") or "unknown"
+            print(
+                f"send start_all hold toggle failed {lid} {slot.get('x')}|{slot.get('y')} "
+                f"slot={sid} on={turn_on} why={why}",
+                flush=True,
+            )
+            return False
         except Exception as exc:
             print(f"send start_all hold toggle failed {lid} {slot.get('x')}|{slot.get('y')} {type(exc).__name__}", flush=True)
             return False
