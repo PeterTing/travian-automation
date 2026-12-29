@@ -1523,7 +1523,7 @@ def build_manual_optimization_plan(
     # Cap is home troops after oasis reserve (village_surplus_budgets). Once wall and
     # residence are gone, size by carry/loot, still capped by affordable troops.
     # 88|-74 on 21-2C was raised 434 -> 490 -> 506 while only ~16 t6 were home.
-    if village_surplus_budgets:
+    if village_owned_troops or village_surplus_budgets:
         planned = {
             (int(a.list_id), str(a.slot_id)): a
             for a in actions
@@ -1538,7 +1538,7 @@ def build_manual_optimization_plan(
             if lid not in opt_lids:
                 continue
             svid = int(fl["village_id"])
-            budget = village_surplus_budgets.get(svid)
+            budget = (village_surplus_budgets or {}).get(svid)
             owned = (village_owned_troops or {}).get(svid) or {}
             if isinstance(owned, dict) and any(int(v or 0) > 0 for v in owned.values()):
                 # Cap and sizing use owned troops, not the momentary home count.
@@ -1597,63 +1597,7 @@ def build_manual_optimization_plan(
                             to_troops_map={_ru: _rn},
                         ))
                         continue
-                # Rows cut to a token count by the momentary home budget. Restore the
-                # count recorded before that cut, but only while the row is still on the cut value.
-                _cut = {
-                    (-71, -99): ("t1", 83, 2),
-                    (-87, 56): ("t1", 48, 2),
-                    (-70, -16): ("t1", 46, 2),
-                    (-87, -102): ("t1", 46, 2),
-                    (-98, -15): ("t1", 38, 2),
-                    (67, 109): ("t1", 38, 2),
-                    (-64, 85): ("t1", 32, 2),
-                    (-65, 97): ("t1", 24, 2),
-                    (-66, 93): ("t1", 24, 2),
-                    (74, 119): ("t1", 24, 2),
-                    (-77, 62): ("t1", 23, 2),
-                    (109, -98): ("t1", 23, 2),
-                    (4, 94): ("t1", 19, 2),
-                    (157, -65): ("t1", 15, 2),
-                    (94, 122): ("t1", 15, 2),
-                    (66, 104): ("t1", 8, 2),
-                    (-138, 75): ("t1", 6, 2),
-                    (-147, -176): ("t1", 6, 2),
-                    (47, 42): ("t1", 6, 2),
-                    (-91, 67): ("t1", 4, 2),
-                    (-101, 73): ("t1", 3, 2),
-                    (-102, 83): ("t1", 3, 2),
-                    (-107, 49): ("t1", 3, 2),
-                    (-34, 140): ("t1", 3, 2),
-                    (-36, 136): ("t1", 3, 2),
-                    (-80, 73): ("t1", 3, 2),
-                    (88, -74): ("t1", 34, 3),
-                    (-69, -11): ("t2", 1, 2),
-                    (140, 96): ("t2", 1, 2),
-                }
-                _cv = _cut.get(_rk)
-                if False and _cv and len(umap) == 1 and 0 < int(umap.get(_cv[0]) or 0) < _cv[1] and int(umap.get(_cv[0]) or 0) <= max(_cv[2], 3):
-                    _cu, _orig, _cut_to = _cv
-                    _now = int(umap.get(_cu) or 0)
-                    _afford = int(budget.get(_cu, 0) or 0)
-                    _to = _orig if _afford <= 0 else min(_orig, _afford)
-                    if _to > _now:
-                        extra.append(ManualSlotAction(
-                            action="update_troops",
-                            list_id=lid,
-                            list_name=str(fl.get("name") or "").strip(),
-                            village_id=svid,
-                            slot_id=sl["slot_id"],
-                            x=int(sl["x"]),
-                            y=int(sl["y"]),
-                            unit=_cu,
-                            from_troops=_now,
-                            to_troops=_to,
-                            reason="restore_home_cap_cut",
-                            detail=f"restore momentary home cap {_cu}{_now} -> {_cu}{_to}",
-                            from_troops_map={_cu: _now},
-                            to_troops_map={_cu: _to},
-                        ))
-                        continue
+
                 key = (lid, str(sl["slot_id"]))
                 prev = planned.get(key)
                 if prev is not None and prev.to_troops_map:
@@ -1832,116 +1776,7 @@ def build_manual_optimization_plan(
                 if not (a.action == "update_troops" and (int(a.list_id), str(a.slot_id)) in drop_keys)
             ]
         actions.extend(extra)
-    # Restore rows still sitting below the count recorded before today's home-budget cuts.
-    # Independent of surplus budgets so a missing momentary budget cannot skip the restore.
-    _cut_restore = {
-        (-71, -99): ("t1", 83),
-        (-87, 56): ("t1", 48),
-        (-70, -16): ("t1", 46),
-        (-87, -102): ("t1", 46),
-        (-98, -15): ("t1", 38),
-        (67, 109): ("t1", 38),
-        (-64, 85): ("t1", 32),
-        (-65, 97): ("t1", 24),
-        (-66, 93): ("t1", 24),
-        (74, 119): ("t1", 24),
-        (-77, 62): ("t1", 23),
-        (109, -98): ("t1", 23),
-        (4, 94): ("t1", 19),
-        (157, -65): ("t1", 15),
-        (94, 122): ("t1", 15),
-        (66, 104): ("t1", 8),
-        (-138, 75): ("t1", 6),
-        (-147, -176): ("t1", 6),
-        (47, 42): ("t1", 6),
-        (-91, 67): ("t1", 4),
-        (-101, 73): ("t1", 3),
-        (-102, 83): ("t1", 3),
-        (-107, 49): ("t1", 3),
-        (-34, 140): ("t1", 3),
-        (-36, 136): ("t1", 3),
-        (-80, 73): ("t1", 3),
-        (88, -74): ("t1", 34),
-    }
-    _already = {
-        (int(a.list_id), str(a.slot_id))
-        for a in actions
-        if a.action == "update_troops" and a.reason == "restore_home_cap_cut"
-    }
-    _restore_extra = []
-    for fl in farm_lists or []:
-        if fl.get("id") is None or fl.get("village_id") is None:
-            continue
-        lid = int(fl["id"])
-        if lid not in opt_lids:
-            continue
-        svid = int(fl["village_id"])
-        owned = (village_owned_troops or {}).get(svid) or {}
-        if not (isinstance(owned, dict) and any(int(v or 0) > 0 for v in owned.values())):
-            continue
-        for sl in rows_by_lid.get(lid, []):
-            if sl.get("slot_id") is None or sl.get("x") is None or sl.get("y") is None:
-                continue
-            if (lid, str(sl["slot_id"])) in _already:
-                continue
-            umap, _, _ = _raiding_units_map(sl.get("troops") or {})
-            if len(umap) != 1:
-                continue
-            rk = (int(sl["x"]), int(sl["y"]))
-            cu = next(iter(umap))
-            now = int(umap[cu])
-            want_u = None
-            want_n = 0
-            spec = _cut_restore.get(rk)
-            if spec and cu == spec[0] and 0 < now < spec[1] and now <= 3:
-                want_u, want_n = spec
-            elif rk == (88, -74) and cu == "t6" and 0 < now < 42:
-                want_u, want_n = "t6", 42
-            if not want_u:
-                continue
-            owned_n = int(owned.get(want_u, 0) or 0) if isinstance(owned, dict) else 0
-            if owned_n > 0:
-                want_n = min(want_n, owned_n)
-            if want_n <= now:
-                continue
-            _restore_extra.append(ManualSlotAction(
-                action="update_troops",
-                list_id=lid,
-                list_name=str(fl.get("name") or "").strip(),
-                village_id=svid,
-                slot_id=sl["slot_id"],
-                x=int(sl["x"]),
-                y=int(sl["y"]),
-                unit=want_u,
-                from_troops=now,
-                to_troops=want_n,
-                reason="restore_home_cap_cut",
-                detail=f"restore pre-cut {want_u}{now} -> {want_u}{want_n}",
-                from_troops_map={cu: now},
-                to_troops_map={want_u: want_n},
-            ))
-    if _restore_extra:
-        kept_restore = []
-        drop = set()
-        for ra in _restore_extra:
-            key = (int(ra.list_id), str(ra.slot_id))
-            bigger = [
-                a for a in actions
-                if a.action == "update_troops"
-                and (int(a.list_id), str(a.slot_id)) == key
-                and int(a.to_troops or 0) >= int(ra.to_troops or 0)
-                and str(a.unit) == str(ra.unit)
-            ]
-            if bigger:
-                continue
-            drop.add(key)
-            kept_restore.append(ra)
-        if kept_restore:
-            actions = [
-                a for a in actions
-                if not (a.action == "update_troops" and (int(a.list_id), str(a.slot_id)) in drop)
-            ]
-            actions.extend(kept_restore)
+
     actions.sort(key=_act_priority)
     return ManualOptimizationPlan(
         lists_inspected=len(opt_lists),
@@ -2079,7 +1914,7 @@ def apply_manual_optimization_plan(
     # Run safety deactivates/deletes/activates and full-bag upsizes before routine downsizings,
     # grouping same-list edits together to avoid redundant list expand/scroll thrashing.
     def _act_prio(a: ManualSlotAction) -> tuple[int, int]:
-        if a.action == "update_troops" and a.reason in ("cap_to_affordable", "restore_cap_regression", "restore_home_cap_cut"):
+        if a.action == "update_troops" and a.reason in ("cap_to_affordable", "restore_cap_regression"):
             p = 0
         elif a.action in ("deactivate", "delete"):
             p = 1

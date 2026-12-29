@@ -873,8 +873,13 @@ def is_oasis_ordered_first(
     by_village: dict[int, list[dict]] = {}
     for lid, fl in (lists or {}).items():
         rows = rows_by_list.get(str(lid)) or []
+        kind = _kind(fl, rows)
         active_cnt = sum(1 for r in rows if r.get("active"))
-        if active_cnt <= 0:
+        # Include oasis lists even when temporarily 0-active (as long as they have rows)
+        # so closer oasis lists like 08 oasis-1 (#483) are placed first before reopening.
+        if kind != "oasis" and active_cnt <= 0:
+            continue
+        if kind == "oasis" and not rows:
             continue
         vid = fl.get("village_id")
         if vid is None:
@@ -883,11 +888,14 @@ def is_oasis_ordered_first(
         if si is None:
             # Missing sort_index -> cannot verify order safely.
             return False, [{"village_id": int(vid), "oasis_list_id": str(lid), "target_list_id": "", "reason": "missing_sort_index"}]
+        dists = [float(r["distance"]) for r in rows if r.get("distance") is not None]
+        min_dist = min(dists) if dists else float("inf")
         by_village.setdefault(int(vid), []).append({
             "id": str(lid),
             "sort_index": int(si),
-            "kind": _kind(fl, rows),
+            "kind": kind,
             "name": str(fl.get("name") or lid),
+            "min_dist": min_dist,
         })
 
     moves: list[dict] = []
@@ -895,21 +903,44 @@ def is_oasis_ordered_first(
         items.sort(key=lambda x: x["sort_index"])
         oases = [x for x in items if x["kind"] == "oasis"]
         others = [x for x in items if x["kind"] != "oasis"]
-        if not oases or not others:
+        if not oases:
             continue
-        min_other = others[0]
-        # Any oasis list sitting below the topmost non-oasis list must be dragged above it.
-        # Process in reverse visual order so dragging each to the very top preserves relative oasis order.
-        misplaced = [o for o in oases if o["sort_index"] > min_other["sort_index"]]
-        for o in reversed(misplaced):
+        # Desired oasis order: closest-first by minimum row distance, then list id.
+        # All oasis lists must precede all non-oasis lists.
+        desired_oases = sorted(oases, key=lambda x: (x["min_dist"], int(x["id"]) if x["id"].isdigit() else 0))
+        desired_prefix_ids = [o["id"] for o in desired_oases]
+        current_prefix_ids = [x["id"] for x in items[:len(desired_oases)]]
+        if current_prefix_ids == desired_prefix_ids:
+            continue
+        # Find the last desired oasis index that is not already in the right position
+        # relative to subsequent oasis lists and all non-oasis lists.
+        cur_pos = {x["id"]: idx for idx, x in enumerate(items)}
+        min_other_pos = min((cur_pos[x["id"]] for x in others), default=len(items))
+        need_move_up_to = -1
+        for idx, o in enumerate(desired_oases):
+            p = cur_pos[o["id"]]
+            if p > min_other_pos:
+                need_move_up_to = idx
+            elif any(p > cur_pos[later["id"]] for later in desired_oases[idx + 1:]):
+                need_move_up_to = idx
+        if need_move_up_to < 0:
+            continue
+        # Drag desired_oases[need_move_up_to] down to desired_oases[0] to the top in reverse order.
+        top_id = items[0]["id"]
+        top_sort = items[0]["sort_index"]
+        for o in reversed(desired_oases[:need_move_up_to + 1]):
+            if o["id"] == top_id and need_move_up_to == 0:
+                continue
             moves.append({
                 "village_id": vid,
                 "oasis_list_id": o["id"],
-                "target_list_id": items[0]["id"],
+                "target_list_id": top_id,
                 "oasis_sort": o["sort_index"],
-                "target_sort": items[0]["sort_index"],
+                "target_sort": top_sort,
                 "name": o["name"],
             })
+            top_id = o["id"]
+            top_sort = o["sort_index"]
     return (len(moves) == 0), moves
 
 

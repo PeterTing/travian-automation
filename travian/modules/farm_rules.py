@@ -1504,6 +1504,8 @@ def plan_village(
     inflight: dict | None = None,
     state: dict | None = None,
     now: float | None = None,
+    total_owned: dict | None = None,
+    non_oasis_reserved: dict | None = None,
 ) -> dict:
     """Which oasis rows of one village fit the troops.
 
@@ -1520,15 +1522,25 @@ def plan_village(
         if plan is None:
             return {"unread": row_key(slot), "close": [], "open": [], "keep": [], "total": {}}
         plans.append((slot, plan))
-    total = {key: int(value or 0) for key, value in (home or {}).items()}
-    for slot, plan in plans:
-        if slot.get("active"):
-            waves_out = open_row_inflight_waves(slot, plan, state, now, gap=gap)
-            for key, value in plan["per_wave"].items():
-                total[key] = total.get(key, 0) + value * waves_out
-    for key, value in (inflight or {}).items():
-        if int(value or 0) > 0:
-            total[key] = total.get(key, 0) + int(value)
+    if total_owned:
+        total = {str(key): max(0, int(value or 0)) for key, value in total_owned.items() if int(value or 0) > 0}
+    else:
+        total = {key: int(value or 0) for key, value in (home or {}).items()}
+        for slot, plan in plans:
+            if slot.get("active"):
+                waves_out = open_row_inflight_waves(slot, plan, state, now, gap=gap)
+                for key, value in plan["per_wave"].items():
+                    total[key] = total.get(key, 0) + value * waves_out
+        for key, value in (inflight or {}).items():
+            if int(value or 0) > 0:
+                total[key] = total.get(key, 0) + int(value)
+    if non_oasis_reserved:
+        oasis_budget = {
+            key: max(0, int(value or 0) - int(non_oasis_reserved.get(key, 0) or 0))
+            for key, value in total.items()
+        }
+    else:
+        oasis_budget = dict(total)
     used: dict[str, int] = {}
     kept_plans: list[tuple[dict, dict]] = []
     keep, close, opened = [], [], []
@@ -1548,7 +1560,7 @@ def plan_village(
             continue
         margin = 1.0 if active else (1.0 - REOPEN_HEADROOM)
         trial = steady_troop_need(kept_plans + [(slot, plan)], gap=gap)
-        if all(value <= total.get(key, 0) * margin for key, value in trial.items()):
+        if all(value <= oasis_budget.get(key, 0) * margin for key, value in trial.items()):
             used = trial
             kept_plans.append((slot, plan))
             keep.append(slot)
@@ -1557,7 +1569,7 @@ def plan_village(
             continue
         if not active:
             alone = steady_troop_need([(slot, plan)], gap=gap)
-            if not all(value <= total.get(key, 0) * (1.0 - REOPEN_HEADROOM) for key, value in alone.items()):
+            if not all(value <= oasis_budget.get(key, 0) * (1.0 - REOPEN_HEADROOM) for key, value in alone.items()):
                 skipped_unsendable.append(slot)
                 continue
         over = True
@@ -1571,6 +1583,7 @@ def plan_village(
         "close": close,
         "open": opened,
         "total": total,
+        "oasis_budget": oasis_budget,
         "used": used,
         "skipped_unsendable": skipped_unsendable,
         "last": None if last is None else {"list_id": last["list_id"], "order": last.get("order")},

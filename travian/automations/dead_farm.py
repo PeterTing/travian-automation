@@ -2415,40 +2415,28 @@ def load_live_dead_farm_context(
     cata_cfg = str(get_param(config, "dead_farm.catapult_villages") or "")
     needed_tokens.extend(parse_csv_tokens(cata_cfg))
 
+    # Single unified troop snapshot: /village/statistics/troops (total) + viewData ownTroopsAtTown (home).
+    from travian.modules.troop_snapshot import fetch_troop_snapshot
+    troop_snap = fetch_troop_snapshot(page)
+
     villages_out: list[VillageSupply] = []
-    roster_memory = _load_roster_memory()
     for stub in stub_villages:
-        troops: dict[str, int] = {}
-        roster: dict[str, int] = {}
-        tribe = stub.tribe
-        if not needed_tokens or village_matches_selector(stub, needed_tokens):
+        troops: dict[str, int] = troop_snap.home_for(stub.village_id)
+        roster: dict[str, int] = troop_snap.total_for(stub.village_id)
+        snap_tribe = troop_snap.tribe_for(stub.village_id)
+        tribe = int(snap_tribe) if snap_tribe is not None else stub.tribe
+        # Fallback to rally-point read only if the unified snapshot returned nothing for a needed village.
+        if (not troops and not roster) and (not needed_tokens or village_matches_selector(stub, needed_tokens)):
             try:
-                try:
-                    form_info = learn_village(page, stub.village_id) or {}
-                except Exception as _retry_exc:
-                    if any(tok in str(_retry_exc) for tok in ("NS_ERROR_FAILURE", "unknown error", "Timeout", "net::")):
-                        page.wait_for_timeout(1200)
-                        form_info = learn_village(page, stub.village_id) or {}
-                    else:
-                        raise
+                form_info = learn_village(page, stub.village_id) or {}
                 raw_home = _home_troops(page) or {}
                 troops = {str(k): int(v) for k, v in raw_home.items() if int(v or 0) > 0}
                 if form_info.get("tribe") is not None:
                     tribe = int(form_info["tribe"])
-                totals = {}
-                try:
-                    from urllib.parse import urljoin as _uj
-                    from travian.modules.patrol import _goto as _pg
-                    _pg(page, _uj(page.url, f"/dorf1.php?newdid={int(stub.village_id)}"))
-                    page.wait_for_timeout(400)
-                    totals = _read_village_total_troops(page)
-                except Exception:
-                    totals = {}
-                roster = _update_roster_memory(roster_memory, stub.village_id, totals or raw_home)
+                if not roster:
+                    roster = dict(troops)
             except Exception as exc:
                 print(f"dead_farm: failed reading troops for {stub.name} ({stub.village_id}): {exc}", flush=True)
-        if not roster:
-            roster = {str(u): int(c or 0) for u, c in (roster_memory.get(str(stub.village_id)) or {}).items()}
         villages_out.append(
             VillageSupply(
                 village_id=stub.village_id,
@@ -2461,7 +2449,6 @@ def load_live_dead_farm_context(
                 population=stub.population,
             )
         )
-    _save_roster_memory(roster_memory)
 
     return {
         "villages": villages_out,
@@ -2469,6 +2456,7 @@ def load_live_dead_farm_context(
         "own_village_ids": set(merged_meta.keys()),
         "farm_lists": farm_lists,
         "slots": slots,
+        "troop_snapshot": troop_snap,
         **dedupe,
     }
 
@@ -4313,7 +4301,7 @@ def run_dead_farm_cycle(
                 from travian.modules.farm_rules import speed_inputs as _rb_speed_inputs
                 _fl_rules_rb = ((config.get("automations") or {}).get("farm_list") or {}).get("rules") or {}
                 _plan_totals = _fl_rules_rb.get("plan_total") or {}
-                _tot = _plan_totals.get(str(int(_vid))) or getattr(_v, "roster_troops", None) or None
+                _tot = getattr(_v, "roster_troops", None) or _plan_totals.get(str(int(_vid))) or None
                 _art_rb, _ts_rb = _rb_speed_inputs(_fl_rules_rb, str(int(_vid)), ts)
                 _pend_rb = int((_fl_rules_rb.get("open_pending") or {}).get(str(int(_vid))) or 0)
                 _rb_budgets[int(_vid)] = _rb_surplus(
@@ -4649,7 +4637,7 @@ def run_dead_farm_cycle(
             from travian.modules.farm_rules import speed_inputs as _df_speed_inputs
             _fl_rules2 = ((config.get("automations") or {}).get("farm_list") or {}).get("rules") or {}
             _plan_totals2 = _fl_rules2.get("plan_total") or {}
-            _tot2 = _plan_totals2.get(str(int(_vid))) or getattr(_v, "roster_troops", None) or None
+            _tot2 = getattr(_v, "roster_troops", None) or _plan_totals2.get(str(int(_vid))) or None
             _art2, _ts2 = _df_speed_inputs(_fl_rules2, str(int(_vid)), ts)
             _pend2 = int((_fl_rules2.get("open_pending") or {}).get(str(int(_vid))) or 0)
             _budget = _oasis_surplus_budget(
@@ -4968,27 +4956,16 @@ def run_dead_farm_cycle(
                 pass
 
             m_owned = {}
+            _live_snap = (live or {}).get("troop_snapshot") if isinstance(live, dict) else None
+            if _live_snap is not None and getattr(_live_snap, "total", None):
+                for _svid, _stot in _live_snap.total.items():
+                    _clean = {str(u): max(0, int(c or 0)) for u, c in (_stot or {}).items() if int(c or 0) > 0}
+                    if _clean:
+                        m_owned[int(_svid)] = _clean
             for _ov in villages_list or []:
                 _rost = getattr(_ov, "roster_troops", None) or {}
-                if _rost:
+                if _rost and int(_ov.village_id) not in m_owned:
                     m_owned[int(_ov.village_id)] = {str(u): max(0, int(c or 0)) for u, c in _rost.items()}
-            # Extra manual-list villages such as 21-2C (7739) are not always in
-            # villages_list, so their owned roster was missing and caps used the
-            # momentary home surplus, cutting full-bag rows to 2.
-            try:
-                _mem = _load_roster_memory()
-            except Exception:
-                _mem = {}
-            for _mk, _mv in (_mem or {}).items():
-                try:
-                    _mid = int(_mk)
-                except (TypeError, ValueError):
-                    continue
-                if _mid in m_owned or not isinstance(_mv, dict):
-                    continue
-                _clean = {str(u): max(0, int(c or 0)) for u, c in _mv.items() if int(c or 0) > 0}
-                if _clean:
-                    m_owned[_mid] = _clean
             m_plan = build_manual_optimization_plan(
                 m_lists,
                 m_slots,
@@ -5029,12 +5006,7 @@ def run_dead_farm_cycle(
             ]
             if _up_acts:
                 print(f"dead_farm: manual_opt upsize_lootable_carry planned={_up_acts}", flush=True)
-            _restore_acts = [
-                f"{a.x}|{a.y}:{a.unit}{a.from_troops}->{a.to_troops}"
-                for a in m_plan.actions
-                if a.reason == "restore_home_cap_cut"
-            ]
-            print(f"dead_farm: manual_opt restore_home_cap_cut planned={_restore_acts}", flush=True)
+
             m_max_acts = int(get_param(config, "dead_farm.manual_max_actions_per_cycle") or 150)
             from travian.modules.farm_list_ui import format_ui_timing as _fmt_ui_t, reset_ui_timing as _rst_ui_t
             _rst_ui_t()
@@ -5115,6 +5087,36 @@ def run_dead_farm_cycle(
             except Exception as _rl_exc:
                 if _rl_try == 1:
                     print(f"dead_farm: post-safety reload skipped {type(_rl_exc).__name__}: {_rl_exc}", flush=True)
+
+    # Step A fix: reconcile targets deleted from the latest map.sql before planning absent adds.
+    try:
+        _s_dates = db.snapshot_dates(server)
+        if _s_dates:
+            with db._connect() as _mconn:
+                _latest_coords = {
+                    (int(_mr[0]), int(_mr[1]))
+                    for _mr in _mconn.execute(
+                        "SELECT x, y FROM village_snapshots WHERE server = ? AND snapshot_date = ?",
+                        (server, _s_dates[-1]),
+                    ).fetchall()
+                }
+            if _latest_coords:
+                _pruned_missing = []
+                for _mt in all_targets:
+                    if str(_mt.get("state") or "") == "excluded" or str(_mt.get("fail_reason") or "") == "target_missing":
+                        continue
+                    _mxy = (int(_mt["x"]), int(_mt["y"]))
+                    if _mxy not in _latest_coords:
+                        db.update_target_state(
+                            server, int(_mt["village_id"]), state="excluded", fail_reason="target_missing"
+                        )
+                        _mt["state"] = "excluded"
+                        _mt["fail_reason"] = "target_missing"
+                        _pruned_missing.append(f"{_mxy[0]}|{_mxy[1]}")
+                if _pruned_missing:
+                    print(f"dead_farm: pruned {len(_pruned_missing)} missing-map targets={_pruned_missing[:12]}", flush=True)
+    except Exception as _pr_exc:
+        print(f"dead_farm: missing-map prune skipped {type(_pr_exc).__name__}: {_pr_exc}", flush=True)
 
     # Scouted lootable targets that the allocator never placed stay absent forever, because
     # sync only considers allocated or already-listed targets. Add those absent eligible
@@ -5305,6 +5307,8 @@ def run_dead_farm_cycle(
                 if str(_fl.get("name") or "").strip() == _probe and _fl.get("village_id") is not None and _fl.get("id") is not None:
                     _probe_lid[int(_fl["village_id"])] = int(_fl["id"])
             _raiders_now = [v for v in villages_list if int(v.village_id) in _probe_lid]
+            from travian.modules.farm_list import open_farm_lists as _dir_open_fl
+            _dir_open_fl(page, fresh=False)
             _direct_added = []
             _direct_failed = []
             for _t in all_targets:
