@@ -920,6 +920,51 @@ def sync_start_all_holds(
     return changed
 
 
+
+def start_all_rhythm_allows(
+    lists: dict,
+    rows_by_list: dict,
+    state: dict,
+    now: float,
+    last_press_at: float | None,
+) -> tuple[bool, str]:
+    """Press Start all when the oasis cycle is due, or when enough rows are home.
+
+    Do not use the old minimum-age veto that skipped Start all forever.
+    A press about every 70 seconds re-asks rows whose troops are still out,
+    and the game answers 村莊裡沒有足夠的軍隊.
+    """
+    cycle = 9 * 60
+    if last_press_at is None:
+        return True, "first_press"
+    since = now - float(last_press_at)
+    if since >= cycle:
+        return True, f"oasis_cycle_due:{int(since)}s"
+    active = 0
+    idle = 0
+    oasis_due = 0
+    row_sent = state.get("row_sent") or {}
+    for lid, rows in (rows_by_list or {}).items():
+        kind = classify_list(rows_by_list.get(str(lid), []) or [])[0]
+        for slot in rows or ():
+            if not slot.get("active"):
+                continue
+            active += 1
+            running = int(slot.get("runningAttacks") or slot.get("running") or 0)
+            if slot.get("isRunning"):
+                running = max(running, 1)
+            if running <= 0:
+                idle += 1
+            if kind == "oasis":
+                sent = row_sent.get(row_key(slot))
+                if sent is None or now - float(sent) >= cycle:
+                    oasis_due += 1
+    need_idle = max(10, int(active * 0.15))
+    if idle >= need_idle:
+        return True, f"troops_home:{idle}/{active}"
+    return False, f"rhythm_wait since={int(since)}s idle={idle}/{active} oasis_due={oasis_due}"
+
+
 def can_use_start_all(
     lists: dict[str, dict],
     all_slots: list[dict],
@@ -1173,7 +1218,7 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                     lists = {
                         str(item["id"]): item
                         for item in all_farm_lists
-                        if not is_standby_farm_list(item.get("name"))
+                        if isinstance(item, dict) and item.get("id") is not None and not is_standby_farm_list(item.get("name"))
                     }
                 except Exception:
                     pass
@@ -1198,6 +1243,17 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
             disabled_lids=disabled_lids,
         )
         if _sa_ok:
+            _rhythm_ok, _rhythm_why = start_all_rhythm_allows(
+                lists,
+                rows_by_list,
+                state,
+                clock(),
+                getattr(lane, "last_start_all_at", None),
+            )
+            if not _rhythm_ok:
+                _sa_ok = False
+                _sa_why = _rhythm_why
+        if _sa_ok:
             lane.begin_send()
             try:
                 _sa_res = click_start_all_farm_lists_ui(page)
@@ -1212,22 +1268,16 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                     if not _srows:
                         continue
                     _sfl = lists.get(str(_slid)) or {"id": _slid}
-                    _arr = _slres.get("arrivals") if isinstance(_slres, dict) else _slres
+                    if not isinstance(_slres, dict):
+                        continue
+                    _arr = _slres.get("arrivals")
                     _stimes, _sref = arrivals_by_key(_srows, _arr)
                     _sdone = [row_key(s) for s in _srows if row_key(s) not in _sref]
                     _sa_refused_total += len(_sref)
                     for _rk in _sref:
                         lane.row_retry[_rk] = _sa_at + rng.uniform(*ROW_REFUSED_RETRY_SECONDS)
-                    if _sref and classify_list(rows_by_list.get(str(_slid), []))[0] == "oasis":
-                        _need: dict = {}
-                        for _sl in _srows:
-                            if row_key(_sl) in _sref:
-                                for _u, _v in (_sl.get("troops") or {}).items():
-                                    _need[_u] = _need.get(_u, 0) + int(_v or 0)
-                        state.setdefault("refused_rows", {})[f"list:{_slid}"] = {
-                            "at": _sa_at, "need": _need, "rows": len(_sref), "partial": True,
-                        }
-                        refused_saved = True
+                    # Start all refusals are usually troops still out, not a lasting shortage.
+                    # Do not record them as refused_rows: that made startup close oasis tails.
                     record_sent(state, _sdone, _sa_at, rng)
                     stamp_grace_sends(state, _sdone, _sa_at, _stimes)
                     stamped.update(_sdone)
@@ -1244,12 +1294,41 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                         if _part:
                             _why_counts[_part] = _why_counts.get(_part, 0) + 1
                 _why_txt = ", ".join(f"{k}={v}" for k, v in sorted(_why_counts.items(), key=lambda kv: -kv[1])[:6]) or "none"
+                _ref_bits = []
+                for _slid, _slres in _sa_per.items():
+                    if not isinstance(_slres, dict):
+                        continue
+                    _srows = [s for s in (rows_by_list.get(str(_slid)) or []) if s.get("active")]
+                    _stimes, _sref = arrivals_by_key(_srows, _slres.get("arrivals"))
+                    _sfl = lists.get(str(_slid)) or {}
+                    _svid = _sfl.get("village_id")
+                    _home = None
+                    if _svid is not None:
+                        _cached = lane.surplus_cache.get(int(_svid))
+                        if _cached is not None and len(_cached) > 1:
+                            _home = _cached[1]
+                    for _sl in _srows:
+                        if row_key(_sl) not in _sref:
+                            continue
+                        _running = int(_sl.get("runningAttacks") or _sl.get("running") or 0)
+                        if _sl.get("isRunning"):
+                            _running = max(_running, 1)
+                        _ref_bits.append(
+                            f"{_sl.get('x')}|{_sl.get('y')} list={_slid} transit={1 if _running else 0} home={_home or {}}"
+                        )
+                        if len(_ref_bits) >= 12:
+                            break
+                    if len(_ref_bits) >= 12:
+                        break
+                if _ref_bits:
+                    print("send start_all refused rows " + "; ".join(_ref_bits), flush=True)
                 print(
                     f"send start_all lists={_sa_res.get('lists_sent', len(_sa_per))} "
                     f"raids={_sa_res.get('total_raids', 0)} refused={_sa_refused_total} "
                     f"elapsed={_sa_res.get('elapsed_s', 0)}s reasons={_why_txt}",
                     flush=True,
                 )
+                lane.last_start_all_at = _sa_at
                 due_batches = []
             else:
                 print(

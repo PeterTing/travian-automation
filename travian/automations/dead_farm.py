@@ -4875,6 +4875,18 @@ def run_dead_farm_cycle(
                                 )
                             else:
                                 m_surplus_budgets[_evid] = _ehome
+                            try:
+                                from urllib.parse import urljoin as _euj
+                                from travian.modules.patrol import _goto as _epg
+                                _epg(page, _euj(page.url, f"/dorf1.php?newdid={int(_evid)}"))
+                                page.wait_for_timeout(400)
+                                _etotals = _read_village_total_troops(page)
+                            except Exception:
+                                _etotals = {}
+                            if _etotals:
+                                _emem = _load_roster_memory()
+                                _update_roster_memory(_emem, int(_evid), _etotals)
+                                _save_roster_memory(_emem)
                         except Exception as _eexc:
                             print(f"dead_farm: manual_opt extra village {_evid} troop read skipped: {_eexc}", flush=True)
                 except Exception as _eexc2:
@@ -4910,6 +4922,23 @@ def run_dead_farm_cycle(
                 _rost = getattr(_ov, "roster_troops", None) or {}
                 if _rost:
                     m_owned[int(_ov.village_id)] = {str(u): max(0, int(c or 0)) for u, c in _rost.items()}
+            # Extra manual-list villages such as 21-2C (7739) are not always in
+            # villages_list, so their owned roster was missing and caps used the
+            # momentary home surplus, cutting full-bag rows to 2.
+            try:
+                _mem = _load_roster_memory()
+            except Exception:
+                _mem = {}
+            for _mk, _mv in (_mem or {}).items():
+                try:
+                    _mid = int(_mk)
+                except (TypeError, ValueError):
+                    continue
+                if _mid in m_owned or not isinstance(_mv, dict):
+                    continue
+                _clean = {str(u): max(0, int(c or 0)) for u, c in _mv.items() if int(c or 0) > 0}
+                if _clean:
+                    m_owned[_mid] = _clean
             m_plan = build_manual_optimization_plan(
                 m_lists,
                 m_slots,
@@ -5066,7 +5095,10 @@ def run_dead_farm_cycle(
             if _tvid in excluded_vids or _xy in player_locked_coords:
                 continue
             _nat = int(_t.get("tribe_id") or 0) == 5 or str(_t.get("player_name") or "").lower() == "natars"
-            if not _nat and int(_t.get("inactive_days") or 0) < int(inactive_days):
+            # exclude_natars stays on: Natars are not absent-add candidates.
+            if _nat:
+                continue
+            if int(_t.get("inactive_days") or 0) < int(inactive_days):
                 continue
             if int(_t.get("population") or 0) < int(min_pop):
                 continue
@@ -5233,6 +5265,8 @@ def run_dead_farm_cycle(
                     continue
                 if str(_t.get("alliance_name") or "").strip().upper() == "ASI":
                     continue
+                if int(_t.get("tribe_id") or 0) == 5 or str(_t.get("player_name") or "").lower() == "natars":
+                    continue
                 _best = None
                 for _v in _raiders_now:
                     from travian.modules.dead_farm_map import toroidal_distance as _dd
@@ -5264,7 +5298,14 @@ def run_dead_farm_cycle(
                 print(f"dead_farm: direct absent adds added={_direct_added} failed={_direct_failed}", flush=True)
 
             _slw = (_waiting_rows.get((36, 78)) or [None])[0]
-            if _slw is not None and not _slw.get("active") and int(_slw.get("running") or _slw.get("running_attacks") or 0) == 0:
+            _nat_3678 = False
+            for _t in all_targets:
+                if int(_t.get("x") or 0) == 36 and int(_t.get("y") or 0) == 78:
+                    _nat_3678 = int(_t.get("tribe_id") or 0) == 5 or str(_t.get("player_name") or "").lower() == "natars"
+                    break
+            if _nat_3678:
+                print("dead_farm: 36|78 is Natars; exclude_natars keeps it out of active lists", flush=True)
+            elif _slw is not None and not _slw.get("active") and int(_slw.get("running") or _slw.get("running_attacks") or 0) == 0:
                 _from_lid = int(_slw["list_id"])
                 _from_name = _lid_name.get(_from_lid, "auto-dead-waiting")
                 _owner = _slw.get("village_id") or _lid_vid.get(_from_lid)

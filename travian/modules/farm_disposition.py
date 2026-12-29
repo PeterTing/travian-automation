@@ -1147,12 +1147,11 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
                 else:
                     summary["errors"].append(f"deactivate:{_label(d)}")
                 continue
-            if running_attacks(sl) and d.get("reason") != "duplicate_pending_delete":
+            # Deleting any slot while waves are in flight drops the list's onlyLosses
+            # suppression, and the returning green raids then appear as reports.
+            # Inactive duplicates stay until those waves land, then they are deleted.
+            if running_attacks(sl):
                 continue
-            if running_attacks(sl) and d.get("reason") == "duplicate_pending_delete" and d.get("active"):
-                continue
-            # Inactive duplicate rows do not send again. Delete them even while old waves
-            # are still returning, instead of logging duplicate_pending_delete every cycle.
             if _delete(page, d["list_id"], d["slot_id"]):
                 summary["deleted"].append(f"{_label(d)} ({d['reason']})")
                 actions += 1

@@ -379,9 +379,10 @@ def verify_invariants(
         if d.get("player_id") in locked_players:
             continue
         is_natars = d.get("tribe_id") == 5 or (d.get("player_name") or "").lower() == "natars"
-        # Natars villages are raided even when inactive_days is 0 (map inactivity does not
-        # apply to Natars). Excluding them hid scouted lootable Natars that were on no list.
-        if not is_natars and (d.get("inactive_days") or 0) < 3:
+        # exclude_natars is on by default. Missing Natars are expected, not a missed add.
+        if is_natars:
+            continue
+        if (d.get("inactive_days") or 0) < 3:
             continue
         if (d.get("population") or 0) < 10:
             continue

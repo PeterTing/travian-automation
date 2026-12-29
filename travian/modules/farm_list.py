@@ -1729,44 +1729,17 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             flush=True,
         )
         if refused_here:
-            # The game itself refused some of these rows, so the troops do not cover them even if the
-            # estimate says so. Close as many rows as were refused, from the tail, all at once.
-            kept = [slot for slot in rows if slot.get("active") and slot not in plan["close"]]
             marks = state.get("refused_rows") or {}
-            # Rows the game refused one by one count as they are; a whole-list refusal only says the troops
-            # were short, so close from the tail until the closed rows' troops cover that shortfall.
-            # Older per-row marks (before partial refusals were recorded per list) count their rows' troops.
-            legacy = [slot for slot in kept if row_key(slot) in marks and not isinstance(marks.get(row_key(slot)), dict)]
-            partial = len(legacy)
-            legacy_marks = []
-            if legacy:
-                need: dict = {}
-                for slot in legacy:
-                    for unit, value in (slot.get("troops") or {}).items():
-                        need[unit] = need.get(unit, 0) + int(value or 0)
-                legacy_marks = [{"need": need}]
-            deficit = refused_deficit(list(list_marks) + legacy_marks, home)
-            count = refused_close_count(kept, 0, deficit, bool(list_marks) or bool(legacy))
-            extra = kept[len(kept) - count:] if count else []
-            plan["open"] = []
-            if extra:
-                plan["close"] = list(plan["close"]) + extra
-                closed_keys = {row_key(slot) for slot in extra}
-                plan["keep"] = [slot for slot in plan["keep"] if row_key(slot) not in closed_keys]
-                # No reopening right after the game said no: the next plan, 20 minutes on, may open a few.
-                state.setdefault("reopen_after", {})[village_key] = now + PLAN_INTERVAL_SECONDS
-            print(
-                f"farm plan refused village={village_key} rows={partial} lists={len(list_marks)} "
-                f"short={deficit} close_from_tail={len(extra)}",
-                flush=True,
-            )
             for slot in rows:
-                refused_handled.add(row_key(slot))
                 marks.pop(row_key(slot), None)
             for lid in village_lists:
-                refused_handled.add(f"list:{lid}")
                 marks.pop(f"list:{lid}", None)
-        elif float((state.get("reopen_after") or {}).get(village_key) or 0) > now:
+            print(
+                f"farm plan refusal ignored village={village_key} "
+                f"close_from_tail=0 reason=single_press_refusal",
+                flush=True,
+            )
+        if float((state.get("reopen_after") or {}).get(village_key) or 0) > now:
             plan["open"] = []
         # Rows about to close leave the send lane now.
         hold(row_key(slot) for slot in plan["close"])
@@ -2319,6 +2292,11 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     oasis_info = {"status": "unreadable", "reason": type(error).__name__, "animals": {}}
                 left_page = True
                 oasis_status = oasis_info.get("status") or "unreadable"
+                _live_animals = {
+                    k: int(v or 0)
+                    for k, v in (oasis_info.get("animals") or {}).items()
+                    if int(v or 0) > 0
+                }
                 if oasis_status == "occupied":
                     print(f"farm clear occupied {farm_list.get('name')} {slot['x']}|{slot['y']}", flush=True)
                     state["ownership"][key] = now

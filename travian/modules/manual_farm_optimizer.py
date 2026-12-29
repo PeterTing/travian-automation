@@ -1544,6 +1544,11 @@ def build_manual_optimization_plan(
                 # Cap and sizing use owned troops, not the momentary home count.
                 # Home drops to ~0 while waves are out and previously cut full-bag rows to 2.
                 budget = {str(u): max(0, int(c or 0)) for u, c in owned.items()}
+            else:
+                # No owned roster (21-2C / 7739 is absent from roster memory). The surplus
+                # budget is the momentary home count and omits units that are out, which
+                # cut full-bag rows such as -65|97 from t124 to 2. Do not cap from that.
+                continue
             if not isinstance(budget, dict):
                 continue
             tribe = int((village_tribes or {}).get(svid) or 0)
@@ -1624,10 +1629,49 @@ def build_manual_optimization_plan(
                             _got = _extract_last_raid_haul(sl)
                             if _bmax > 0 and _got is not None and int(_got) >= int(_bmax * 0.98):
                                 _loot = _bmax
-                        if _loot and _loot > 0 and _carry > 0 and _afford > 0:
+                        if _loot and _loot > 0 and _carry > 0:
                             _need = max(1, (int(_loot) + _carry - 1) // _carry)
-                            _need = min(_need, _afford)
-                            if _need > int(umap[_u]):
+                            if _afford > 0:
+                                _need = min(_need, _afford)
+                            if _afford < _need or _afford <= 0:
+                                _alt = None
+                                _alt_n = 0
+                                _alt_carry = 0
+                                for _au, _ac in budget.items():
+                                    _acn = int(_ac or 0)
+                                    if _acn <= 0 or str(_au) == _u:
+                                        continue
+                                    _ast = get_unit_stats(tribe, str(_au)) if tribe else None
+                                    if not _ast or not is_raiding_unit(tribe, str(_au)):
+                                        continue
+                                    _acarry = int(_ast.get("carry") or 0)
+                                    if _acarry <= 0:
+                                        continue
+                                    _aneed = max(1, (int(_loot) + _acarry - 1) // _acarry)
+                                    _aneed = min(_aneed, _acn)
+                                    if _acarry * _aneed > _alt_carry:
+                                        _alt = str(_au)
+                                        _alt_n = _aneed
+                                        _alt_carry = _acarry * _aneed
+                                if _alt and _alt_n > 0:
+                                    extra.append(ManualSlotAction(
+                                        action="update_troops",
+                                        list_id=lid,
+                                        list_name=str(fl.get("name") or "").strip(),
+                                        village_id=svid,
+                                        slot_id=sl["slot_id"],
+                                        x=int(sl["x"]),
+                                        y=int(sl["y"]),
+                                        unit=_alt,
+                                        from_troops=int(umap[_u]),
+                                        to_troops=_alt_n,
+                                        reason="switch_unit_for_carry",
+                                        detail=f"lootable={_loot} from {_u}{int(umap[_u])} affordable={_afford} to {_alt}{_alt_n}",
+                                        from_troops_map={_u: int(umap[_u])},
+                                        to_troops_map={_alt: _alt_n},
+                                    ))
+                                    continue
+                            if _need > int(umap[_u]) and _afford > 0:
                                 extra.append(ManualSlotAction(
                                     action="update_troops",
                                     list_id=lid,
@@ -1679,8 +1723,14 @@ def build_manual_optimization_plan(
                 if len(umap) == 1:
                     same_unit = next(iter(umap))
                 if same_unit and int(budget.get(same_unit, 0) or 0) > 0:
-                    best_u = same_unit
-                    best_n = min(int(umap[same_unit]), int(budget.get(same_unit, 0) or 0))
+                    same_cap = min(int(umap[same_unit]), int(budget.get(same_unit, 0) or 0))
+                    # If this unit can only cover a token force, switch to a unit the
+                    # village actually owns in quantity, sized by the same carry need.
+                    if same_cap >= max(3, int(umap[same_unit]) // 2) or best_u == same_unit:
+                        best_u = same_unit
+                        best_n = same_cap
+                    elif best_unit_carry > 0 and cur_carry > 0:
+                        best_n = min(int(budget.get(best_u, 0) or 0), max(1, (cur_carry + best_unit_carry - 1) // best_unit_carry))
                 if best_n <= 0:
                     continue
                 cur_total = sum(int(v or 0) for v in umap.values())
