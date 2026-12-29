@@ -1044,6 +1044,7 @@ def _parse_start_all_send_payload(body: dict) -> tuple[str | None, dict]:
         "reason": reason,
         "targets_total": len(targets),
         "errors_count": len(errors),
+        "error_samples": errors,
     }
 
 

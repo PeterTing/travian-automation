@@ -1232,10 +1232,17 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                         surplus_home.pop(int(_svid), None)
                 save_send_state(state, notes, stamped, refused_saved)
                 refused_saved = False
+                _why_counts: dict[str, int] = {}
+                for _slres in _sa_per.values():
+                    for _part in (_slres or {}).get("error_samples") or []:
+                        _part = str(_part).strip()
+                        if _part:
+                            _why_counts[_part] = _why_counts.get(_part, 0) + 1
+                _why_txt = ", ".join(f"{k}={v}" for k, v in sorted(_why_counts.items(), key=lambda kv: -kv[1])[:6]) or "none"
                 print(
                     f"send start_all lists={_sa_res.get('lists_sent', len(_sa_per))} "
                     f"raids={_sa_res.get('total_raids', 0)} refused={_sa_refused_total} "
-                    f"elapsed={_sa_res.get('elapsed_s', 0)}s",
+                    f"elapsed={_sa_res.get('elapsed_s', 0)}s reasons={_why_txt}",
                     flush=True,
                 )
                 due_batches = []

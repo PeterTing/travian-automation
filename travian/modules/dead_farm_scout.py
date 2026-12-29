@@ -630,7 +630,17 @@ def plan_next_scouts(
     # Queued defense intel for a standing wall/residence must not starve behind
     # lower village_id candidates. Those queued states are also ineligible for
     # catapults until the scout returns, so demolition stalls (live -148|-77).
-    targets = sorted(targets, key=_demolition_scout_rank)
+    def _demolition_scout_key(target: dict) -> tuple:
+        rank = _demolition_scout_rank(target)
+        # Within the same rank, oldest defense intel first. Sorting by village_id
+        # left high-id standing walls such as -148|-77 behind newer scouts.
+        try:
+            last = float(target.get("last_scout_at") or 0.0)
+        except (TypeError, ValueError):
+            last = 0.0
+        return (rank, last)
+
+    targets = sorted(targets, key=_demolition_scout_key)
 
     for target in targets:
         if len(actions) >= limit:

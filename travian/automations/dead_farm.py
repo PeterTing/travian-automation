@@ -968,7 +968,34 @@ def _add_slot_to_managed_list_ui(
                 break
             page.wait_for_timeout(120)
         if found is None:
-            print(f"dead_farm: add not present after save {list_name} {x}|{y}", flush=True)
+            # Collapsed or virtualized lists hide rows from the DOM even when the
+            # game stored the slot. Reload the farm-list payload before deciding.
+            try:
+                from travian.modules.farm_list import fill_missing_rows, list_farm_lists, open_farm_lists
+                from travian.modules.patrol import red_sword_slots
+                open_farm_lists(page, fresh=True)
+                fls = [f for f in list_farm_lists(page) if int(f.get("id") or 0) == int(list_id)]
+                cur_slots = fill_missing_rows(page, fls, red_sword_slots(page))
+                for sl in cur_slots or []:
+                    if (
+                        int(sl.get("list_id") or 0) == int(list_id)
+                        and sl.get("x") is not None
+                        and sl.get("y") is not None
+                        and int(sl["x"]) == int(x)
+                        and int(sl["y"]) == int(y)
+                    ):
+                        found = sl.get("slot_id") or True
+                        break
+            except Exception as exc:
+                print(f"dead_farm: add reload verify failed {list_name} {x}|{y}: {type(exc).__name__}", flush=True)
+        if found is None:
+            detail = ""
+            try:
+                detail = page.locator(".dialogWrapper, .dialogV2, .dialog, .error, .errorMessage").all_inner_texts()
+                detail = " | ".join(t.strip().replace("\n", " ")[:120] for t in detail if t and t.strip())[:240]
+            except Exception:
+                detail = ""
+            print(f"dead_farm: add not present after save {list_name} {x}|{y} dialog={detail!r}", flush=True)
             return False
     except Exception as exc:
         print(f"dead_farm: add verify failed {list_name} {x}|{y}: {type(exc).__name__}: {exc}", flush=True)
@@ -4910,6 +4937,13 @@ def run_dead_farm_cycle(
                 f"budget_7739={m_surplus_budgets.get(7739)}",
                 flush=True,
             )
+            _up_acts = [
+                f"{a.x}|{a.y}:{a.unit}{a.from_troops}->{a.to_troops}"
+                for a in m_plan.actions
+                if a.reason == "upsize_lootable_carry"
+            ]
+            if _up_acts:
+                print(f"dead_farm: manual_opt upsize_lootable_carry planned={_up_acts}", flush=True)
             m_max_acts = int(get_param(config, "dead_farm.manual_max_actions_per_cycle") or 150)
             from travian.modules.farm_list_ui import format_ui_timing as _fmt_ui_t, reset_ui_timing as _rst_ui_t
             _rst_ui_t()
@@ -5103,6 +5137,8 @@ def run_dead_farm_cycle(
             _xy = (int(_t["x"]), int(_t["y"]))
             _rows = _slot_by_xy.get(_xy) or []
             if len(_rows) != 1:
+                if _xy == (36, 78):
+                    print(f"dead_farm: reopen 36|78 skipped rows={len(_rows)}", flush=True)
                 continue
             _sl = _rows[0]
             _lid = _sl.get("list_id")
@@ -5110,6 +5146,8 @@ def run_dead_farm_cycle(
                 continue
             _lname = str(_sl.get("list_name") or _list_name_by_id.get(int(_lid), "")).strip()
             if _lname.lower() not in _waiting_names or bool(_sl.get("active")):
+                if _xy == (36, 78):
+                    print(f"dead_farm: reopen 36|78 skipped list={_lname} active={_sl.get('active')}", flush=True)
                 continue
             _owner = _sl.get("village_id")
             if _owner is None:
@@ -5894,6 +5932,34 @@ def run_dead_farm_cycle(
                             updated_at=ts,
                         )
                     _stale_requeued.append(f"{_ct['x']}|{_ct['y']}:{_cblk_q}")
+            # scouted_ready rows with a standing residence/wall and a future next_scout_after
+            # (live 22|57 next scout 2027-01-05) never entered the defense queue, so demolition
+            # stayed blocked on stale intel. Queue them now.
+            for _ct in _cata_targets:
+                if str(_ct.get("state") or "") not in ("scouted_ready", "active"):
+                    continue
+                if _ct.get("has_defenders") not in (0, False):
+                    continue
+                if _cata_sel_bldg(_ct) is None:
+                    continue
+                if not _cata_allow_fn(_ct, alliance_policies=alliance_policies, excluded_alliances=cata_excl, allowed_alliances=cata_allow, own_player_ids=own_player_ids):
+                    continue
+                _blk_force = _cata_intel_block(_ct, now=ts, max_intel_age_hours=cata_max_intel_age, require_fresh_intel=True)
+                if not _blk_force:
+                    continue
+                _xyf = f"{_ct['x']}|{_ct['y']}"
+                if any(item.startswith(_xyf + ":") for item in _stale_requeued):
+                    continue
+                if not cata_dry_run:
+                    db.update_target(
+                        server,
+                        int(_ct["village_id"]),
+                        state=_CATA_DEF_Q,
+                        fail_reason="",
+                        next_scout_after=None,
+                        updated_at=ts,
+                    )
+                _stale_requeued.append(f"{_xyf}:{_blk_force}:force_standing")
             if _stale_requeued:
                 print(f"dead_farm: catapult intel stale -> queued defense rescout={_stale_requeued}", flush=True)
             if not cata_plans:

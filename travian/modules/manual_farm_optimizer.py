@@ -1613,6 +1613,11 @@ def build_manual_optimization_plan(
                         _st = get_unit_stats(tribe, _u) if tribe else None
                         _carry = int((_st or {}).get("carry") or 0)
                         _afford = int(budget.get(_u, 0) or 0)
+                        if (not _loot) and _carry > 0:
+                            _bmax = _extract_last_raid_booty_max(sl)
+                            _got = _extract_last_raid_haul(sl)
+                            if _bmax > 0 and _got is not None and int(_got) >= int(_bmax * 0.98):
+                                _loot = _bmax
                         if _loot and _loot > 0 and _carry > 0 and _afford > 0:
                             _need = max(1, (int(_loot) + _carry - 1) // _carry)
                             _need = min(_need, _afford)
