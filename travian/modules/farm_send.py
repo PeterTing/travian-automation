@@ -273,7 +273,25 @@ def arrivals_by_key(rows: list, arrivals: list) -> tuple[dict, set]:
     by_slot = {str(slot.get("slot_id")): slot for slot in rows}
     by_xy = {(int(slot["x"]), int(slot["y"])): slot for slot in rows}
     times, refused = {}, set()
+    # Start All stores arrivals as {slot_id: arrival_or_None}. None means refused.
+    if isinstance(arrivals, dict):
+        for sid, at in arrivals.items():
+            slot = by_slot.get(str(sid))
+            if slot is None:
+                continue
+            if at is None:
+                refused.add(row_key(slot))
+            elif at is True:
+                continue
+            else:
+                try:
+                    times[row_key(slot)] = float(at)
+                except (TypeError, ValueError):
+                    continue
+        return times, refused
     for item in arrivals or []:
+        if not isinstance(item, dict):
+            continue
         slot = by_slot.get(str(item.get("slot_id"))) if item.get("slot_id") else None
         if slot is None and item.get("x") is not None and item.get("y") is not None:
             slot = by_xy.get((int(item["x"]), int(item["y"])))
