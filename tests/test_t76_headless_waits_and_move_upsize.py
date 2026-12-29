@@ -259,7 +259,7 @@ class FullBagMoveUpsizeOrderTests(unittest.TestCase):
             absent_vids={16318},
             reserved_add_move=120,
         )
-        self.assertEqual([a.village_id for a in ordered], [15306, 16318, 99999])
+        self.assertEqual([a.village_id for a in ordered], [16318, 15306, 99999])
 
 
 if __name__ == "__main__":

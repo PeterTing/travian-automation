@@ -115,7 +115,7 @@ class TestWaitingTransferAndAbsentGuard(unittest.TestCase):
             absent_vids={3},
             reserved_add_move=2,
         )
-        self.assertEqual([a.village_id for a in ordered], [2, 3, 1, 4])
+        self.assertEqual([a.village_id for a in ordered], [3, 2, 4, 1])
 
     def test_apply_tiered_sync_plan_records_added_coords(self):
         with tempfile.TemporaryDirectory() as tmp:

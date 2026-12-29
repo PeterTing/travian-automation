@@ -361,7 +361,7 @@ def verify_invariants(
         "violations": lingering_no_run[:20],
     }
 
-    # 6. Eligible scouted targets (lootable>0, d<=100, inactive>=3, pop>=10, non-Natars, non-ASI, not locked) missing from active lists
+    # 6. Eligible scouted targets (lootable>0, d<=100, inactive>=3 except Natars, pop>=10, non-ASI, not locked) missing from active lists
     active_non_oasis_xys = {
         (int(s["target"]["x"]), int(s["target"]["y"]))
         for fl in fls
@@ -377,9 +377,12 @@ def verify_invariants(
             continue
         if d.get("player_id") in locked_players:
             continue
-        if d.get("tribe_id") == 5 or (d.get("player_name") or "").lower() == "natars":
+        is_natars = d.get("tribe_id") == 5 or (d.get("player_name") or "").lower() == "natars"
+        # Natars villages are raided even when inactive_days is 0 (map inactivity does not
+        # apply to Natars). Excluding them hid scouted lootable Natars that were on no list.
+        if not is_natars and (d.get("inactive_days") or 0) < 3:
             continue
-        if (d.get("inactive_days") or 0) < 3 or (d.get("population") or 0) < 10:
+        if (d.get("population") or 0) < 10:
             continue
         dist = min_dist(int(d["x"]), int(d["y"]))
         if dist > max_distance:

@@ -185,7 +185,7 @@ class TestT76Patrol1623RootCauses(unittest.TestCase):
             waiting_transfer_coords={(47, 104)},
             reserved_add_move=10,
         )
-        self.assertEqual([a.village_id for a in ordered], [102, 101])
+        self.assertEqual([a.village_id for a in ordered], [101, 102])
 
     def test_cranny_hold_rescout_uses_resources_only_when_wall_known_and_no_defenders(self) -> None:
         from travian.modules.dead_farm_scout import (

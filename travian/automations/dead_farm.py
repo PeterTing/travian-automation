@@ -1614,11 +1614,11 @@ def _order_sync_actions_fairly(
     """Order non-delete sync actions so routine troop tweaks never starve adds or full-bag upsizes.
 
     Priority order:
-      1. Reopen inactive rows that should be active.
-      2. Full-bag upsizes (haul_source == 'raid_history_full_upsize').
-      3. Reserved add/move slots (truly absent targets first, then moves, then other adds).
-      4. Routine troop-count tweaks (update_troops).
-      5. Remaining add/move slots.
+      1. Adds of targets that are not on any live farm list.
+      2. Reopen inactive rows that should be active.
+      3. Full-bag upsizes (haul_source == 'raid_history_full_upsize').
+      4. Waiting-list transfers, then other moves/adds.
+      5. Routine troop-count tweaks (update_troops).
     """
     slots_here = live_slots_here or {}
     upsize_set = full_upsize_vids or set()
@@ -1656,15 +1656,17 @@ def _order_sync_actions_fairly(
         )
 
     add_moves.sort(key=lambda a: (
-        0 if _is_waiting_transfer(a)
-        else (1 if (str(a.action) == "add" and int(a.village_id) in absent_set)
+        0 if (str(a.action) == "add" and int(a.village_id) in absent_set)
+        else (1 if _is_waiting_transfer(a)
               else (2 if str(a.action) == "move" else 3)),
         -float(a.efficiency_ratio or 0.0),
         int(a.village_id),
     ))
     routine_updates.sort(key=lambda a: (-float(a.efficiency_ratio or 0.0), int(a.village_id)))
     cap = max(0, int(reserved_add_move))
-    return reopens + upsizes + add_moves[:cap] + routine_updates + add_moves[cap:] + noops
+    absent_adds = [a for a in add_moves if str(a.action) == "add" and int(a.village_id) in absent_set]
+    other_add_moves = [a for a in add_moves if a not in absent_adds]
+    return absent_adds + reopens + upsizes + other_add_moves[:cap] + routine_updates + other_add_moves[cap:] + noops
 
 
 def apply_tiered_sync_plan(
@@ -1787,6 +1789,22 @@ def apply_tiered_sync_plan(
         if act.action == "noop":
             continue
         if applied >= max_actions or (max_seconds > 0 and (time.monotonic() - started_at) >= max_seconds):
+            # Count only writes that are still needed. Already-present adds and troop
+            # updates that already match the live row are not backlog.
+            coord_pending = (int(act.x), int(act.y))
+            if act.action == "add" and coord_pending in existing_coords:
+                summary["skipped_dedupe"] = int(summary.get("skipped_dedupe", 0)) + 1
+                continue
+            if act.action == "update_troops":
+                skey_pending = (act.to_list, act.x, act.y)
+                meta_pending = slot_meta_by_key.get(skey_pending) or {}
+                if skey_pending in slot_id_by_key:
+                    cur_t_pending = int(meta_pending.get("troops") or 0)
+                    cur_u_pending = meta_pending.get("unit")
+                    unit_changed_pending = bool(act.unit) and bool(cur_u_pending) and str(cur_u_pending) != str(act.unit)
+                    wants_active_pending = bool(act.active) and not bool(meta_pending.get("active"))
+                    if cur_t_pending == int(act.troops or 0) and not unit_changed_pending and not wants_active_pending:
+                        continue
             summary["deferred_budget"] = int(summary.get("deferred_budget", 0)) + 1
             continue
         if not is_managed_dead_farm_list(act.to_list, prefix=list_prefix):

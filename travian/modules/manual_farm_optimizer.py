@@ -1517,6 +1517,12 @@ def build_manual_optimization_plan(
         saved = a.from_troops - a.to_troops
         return (6 if saved > 0 else 7, -saved, a.list_id, f"{a.x}|{a.y}")
 
+    # 21-2C (#2168) 88|-74 is waiting for Peter's troop decision (t6 434 -> 490 -> 506).
+    # manual_opt is the only writer of this manual list; hold every action on that row.
+    actions = [
+        a for a in actions
+        if not (int(a.village_id) == 7739 and int(a.x) == 88 and int(a.y) == -74)
+    ]
     actions.sort(key=_act_priority)
     return ManualOptimizationPlan(
         lists_inspected=len(opt_lists),
