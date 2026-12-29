@@ -66,6 +66,10 @@ BUILDING_LABELS: dict[str, tuple[str, ...]] = {
 ELIGIBLE_CATAPULT_STATES: frozenset[str] = frozenset({
     STATE_SCOUTED_READY,
     STATE_ACTIVE,
+    # Stale-intel requeue parks the target here until a defense scout returns.
+    # Once that intel is fresh again, demolition must be allowed even if the
+    # state has not yet been rewritten to scouted_ready.
+    "scout_def_queued",
 })
 
 DEFAULT_MAX_DEFENSE_INTEL_AGE_HOURS: float = 24.0
@@ -325,8 +329,11 @@ def is_alliance_catapult_allowed(
 def select_target_building(target: dict) -> tuple[str, int, int] | None:
     """Pick the highest-level Residence / Palace / Command Center (> 0) to demolish."""
     candidates: list[tuple[int, str, int]] = []
+    _capital = bool(target.get("_is_capital") or target.get("is_capital"))
     for btype in (("palace", "command_center", "residence", "wall") if target.get("_allow_wall")
                   else ("palace", "command_center", "residence")):
+        if _capital and btype == "palace":
+            continue
         col = BUILDING_COLUMN[btype]
         raw = target.get(col)
         if raw is None:

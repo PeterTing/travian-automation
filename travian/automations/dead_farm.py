@@ -957,6 +957,22 @@ def _add_slot_to_managed_list_ui(
                     break
         except Exception as exc:
             print(f"dead_farm: failed post-add deactivate for {list_name} {x}|{y}: {exc}", flush=True)
+    # Saving the dialog is not proof the row exists. A false success counted ui_added
+    # while lootable targets such as -3|53 stayed absent, and the DB name was later cleared.
+    try:
+        from travian.modules.farm_list_ui import find_slot_id_in_dom
+        found = None
+        for _poll in range(6):
+            found = find_slot_id_in_dom(page, int(list_id), int(x), int(y))
+            if found is not None:
+                break
+            page.wait_for_timeout(120)
+        if found is None:
+            print(f"dead_farm: add not present after save {list_name} {x}|{y}", flush=True)
+            return False
+    except Exception as exc:
+        print(f"dead_farm: add verify failed {list_name} {x}|{y}: {type(exc).__name__}: {exc}", flush=True)
+        return False
     return True
 
 
@@ -4975,7 +4991,9 @@ def run_dead_farm_cycle(
                 continue
             # Allocated-but-absent targets still need an add: surplus rebalance can count
             # them while the UI never writes the row.
-            if str(_t.get("state") or "") != "scouted_ready":
+            # Stale-intel requeues move lootable absent targets to scout_def_queued.
+            # They still need a farm-list row; do not drop them from absent adds.
+            if str(_t.get("state") or "") not in ("scouted_ready", "scout_def_queued", "scout_res_queued"):
                 continue
             if _t.get("has_defenders") not in (0, False):
                 continue
@@ -5628,6 +5646,21 @@ def run_dead_farm_cycle(
             _cata_pop_drops = db.population_drops_since(server, _cata_def_scout_at)
             _cata_ever_hauled = db.villages_with_positive_wci_haul(server)
             _cata_targets = db.list_targets(server)
+            _capital_ids: set[int] = set()
+            try:
+                with db._connect() as _cap_conn:
+                    _cap_day = _cap_conn.execute(
+                        "SELECT MAX(snapshot_date) FROM village_snapshots WHERE server = ?",
+                        (server,),
+                    ).fetchone()[0]
+                    if _cap_day:
+                        for _cap_row in _cap_conn.execute(
+                            "SELECT village_id FROM village_snapshots WHERE server = ? AND snapshot_date = ? AND is_capital = 1",
+                            (server, _cap_day),
+                        ):
+                            _capital_ids.add(int(_cap_row[0]))
+            except Exception as _cap_exc:
+                print(f"dead_farm: capital lookup skipped {type(_cap_exc).__name__}: {_cap_exc}", flush=True)
             # Observation targets whose residence/palace/CC are gone may have their wall demolished
             # (Peter 2026-12-23: 判斷是不是要拆行宮/城牆). Only rows marked observation_wall_target.
             # Attach defense-scout freshness, post-scout pop drops, and prior WCI haul so stale or
@@ -5635,12 +5668,16 @@ def run_dead_farm_cycle(
             _cata_targets = [
                 dict(
                     _t,
+                    _is_capital=int(_t["village_id"]) in _capital_ids,
                     _allow_wall=(
                         str(_t.get("fail_reason") or "") == "observation_wall_target"
                         or (
                             int(_t.get("wall_level") or 0) > 0
                             and int(_t.get("residence_level") or 0) <= 0
-                            and int(_t.get("palace_level") or 0) <= 0
+                            and (
+                                int(_t["village_id"]) in _capital_ids
+                                or int(_t.get("palace_level") or 0) <= 0
+                            )
                             and int(_t.get("command_center_level") or 0) <= 0
                         )
                     ),
@@ -5650,6 +5687,16 @@ def run_dead_farm_cycle(
                 )
                 for _t in _cata_targets
             ]
+            _capital_palace = [
+                f"{_t['x']}|{_t['y']}"
+                for _t in _cata_targets
+                if _t.get("_is_capital") and int(_t.get("palace_level") or 0) > 0
+            ]
+            if _capital_palace:
+                print(
+                    "dead_farm: capital palace cannot be demolished " + ",".join(_capital_palace[:20]),
+                    flush=True,
+                )
             _cata_locked_pids: set[int] = set()
             _cata_locked_xy: set[tuple[int, int]] = set()
             try:
@@ -5734,7 +5781,10 @@ def run_dead_farm_cycle(
                     continue
                 from travian.modules.observation_scout import _resources as _cq_res, lootable_above_cranny as _cq_loot
                 _cq_l = _cq_loot(_cq_res(_ct))
-                if _cq_l is not None and _cq_l <= 0:
+                # lootable == 0 only means the current stock is inside the cranny.
+                # If a wall or residence is still standing, still refresh defense intel
+                # so demolition can proceed. cranny > warehouse is already excluded above.
+                if _cq_l is not None and _cq_l <= 0 and _cata_sel_bldg(_ct) is None:
                     continue
                 _blk_q = _cata_intel_block(_ct, now=ts, max_intel_age_hours=cata_max_intel_age, require_fresh_intel=True)
                 if _blk_q:

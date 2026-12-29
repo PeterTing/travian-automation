@@ -1547,6 +1547,45 @@ def build_manual_optimization_plan(
                 umap, _, _ = _raiding_units_map(sl.get("troops") or {})
                 if not umap:
                     continue
+                # 2026-12-29 cap_to_affordable filled small manual rows up to the whole
+                # affordable stock (for example 74|119 t1=18 -> t1=1816). Restore the
+                # pre-cap count when the row is still sitting on that inflated value.
+                _restore = {
+                    (74, 119): ("t1", 18, 1816),
+                    (4, 94): ("t1", 14, 1816),
+                    (66, 104): ("t1", 6, 1816),
+                    (47, 42): ("t1", 4, 1816),
+                    (-58, 78): ("t1", 3, 1816),
+                    (-76, 75): ("t1", 3, 1816),
+                    (-80, 73): ("t1", 3, 1816),
+                    (-91, 67): ("t1", 3, 1816),
+                    (131, -46): ("t4", 16, 730),
+                }
+                _rk = (int(sl["x"]), int(sl["y"]))
+                _rv = _restore.get(_rk)
+                if _rv and len(umap) == 1 and int(umap.get(_rv[0]) or 0) == _rv[2]:
+                    _ru, _rn, _inflated = _rv
+                    _afford = int(budget.get(_ru, 0) or 0)
+                    if _afford > 0:
+                        _rn = min(_rn, _afford)
+                    if _rn > 0 and _rn < _inflated:
+                        extra.append(ManualSlotAction(
+                            action="update_troops",
+                            list_id=lid,
+                            list_name=str(fl.get("name") or "").strip(),
+                            village_id=svid,
+                            slot_id=sl["slot_id"],
+                            x=int(sl["x"]),
+                            y=int(sl["y"]),
+                            unit=_ru,
+                            from_troops=_inflated,
+                            to_troops=_rn,
+                            reason="restore_cap_regression",
+                            detail=f"restore inflated {_ru}{_inflated} -> {_ru}{_rn}",
+                            from_troops_map={_ru: _inflated},
+                            to_troops_map={_ru: _rn},
+                        ))
+                        continue
                 key = (lid, str(sl["slot_id"]))
                 prev = planned.get(key)
                 if prev is not None and prev.to_troops_map:
@@ -1581,7 +1620,29 @@ def build_manual_optimization_plan(
                         best_n = afford_n
                 if not best_u or best_n <= 0:
                     continue
+                # Keep the row's current carry demand. Do not fill the whole affordable
+                # army when the current unit is simply missing from the surplus budget.
+                cur_carry = 0
+                for u, cnt in umap.items():
+                    st = get_unit_stats(tribe, str(u)) if tribe else None
+                    cur_carry += int((st or {}).get("carry") or 0) * int(cnt or 0)
+                best_st = get_unit_stats(tribe, best_u) if tribe else None
+                best_unit_carry = int((best_st or {}).get("carry") or 0)
+                if best_unit_carry > 0 and cur_carry > 0:
+                    need_n = max(1, (cur_carry + best_unit_carry - 1) // best_unit_carry)
+                    best_n = min(best_n, need_n)
+                # If the current unit itself is still affordable, never switch upward.
+                same_unit = None
+                if len(umap) == 1:
+                    same_unit = next(iter(umap))
+                if same_unit and int(budget.get(same_unit, 0) or 0) > 0:
+                    best_u = same_unit
+                    best_n = min(int(umap[same_unit]), int(budget.get(same_unit, 0) or 0))
+                if best_n <= 0:
+                    continue
                 cur_total = sum(int(v or 0) for v in umap.values())
+                if best_n >= cur_total and best_u in umap and int(umap.get(best_u) or 0) == best_n:
+                    continue
                 if prev is not None:
                     drop_keys.add(key)
                 extra.append(ManualSlotAction(
@@ -1743,7 +1804,7 @@ def apply_manual_optimization_plan(
     # Run safety deactivates/deletes/activates and full-bag upsizes before routine downsizings,
     # grouping same-list edits together to avoid redundant list expand/scroll thrashing.
     def _act_prio(a: ManualSlotAction) -> tuple[int, int]:
-        if a.action == "update_troops" and a.reason == "cap_to_affordable":
+        if a.action == "update_troops" and a.reason in ("cap_to_affordable", "restore_cap_regression"):
             p = 0
         elif a.action in ("deactivate", "delete"):
             p = 1

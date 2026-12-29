@@ -615,6 +615,23 @@ def plan_next_scouts(
     actions: list[ScoutAction] = []
     targets = store.list_targets(server)
 
+    def _demolition_scout_rank(target: dict) -> int:
+        state = str(target.get("state") or "")
+        if state not in (STATE_SCOUT_DEF_QUEUED, "scout_res_queued"):
+            return 2
+        standing = (
+            int(target.get("wall_level") or 0) > 0
+            or int(target.get("residence_level") or 0) > 0
+            or int(target.get("palace_level") or 0) > 0
+            or int(target.get("command_center_level") or 0) > 0
+        )
+        return 0 if standing else 1
+
+    # Queued defense intel for a standing wall/residence must not starve behind
+    # lower village_id candidates. Those queued states are also ineligible for
+    # catapults until the scout returns, so demolition stalls (live -148|-77).
+    targets = sorted(targets, key=_demolition_scout_rank)
+
     for target in targets:
         if len(actions) >= limit:
             break
