@@ -2079,7 +2079,7 @@ def apply_manual_optimization_plan(
     # Run safety deactivates/deletes/activates and full-bag upsizes before routine downsizings,
     # grouping same-list edits together to avoid redundant list expand/scroll thrashing.
     def _act_prio(a: ManualSlotAction) -> tuple[int, int]:
-        if a.action == "update_troops" and a.reason in ("cap_to_affordable", "restore_cap_regression"):
+        if a.action == "update_troops" and a.reason in ("cap_to_affordable", "restore_cap_regression", "restore_home_cap_cut"):
             p = 0
         elif a.action in ("deactivate", "delete"):
             p = 1
