@@ -23,6 +23,9 @@ def enqueue_due(tasks, inflight, now: float | None = None) -> None:
             # The pass writes the real wake time from each list's 9–11 minute clock.
             # This 20s value only applies if that write does not happen.
             delay = 20
+        elif module.name in ("oasis_clear", "farm_trim"):
+            # The queued task itself prevents duplicates; run short follow-up jobs promptly.
+            delay = 5
         else:
             low, high = sorted((int(auto["interval_min"]), int(auto["interval_max"])))
             delay = random.randint(low, high)

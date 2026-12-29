@@ -14,7 +14,10 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PATH = ROOT / "data" / "browser_scheduler.sqlite3"
-CHUNK_SECONDS = {"farm_list": 120.0, "dead_farm": 180.0, "report_collector": 60.0}
+CHUNK_SECONDS = {"farm_list": 120.0, "dead_farm": 180.0, "report_collector": 60.0,
+                 "oasis_clear": 120.0, "farm_trim": 90.0}
+# These jobs share the farm planning state, so only one may hold it, including while suspended.
+FARM_STATE_JOBS = ("farm_list", "oasis_clear", "farm_trim")
 TZ = ZoneInfo("Asia/Taipei")
 
 
@@ -62,6 +65,11 @@ class PersistentFairQueue:
                 (time.time(),),
             )
             pending = c.execute("SELECT COUNT(*) FROM browser_tasks").fetchone()[0]
+            for r in c.execute("SELECT id,checkpoint_json FROM browser_tasks").fetchall():
+                cp = json.loads(r["checkpoint_json"] or "{}")
+                if cp.pop("_suspended", None) is not None:
+                    c.execute("UPDATE browser_tasks SET checkpoint_json=? WHERE id=?",
+                              (json.dumps(cp, ensure_ascii=False), r["id"]))
         if n or pending:
             print(f"[{stamp()}] browser scheduler restored pending={pending} interrupted={n}", flush=True)
 
@@ -117,13 +125,27 @@ class PersistentFairQueue:
             while True:
                 with self._db() as c:
                     # Round-robin between task kinds; FIFO within one kind.
-                    row = c.execute(
+                    candidates = c.execute(
                         """SELECT t.* FROM browser_tasks t
                            LEFT JOIN browser_service s ON s.group_name=t.group_name
                            WHERE t.status='queued' AND t.id IN (
                                SELECT MIN(id) FROM browser_tasks WHERE status='queued' GROUP BY group_name)
-                           ORDER BY COALESCE(s.served, 0) ASC, t.id ASC LIMIT 1"""
-                    ).fetchone()
+                           ORDER BY COALESCE(s.served, 0) ASC, t.id ASC"""
+                    ).fetchall()
+                    active_owners = set()
+                    for t in c.execute(
+                        "SELECT id,group_name,status,checkpoint_json FROM browser_tasks WHERE group_name IN (?,?,?)",
+                        FARM_STATE_JOBS,
+                    ):
+                        if t["status"] == "running" or (json.loads(t["checkpoint_json"] or "{}")).get("_suspended"):
+                            active_owners.add(int(t["id"]))
+                    row = None
+                    for candidate in candidates:
+                        if (candidate["group_name"] in FARM_STATE_JOBS and active_owners
+                                and int(candidate["id"]) not in active_owners):
+                            continue
+                        row = candidate
+                        break
                     if row is not None:
                         seq = c.execute("SELECT COALESCE(MAX(served),0)+1 FROM browser_service").fetchone()[0]
                         c.execute(
@@ -148,6 +170,13 @@ class PersistentFairQueue:
 
     def start_run(self, task: dict, started: float) -> int:
         with self._db() as c:
+            tid = int(task["_scheduler_id"])
+            r = c.execute("SELECT checkpoint_json FROM browser_tasks WHERE id=?", (tid,)).fetchone()
+            if r is not None:
+                cp = json.loads(r["checkpoint_json"] or "{}")
+                if cp.pop("_suspended", None) is not None:
+                    c.execute("UPDATE browser_tasks SET checkpoint_json=? WHERE id=?",
+                              (json.dumps(cp, ensure_ascii=False), tid))
             cur = c.execute(
                 "INSERT INTO browser_runs(task_id,group_name,started_at,status) VALUES (?,?,?,'running')",
                 (int(task["_scheduler_id"]), str(task.get("function") or ""), started),
@@ -159,6 +188,13 @@ class PersistentFairQueue:
             c.execute("UPDATE browser_runs SET finished_at=?,status=?,detail=? WHERE id=?",
                       (time.time(), status, detail[:300], run_id))
             tid = int(task["_scheduler_id"])
+            if status == "paused" and str(task.get("function") or "") in FARM_STATE_JOBS:
+                r = c.execute("SELECT checkpoint_json FROM browser_tasks WHERE id=?", (tid,)).fetchone()
+                if r is not None:
+                    cp = json.loads(r["checkpoint_json"] or "{}")
+                    cp["_suspended"] = True
+                    c.execute("UPDATE browser_tasks SET checkpoint_json=? WHERE id=?",
+                              (json.dumps(cp, ensure_ascii=False), tid))
             if status in ("paused", "interrupted"):
                 c.execute("UPDATE browser_tasks SET status='queued' WHERE id=?", (tid,))
             else:
@@ -173,6 +209,7 @@ class SliceContext:
         self.page = page
         self.parent = parent
         self.checkpoint = task.get("_checkpoint") or {}
+        self.checkpoint.pop("_suspended", None)
         self.recovering = bool(self.checkpoint)
         self.started = time.monotonic()
         self.budget = CHUNK_SECONDS.get(str(task.get("function")), 180.0)
@@ -181,6 +218,7 @@ class SliceContext:
         self.resume_callback = None
         self.ui_depth = 0
         self.switches = 0
+        self.paused_total = 0.0
 
     def save(self) -> None:
         self.scheduler.save_checkpoint(int(self.task["_scheduler_id"]), self.checkpoint)
@@ -207,10 +245,12 @@ class SliceContext:
         self.save()
         self.suspended = True
         self.switches += 1
+        paused_at = time.monotonic()
         try:
             self.parent.switch()
         finally:
             self.suspended = False
+            self.paused_total += time.monotonic() - paused_at
         self.started = time.monotonic()
         if self.resume_callback:
             self.resume_callback()

@@ -13,6 +13,19 @@ from travian.modules.farm_send import SendLane
 NOW = 1_798_283_588.0
 
 
+def _make_save_stub(saved_state):
+    from travian.modules import farm_list as module
+    def save(state, *, force=False):
+        batch = module._rule_batches.get(module._execution_id())
+        if not force and batch is not None and batch["state"] is state:
+            batch["dirty"] = True
+            return
+        module._save_rules_now(state)
+        if batch is not None and batch["state"] is state:
+            batch["dirty"] = False
+    return save
+
+
 class FakePage:
     url = "https://example.test/building?id=16&tt=99"
 
@@ -130,7 +143,8 @@ class TestVillagePlanClockSync(unittest.TestCase):
             "send_clear_wave": lambda *a, **kw: {"ok": False},
             "send_rows": lambda *a, **kw: {"ok": True, "arrivals": []},
             "send_round": lambda *a, **kw: 60.0,
-            "_save_rules": lambda state: saved_state.update(rules.normalize_rules(state)),
+            "_save_rules_now": lambda state: saved_state.update(rules.normalize_rules(state)),
+            "_save_rules": _make_save_stub(saved_state),
             "_save_patrol": lambda patrol: None,
             "_world_speed": lambda: 1.0,
         }
@@ -247,7 +261,8 @@ class TestSpeedProbeRefreshesHomeAndClocks(unittest.TestCase):
             "activate_slot": lambda page, lid, sid: "opened",
             "send_clear_wave": fake_probe_send,
             "send_round": lambda *a, **kw: 60.0,
-            "_save_rules": lambda state: saved_state.update(rules.normalize_rules(state)),
+            "_save_rules_now": lambda state: saved_state.update(rules.normalize_rules(state)),
+            "_save_rules": _make_save_stub(saved_state),
             "_save_patrol": lambda patrol: None,
             "_world_speed": lambda: 1.0,
         }

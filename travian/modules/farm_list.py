@@ -3,6 +3,7 @@
 import random
 import re
 import time
+from contextlib import contextmanager
 
 from travian.browser import WAIT_FOR_TIMEOUT_MS
 from travian.browser_scheduler import ui_operation as _scheduled_ui_operation
@@ -1147,7 +1148,7 @@ def _refresh_clocks_from_store(state: dict) -> None:
     state["meta"] = clocks["meta"]
 
 
-def _save_rules(state: dict) -> None:
+def _save_rules_now(state: dict) -> None:
     """Write the check lane's rules state without undoing what the send lane wrote meanwhile."""
 
     def mutate(data):
@@ -1271,6 +1272,69 @@ CLEAR_SKIP_TEXT = {
 }
 
 
+REOPEN_BATCH_SIZE = 5
+CLEAR_JOB_SECONDS = 120.0
+TRIM_JOB_SECONDS = 180.0
+TRIM_INITIAL_SECONDS = 30.0
+_rule_batches: dict = {}
+
+
+def _scheduler_stamp(ts: float | None = None) -> str:
+    from travian.browser_scheduler import stamp
+    return stamp(ts)
+
+
+def _execution_id():
+    try:
+        import greenlet
+        return id(greenlet.getcurrent())
+    except ImportError:
+        import threading
+        return threading.get_ident()
+
+
+def _save_rules(state: dict, *, force: bool = False) -> None:
+    batch = _rule_batches.get(_execution_id())
+    if not force and batch is not None and batch["state"] is state:
+        batch["dirty"] = True
+        return
+    _save_rules_now(state)
+    if batch is not None and batch["state"] is state:
+        batch["dirty"] = False
+
+
+@contextmanager
+def _batch_rules(state: dict):
+    eid = _execution_id()
+    existing = _rule_batches.get(eid)
+    if existing is not None and existing["state"] is state:
+        yield existing
+        return
+    batch = {"state": state, "dirty": False}
+    _rule_batches[eid] = batch
+    try:
+        yield batch
+    finally:
+        if existing is None:
+            _rule_batches.pop(eid, None)
+        else:
+            _rule_batches[eid] = existing
+        if batch["dirty"]:
+            _save_rules_now(state)
+
+
+def _active_elapsed(started: float, paused_before: float) -> float:
+    from travian import browser_scheduler
+    ctx = browser_scheduler.current_context()
+    paused = (getattr(ctx, "paused_total", 0.0) - paused_before) if ctx is not None else 0.0
+    return max(0.0, time.monotonic() - started - paused)
+
+
+def _paused_total() -> float:
+    from travian import browser_scheduler
+    return float(getattr(browser_scheduler.current_context(), "paused_total", 0.0) or 0.0)
+
+
 def start_due_farm_lists(
     page,
     *,
@@ -1281,6 +1345,8 @@ def start_due_farm_lists(
     now: float | None = None,
     startup: bool = False,
     lane: SendLane | None = None,
+    separate_jobs: bool = False,
+    job: str | None = None,
 ) -> dict:
     """One check round: reload the lists and apply the oasis and non-oasis rules.
 
@@ -1306,8 +1372,23 @@ def start_due_farm_lists(
     refused_handled.clear()
     alerts = Alerts(state, now)
     held: set[str] = set()
+    round_started = time.time()
+    active_started = time.monotonic()
+    paused_before = _paused_total()
+    label = job or "check"
+    print(f"[{_scheduler_stamp(round_started)}] farm round start job={label} startup={startup}", flush=True)
     try:
-        result = _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held, live_clock=live_clock)
+        result = _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held,
+                             live_clock=live_clock, separate_jobs=separate_jobs, job=job)
+        round_finished = time.time()
+        print(
+            f"[{_scheduler_stamp(round_finished)}] farm round finish job={label} "
+            f"start={_scheduler_stamp(round_started)} wall={round_finished-round_started:.1f}s "
+            f"active={_active_elapsed(active_started, paused_before):.1f}s "
+            f"opened={result.get('opened', 0)} cleared={result.get('cleared', 0)} "
+            f"clear_queued={len(state.get('clear_queue') or {})} trim_queued={len(state.get('trim_queue') or {})}",
+            flush=True,
+        )
         result["alert_text"] = alerts.render()
         _save_rules(state)
     except Exception:
@@ -1387,7 +1468,8 @@ def _rewrite_unavailable_oasis_units(page, village_key, oasis_rows, owned) -> in
 
 
 
-def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held, *, live_clock: bool = False) -> dict:
+def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held, *, live_clock: bool = False,
+                separate_jobs: bool = False, job: str | None = None) -> dict:
     last_sent = {str(key): float(value) for key, value in (last_sent or {}).items()}
 
     def hold(keys) -> None:
@@ -1466,7 +1548,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     _slice = _bs.current_context()
     if _slice is not None:
         def _save_slice():
-            _save_rules(state)
+            _save_rules(state, force=True)
             _save_patrol(patrol_state)
         def _resume_slice():
             open_farm_lists(page, fresh=True)
@@ -1475,26 +1557,30 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         _slice.save_callback = _save_slice
         _slice.resume_callback = _resume_slice
 
-    # Central admission policy: re-evaluate every existing row, including active ones, before planning.
+    job_skip_admission = bool(job)
     admission_changed = False
-    try:
-        from travian.modules import target_admission
-        admission_result = target_admission.enforce(page, lists, slots, kinds, state)
-        by_list = {}
-        for slot in slots:
-            by_list.setdefault(str(slot.get("list_id")), []).append(slot)
-        for rows in by_list.values():
-            rows.sort(key=lambda slot: (slot.get("order") is None, slot.get("order") or 0))
-        adm_changed = bool(admission_result["deleted"] or admission_result["deactivated"] or admission_result["moved"])
-        admission_changed = adm_changed
-    except Exception as error:
-        print(f"farm admission failed: {type(error).__name__}: {error}", flush=True)
-        admission_result = {}
-    if admission_changed:
-        stats_admission_closed = len(admission_result.get("deactivated") or [])
-        _save_rules(state)
-    else:
-        stats_admission_closed = 0
+    stats_admission_closed = 0
+    if not job_skip_admission:
+        # Central admission policy: re-evaluate every existing row, including active ones, before planning.
+        admission_changed = False
+        try:
+            from travian.modules import target_admission
+            admission_result = target_admission.enforce(page, lists, slots, kinds, state)
+            by_list = {}
+            for slot in slots:
+                by_list.setdefault(str(slot.get("list_id")), []).append(slot)
+            for rows in by_list.values():
+                rows.sort(key=lambda slot: (slot.get("order") is None, slot.get("order") or 0))
+            adm_changed = bool(admission_result["deleted"] or admission_result["deactivated"] or admission_result["moved"])
+            admission_changed = adm_changed
+        except Exception as error:
+            print(f"farm admission failed: {type(error).__name__}: {error}", flush=True)
+            admission_result = {}
+        if admission_changed:
+            stats_admission_closed = len(admission_result.get("deactivated") or [])
+            _save_rules(state)
+        else:
+            stats_admission_closed = 0
 
     # Single unified troop snapshot per round: /village/statistics/troops (total)
     # + rally-point filter=3 (own troops at home).
@@ -1506,14 +1592,32 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         if fl.get("village_id") is not None and str(fl["id"]) not in _snapshot_disabled
         and by_list.get(str(fl["id"]))
     })
-    troop_snap = fetch_troop_snapshot(page, rally_villages=_snapshot_villages)
-    troop_ledger.save_snapshot(troop_snap)
-    troop_ledger.remember_sources(lists)
+    troop_snap = troop_ledger.load_snapshot(max_age=30 * 60) if job else None
+    if troop_snap is None:
+        troop_snap = fetch_troop_snapshot(page, rally_villages=_snapshot_villages)
+        troop_ledger.save_snapshot(troop_snap)
+        troop_ledger.remember_sources(lists)
     if troop_snap.total:
         for _svid, _stot in troop_snap.total.items():
             if _stot:
                 state.setdefault("plan_total", {})[str(_svid)] = dict(_stot)
 
+
+    from travian.modules import oasis_cache as _oasis_cache
+    from travian.modules import oasis_combat as _oasis_combat
+    oasis_cache = _oasis_cache.OasisCache(
+        page, slots, state, read_oasis_animals,
+        enabled=(read_oasis_animals is _oasis_combat.read_oasis_animals
+                 and _oasis_cache.OasisCache._supports_batch(page)),
+    )
+    clear_started = time.monotonic()
+    clear_paused = _paused_total()
+    clear_attempted = [0]
+
+    def clear_budget_exhausted() -> bool:
+        if not job or not clear_attempted[0]:
+            return False
+        return _active_elapsed(clear_started, clear_paused) >= CLEAR_JOB_SECONDS
 
     plans: dict[str, dict | None] = {}
     pending_need: dict[str, dict] = {}
@@ -1877,10 +1981,31 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         if changed:
             _save_rules(state)
 
-    def send_due_follows() -> None:
+    def _send_due_follows_once() -> None:
         current = {row_key(slot): slot for slot in slots}
         follow_left_page = False
-        for key, item in list(state["follow_after"].items()):
+        follow_items = list(state["follow_after"].items())
+        for follow_index, (key, item) in enumerate(follow_items):
+            if follow_index % REOPEN_BATCH_SIZE == 0:
+                batch_state = _rule_batches.get(_execution_id())
+                if follow_index and batch_state and batch_state["dirty"]:
+                    _save_rules(state, force=True)
+                due_slots = []
+                for fk, fi in follow_items[follow_index:follow_index + REOPEN_BATCH_SIZE]:
+                    fs = current.get(fk)
+                    if fs is None or str(fk).split(":", 1)[0] in disabled_lists:
+                        continue
+                    if not fs.get("active") and not fi.get("reactivate"):
+                        continue
+                    ft = time.time()
+                    fw = outbound_clearing_wave(state, fk, ft)
+                    if ft < float(fi.get("not_before") or 0):
+                        continue
+                    if fw is not None and ft < float(fw["lands_at"]) + FOLLOW_MARGIN_SECONDS:
+                        continue
+                    due_slots.append(fs)
+                if due_slots:
+                    oasis_cache.prefetch(due_slots)
             if str(key).split(":", 1)[0] in disabled_lists:
                 state["follow_after"].pop(key, None)
                 continue
@@ -1920,10 +2045,13 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             if slot.get("x") is not None and slot.get("y") is not None and hasattr(page, "goto"):
                 lane.yield_to_send()
                 try:
-                    oasis_info = read_oasis_animals(page, int(slot["x"]), int(slot["y"])) or {}
+                    before_nav = oasis_cache.stats["fallback"]
+                    oasis_info = oasis_cache.read(page, int(slot["x"]), int(slot["y"])) or {}
                 except Exception as error:
                     oasis_info = {"status": "unreadable", "reason": type(error).__name__, "animals": {}}
-                follow_left_page = True
+                    before_nav = -1
+                if not oasis_cache.enabled or oasis_cache.stats["fallback"] != before_nav:
+                    follow_left_page = True
                 ostatus = oasis_info.get("status") or "unreadable"
                 if ostatus == "occupied":
                     state["ownership"][key] = now_follow
@@ -2010,11 +2138,20 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         if follow_left_page:
             open_farm_lists(page, fresh=True)
 
+    def send_due_follows() -> None:
+        with _batch_rules(state):
+            _send_due_follows_once()
+
     def farm_rows(farm_list, rows) -> None:
-        for slot in rows:
-            action = farm_row_action(slot, state)
-            if action == "close":
-                close_row(farm_list, slot, "sword", "sword", slot_color(slot))
+        with _batch_rules(state):
+            for index, slot in enumerate(rows):
+                action = farm_row_action(slot, state)
+                if action == "close":
+                    close_row(farm_list, slot, "sword", "sword", slot_color(slot))
+                if (index + 1) % REOPEN_BATCH_SIZE == 0:
+                    batch = _rule_batches.get(_execution_id())
+                    if batch and batch["dirty"]:
+                        _save_rules(state, force=True)
 
     def follow_single(farm_list, slot, tribe) -> None:
         """Release a reopened row to the next scheduled Start all; never send it by itself."""
@@ -2029,165 +2166,219 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         _save_rules(state)
         print(f"farm follow queued for start_all {farm_list.get('name')} {slot['x']}|{slot['y']}", flush=True)
 
-    def oasis_rows(farm_list, rows, *, closes_only: bool = False) -> None:
+    def _batched_oasis(fn):
+        import functools
+
+        @functools.wraps(fn)
+        def wrapped(*args, **kwargs):
+            with _batch_rules(state):
+                result = fn(*args, **kwargs)
+                batch = _rule_batches.get(_execution_id())
+                if batch is not None and state.get("clear_queue"):
+                    batch["dirty"] = True
+                return result
+        return wrapped
+
+    @_batched_oasis
+    def oasis_rows(farm_list, rows, *, closes_only: bool = False, phase: str = "open") -> None:
         """Apply the oasis rules to one list."""
         list_id = str(farm_list["id"])
         village_id = farm_list.get("village_id")
         village_key = str(village_id or "")
-        actions = {row_key(slot): oasis_row_action(slot, state, now) for slot in rows}
-        for slot in rows:
-            gkey = row_key(slot)
-            if slot.get("active") and actions[gkey] == "ok" and gkey in state["grace"]:
-                if grace_status(slot, state["grace"].get(gkey), now) != "waiting":
-                    state["grace"].pop(gkey, None)
-                    (state.get("clear_meta") or {}).pop(gkey, None)
-        for slot in rows:
-            if slot.get("active") and slot_color(slot) in ("red", "yellow"):
-                wkey = row_key(slot)
-                now_wait = time.time()
-                wait_item = (state.get("follow_after") or {}).get(wkey)
-                wave = outbound_clearing_wave(state, wkey, now_wait)
-                if wave is not None and now_wait < float(wave["lands_at"]) + FOLLOW_MARGIN_SECONDS:
-                    floor_nb = float(wave["lands_at"]) + FOLLOW_MARGIN_SECONDS
-                    if isinstance(wait_item, dict):
-                        if float(wait_item.get("not_before") or 0) < floor_nb:
-                            wait_item["not_before"] = floor_nb
-                    elif actions.get(wkey) != "grace":
-                        w_tribe = tribe_of(village_key)
-                        w_factor, w_level = speed_inputs(state, village_key, now_wait)
-                        w_follow_leg = one_way_seconds(
-                            slot.get("distance"),
-                            slowest_speed(w_tribe, slot.get("troops") or {}),
-                            world_speed,
-                            w_factor,
-                            w_level,
-                        )
-                        if w_follow_leg is None or now_wait + float(w_follow_leg) < floor_nb:
-                            wait_item = {
-                                "not_before": floor_nb,
-                                "list_id": str(slot["list_id"]),
-                                "slot_id": str(slot["slot_id"]),
-                                "reactivate": True,
-                            }
-                            state["follow_after"][wkey] = wait_item
-                            hold([wkey])
-                if isinstance(wait_item, dict) and now_wait < float(wait_item.get("not_before") or 0):
-                    if close_row(farm_list, slot, "clearing_wait", None):
-                        wait_item["reactivate"] = True
-                        _save_rules(state)
+        action_rows = rows if phase != "clear" else by_list.get(list_id, rows)
+        actions = {row_key(slot): oasis_row_action(slot, state, now) for slot in action_rows}
+        if phase != "clear":
+            for slot in rows:
+                gkey = row_key(slot)
+                if slot.get("active") and actions[gkey] == "ok" and gkey in state["grace"]:
+                    if grace_status(slot, state["grace"].get(gkey), now) != "waiting":
+                        state["grace"].pop(gkey, None)
+                        (state.get("clear_meta") or {}).pop(gkey, None)
+            for slot in rows:
+                if slot.get("active") and slot_color(slot) in ("red", "yellow"):
+                    wkey = row_key(slot)
+                    now_wait = time.time()
+                    wait_item = (state.get("follow_after") or {}).get(wkey)
+                    wave = outbound_clearing_wave(state, wkey, now_wait)
+                    if wave is not None and now_wait < float(wave["lands_at"]) + FOLLOW_MARGIN_SECONDS:
+                        floor_nb = float(wave["lands_at"]) + FOLLOW_MARGIN_SECONDS
+                        if isinstance(wait_item, dict):
+                            if float(wait_item.get("not_before") or 0) < floor_nb:
+                                wait_item["not_before"] = floor_nb
+                        elif actions.get(wkey) != "grace":
+                            w_tribe = tribe_of(village_key)
+                            w_factor, w_level = speed_inputs(state, village_key, now_wait)
+                            w_follow_leg = one_way_seconds(
+                                slot.get("distance"),
+                                slowest_speed(w_tribe, slot.get("troops") or {}),
+                                world_speed,
+                                w_factor,
+                                w_level,
+                            )
+                            if w_follow_leg is None or now_wait + float(w_follow_leg) < floor_nb:
+                                wait_item = {
+                                    "not_before": floor_nb,
+                                    "list_id": str(slot["list_id"]),
+                                    "slot_id": str(slot["slot_id"]),
+                                    "reactivate": True,
+                                }
+                                state["follow_after"][wkey] = wait_item
+                                hold([wkey])
+                    if isinstance(wait_item, dict) and now_wait < float(wait_item.get("not_before") or 0):
+                        if close_row(farm_list, slot, "clearing_wait", None):
+                            wait_item["reactivate"] = True
+                            _save_rules(state)
+                            print(
+                                f"farm close clearing_wait {farm_list.get('name')} {slot['x']}|{slot['y']} "
+                                f"until={int(float(wait_item['not_before']) - now_wait)}s",
+                                flush=True,
+                            )
+            for slot in rows:
+                if slot.get("active") and slot_color(slot) == "yellow":
+                    ykey = row_key(slot)
+                    if not sword_event_seen(state, "oasis_yellow", ykey, slot.get("raid_at")):
+                        alerts.once("oasis_yellow", f"{ykey}:{slot.get('raid_at') or ''}", _describe(farm_list, slot, "yellow"))
+                        sword_event_mark(state, "oasis_yellow", ykey, slot.get("raid_at"), now)
+            for slot in rows:
+                if actions[row_key(slot)] == "close_red":
+                    ckey = row_key(slot)
+                    col = slot_color(slot) if slot_color(slot) in ("red", "yellow") else "red"
+                    meta = (state.get("clear_meta") or {}).pop(ckey, None)
+                    if isinstance(meta, dict):
+                        post_animals = None
+                        if hasattr(page, "goto") and slot.get("x") is not None and slot.get("y") is not None:
+                            try:
+                                before_nav = oasis_cache.stats["fallback"]
+                                post_info = oasis_cache.read(page, int(slot["x"]), int(slot["y"]))
+                                if post_info.get("status") == "ok":
+                                    post_animals = post_info.get("animals")
+                                if not oasis_cache.enabled or oasis_cache.stats["fallback"] != before_nav:
+                                    open_farm_lists(page, fresh=True)
+                            except Exception:
+                                post_animals = None
                         print(
-                            f"farm close clearing_wait {farm_list.get('name')} {slot['x']}|{slot['y']} "
-                            f"until={int(float(wait_item['not_before']) - now_wait)}s",
+                            f"farm close_red animals {farm_list.get('name')} {slot['x']}|{slot['y']} "
+                            f"pre={meta.get('animals')} post={post_animals} travel_s={meta.get('travel_s')}",
                             flush=True,
                         )
-        for slot in rows:
-            if slot.get("active") and slot_color(slot) == "yellow":
-                ykey = row_key(slot)
-                if not sword_event_seen(state, "oasis_yellow", ykey, slot.get("raid_at")):
-                    alerts.once("oasis_yellow", f"{ykey}:{slot.get('raid_at') or ''}", _describe(farm_list, slot, "yellow"))
-                    sword_event_mark(state, "oasis_yellow", ykey, slot.get("raid_at"), now)
-        for slot in rows:
-            if actions[row_key(slot)] == "close_red":
-                ckey = row_key(slot)
-                col = slot_color(slot) if slot_color(slot) in ("red", "yellow") else "red"
-                meta = (state.get("clear_meta") or {}).pop(ckey, None)
-                if isinstance(meta, dict):
-                    post_animals = None
-                    if hasattr(page, "goto") and slot.get("x") is not None and slot.get("y") is not None:
+                    close_row(farm_list, slot, "sword", "oasis_yellow" if col == "yellow" else "oasis_red", col)
+            if closes_only:
+                return
+            # Fragile active oasis row guard (moved from send lane to check-lane planner).
+            if hasattr(page, "goto"):
+                f_tribe = tribe_of(village_key)
+                if f_tribe is not None:
+                    f_checked = state.setdefault("fragile_checked_at", {})
+                    f_smithy, f_snav = smithy_for(village_id, village_key, f_tribe)
+                    f_left_page = bool(f_snav)
+                    f_to_close: list[tuple[dict, str, dict]] = []
+                    fragile_rows = [
+                        row for row in rows
+                        if row.get("active") and actions.get(row_key(row)) == "ok"
+                        and row_key(row) not in closed_now
+                        and row.get("x") is not None and row.get("y") is not None
+                        and now - float(f_checked.get(row_key(row)) or 0) >= 600.0
+                        and oasis_wave_is_fragile(f_tribe, row.get("troops"), smithy_levels=f_smithy)
+                    ]
+                    fragile_rows.sort(key=lambda row: (troop_ledger.distance_of(row), row_key(row)))
+                    fragile_index = {row_key(row): i for i, row in enumerate(fragile_rows)}
+                    for slot in rows:
+                        fkey = row_key(slot)
+                        if not slot.get("active") or actions.get(fkey) != "ok" or fkey in closed_now:
+                            continue
+                        if slot.get("x") is None or slot.get("y") is None:
+                            continue
+                        if not oasis_wave_is_fragile(f_tribe, slot.get("troops"), smithy_levels=f_smithy):
+                            continue
+                        if now - float(f_checked.get(fkey) or 0) < 600.0:
+                            continue
+                        lane.yield_to_send()
+                        fi = fragile_index.get(fkey)
+                        if fi is not None and fi % REOPEN_BATCH_SIZE == 0:
+                            oasis_cache.prefetch(fragile_rows[fi:fi + REOPEN_BATCH_SIZE])
+                        before_nav = oasis_cache.stats["fallback"]
                         try:
-                            post_info = read_oasis_animals(page, int(slot["x"]), int(slot["y"]))
-                            if post_info.get("status") == "ok":
-                                post_animals = post_info.get("animals")
-                            open_farm_lists(page, fresh=True)
+                            f_info = oasis_cache.read(page, int(slot["x"]), int(slot["y"])) or {}
                         except Exception:
-                            post_animals = None
-                    print(
-                        f"farm close_red animals {farm_list.get('name')} {slot['x']}|{slot['y']} "
-                        f"pre={meta.get('animals')} post={post_animals} travel_s={meta.get('travel_s')}",
-                        flush=True,
-                    )
-                close_row(farm_list, slot, "sword", "oasis_yellow" if col == "yellow" else "oasis_red", col)
-        if closes_only:
-            return
-        # Fragile active oasis row guard (moved from send lane to check-lane planner).
-        if hasattr(page, "goto"):
-            f_tribe = tribe_of(village_key)
-            if f_tribe is not None:
-                f_checked = state.setdefault("fragile_checked_at", {})
-                f_smithy, f_snav = smithy_for(village_id, village_key, f_tribe)
-                f_left_page = bool(f_snav)
-                f_to_close: list[tuple[dict, str, dict]] = []
-                for slot in rows:
-                    fkey = row_key(slot)
-                    if not slot.get("active") or actions.get(fkey) != "ok" or fkey in closed_now:
-                        continue
-                    if slot.get("x") is None or slot.get("y") is None:
-                        continue
-                    if not oasis_wave_is_fragile(f_tribe, slot.get("troops"), smithy_levels=f_smithy):
-                        continue
-                    if now - float(f_checked.get(fkey) or 0) < 600.0:
-                        continue
-                    lane.yield_to_send()
-                    try:
-                        f_info = read_oasis_animals(page, int(slot["x"]), int(slot["y"])) or {}
-                    except Exception:
-                        f_info = {"status": "unreadable", "animals": {}}
-                    f_left_page = True
-                    f_status = f_info.get("status") or "unreadable"
-                    if f_status == "occupied":
-                        f_checked[fkey] = now
-                        f_to_close.append((slot, "ownership", {}))
-                    elif f_status == "ok":
-                        f_checked[fkey] = now
-                        f_animals = {k: int(v or 0) for k, v in (f_info.get("animals") or {}).items() if int(v or 0) > 0}
-                        if f_animals:
-                            f_to_close.append((slot, "animals_live", f_animals))
-                if f_left_page:
-                    open_farm_lists(page, fresh=True)
-                for slot, f_reason, f_animals in f_to_close:
-                    fkey = row_key(slot)
-                    if f_reason == "ownership":
-                        state["ownership"][fkey] = now
-                        alerts.once("ownership", fkey, f"{_describe(farm_list, slot)}（巡檢發現綠洲已被佔領，已停發）")
-                        close_row(farm_list, slot, "ownership", None)
+                            f_info = {"status": "unreadable", "animals": {}}
+                            before_nav = -1
+                        if not oasis_cache.enabled or oasis_cache.stats["fallback"] != before_nav:
+                            f_left_page = True
+                        f_status = f_info.get("status") or "unreadable"
+                        if f_status == "occupied":
+                            f_checked[fkey] = now
+                            f_to_close.append((slot, "ownership", {}))
+                        elif f_status == "ok":
+                            f_checked[fkey] = now
+                            f_animals = {k: int(v or 0) for k, v in (f_info.get("animals") or {}).items() if int(v or 0) > 0}
+                            if f_animals:
+                                f_to_close.append((slot, "animals_live", f_animals))
+                    if f_left_page:
+                        open_farm_lists(page, fresh=True)
+                    for slot, f_reason, f_animals in f_to_close:
+                        fkey = row_key(slot)
+                        if f_reason == "ownership":
+                            state["ownership"][fkey] = now
+                            alerts.once("ownership", fkey, f"{_describe(farm_list, slot)}（巡檢發現綠洲已被佔領，已停發）")
+                            close_row(farm_list, slot, "ownership", None)
+                        else:
+                            sig = animals_signature(f_animals)
+                            alerts.once("oasis_animals", f"{fkey}:{sig}", f"{_describe(farm_list, slot)}：{format_animals_zh(f_animals)}")
+                            close_row(farm_list, slot, "animals_live", None)
+                            if fkey in state.get("closed", {}):
+                                state["closed"][fkey]["animals"] = f_animals
+            plan = village_plan(village_id, village_key) if village_id else None
+            # Troops short: every row over the limit closes now. Fewer open rows is fine; too many is not.
+            plan_close = {row_key(slot) for slot in (plan or {}).get("close", []) if str(slot["list_id"]) == list_id}
+            # Plan closes that failed in an earlier round are tried again until they go through.
+            retry_close = state.get("close_retry") or {}
+            for slot in rows:
+                key = row_key(slot)
+                if key in retry_close:
+                    if slot.get("active"):
+                        plan_close.add(key)
                     else:
-                        sig = animals_signature(f_animals)
-                        alerts.once("oasis_animals", f"{fkey}:{sig}", f"{_describe(farm_list, slot)}：{format_animals_zh(f_animals)}")
-                        close_row(farm_list, slot, "animals_live", None)
-                        if fkey in state.get("closed", {}):
-                            state["closed"][fkey]["animals"] = f_animals
-        plan = village_plan(village_id, village_key) if village_id else None
-        # Troops short: every row over the limit closes now. Fewer open rows is fine; too many is not.
-        plan_close = {row_key(slot) for slot in (plan or {}).get("close", []) if str(slot["list_id"]) == list_id}
-        # Plan closes that failed in an earlier round are tried again until they go through.
-        retry_close = state.get("close_retry") or {}
-        for slot in rows:
-            key = row_key(slot)
-            if key in retry_close:
-                if slot.get("active"):
-                    plan_close.add(key)
-                else:
-                    retry_close.pop(key, None)
-        hold(key for key in plan_close)
-        for slot in rows:
-            key = row_key(slot)
-            if key in plan_close and key not in closed_now:
-                if close_row(farm_list, slot, "plan", None):
-                    alerts.always("plan", f"兵力不足，關掉 {farm_list.get('name')} ({slot['x']}|{slot['y']})")
-        skip_follow = set(state.get("follow_after") or {}) | followed_this_round
-        plan_open = [
-            slot for slot in (plan or {}).get("open", [])
-            if str(slot["list_id"]) == list_id
-            and actions.get(row_key(slot)) == "candidate"
-            and row_key(slot) not in skip_follow
-        ]
-        to_clear = [
-            slot for slot in rows
-            if actions[row_key(slot)] == "clear"
-            and row_key(slot) not in closed_now
-            and row_key(slot) not in skip_follow
-        ]
-        to_clear += plan_open
+                        retry_close.pop(key, None)
+            hold(key for key in plan_close)
+            for slot in rows:
+                key = row_key(slot)
+                if key in plan_close and key not in closed_now:
+                    if close_row(farm_list, slot, "plan", None):
+                        alerts.always("plan", f"兵力不足，關掉 {farm_list.get('name')} ({slot['x']}|{slot['y']})")
+        if phase == "clear":
+            queue = state.setdefault("clear_queue", {})
+            queued_rows = [
+                slot for slot in rows
+                if row_key(slot) in queue
+                and (row_key(slot) not in closed_now
+                     or ((state.get("closed") or {}).get(row_key(slot)) or {}).get("reason") == "clear_pending")
+                and row_key(slot) not in (state.get("follow_after") or {})
+            ]
+            plan_open = [slot for slot in queued_rows if queue[row_key(slot)].get("planned")]
+            to_clear = queued_rows
+            saved_led = ledgers.get(int(village_id)) if village_id else None
+            previous_plan = plans.get(village_key)
+            if previous_plan:
+                plan = previous_plan
+            elif saved_led is not None and saved_led.total:
+                plan = {"total": dict(saved_led.total), "oasis_budget": dict(saved_led.oasis_budget)}
+            else:
+                plan = None
+        else:
+            skip_follow = set(state.get("follow_after") or {}) | followed_this_round
+            plan_open = [
+                slot for slot in (plan or {}).get("open", [])
+                if str(slot["list_id"]) == list_id
+                and actions.get(row_key(slot)) == "candidate"
+                and row_key(slot) not in skip_follow
+            ]
+            to_clear = [
+                slot for slot in rows
+                if actions[row_key(slot)] == "clear"
+                and row_key(slot) not in closed_now
+                and row_key(slot) not in skip_follow
+            ]
+            to_clear += plan_open
         if not to_clear:
             return
         tribe = tribe_of(village_key)
@@ -2222,10 +2413,81 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         substitute_ids: set[str] = set()
         substitute_tried: set[str] = set()
         substitute_budget = 0
-        list_candidates = [
-            item for item in rows
-            if not item.get("active") and actions.get(row_key(item)) == "candidate"
-        ]
+        list_candidates = sorted(
+            [
+                item for item in (by_list.get(list_id, []) if phase == "clear" else rows)
+                if not item.get("active") and actions.get(row_key(item)) == "candidate"
+                and not (phase == "clear" and (
+                    row_key(item) in (state.get("clear_queue") or {})
+                    or row_key(item) in closed_now
+                    or row_key(item) in followed_this_round))
+            ],
+            key=lambda item: (troop_ledger.distance_of(item), row_key(item)),
+        )
+        if phase == "clear":
+            queue = state.setdefault("clear_queue", {})
+            substitute_ids.update(k for k in plan_open_ids if (queue.get(k) or {}).get("substitute"))
+            original_plan_open_ids = plan_open_ids - substitute_ids
+
+            def clear_order(item):
+                q = queue.get(row_key(item)) or {}
+                return (float(q.get("attempted_at") or 0) > 0,
+                        troop_ledger.distance_of(item), row_key(item))
+            to_clear.sort(key=clear_order)
+        else:
+            to_clear.sort(key=lambda item: (troop_ledger.distance_of(item), row_key(item)))
+
+        plan_open_keys = {row_key(item) for item in plan_open}
+        direct_pending: list[dict] = []
+        direct_decided: dict[str, float] = {}
+        opened_inactive: set[str] = set()
+
+        def flush_direct(force: bool = False) -> None:
+            nonlocal left_page
+            if not direct_pending or (not force and len(direct_pending) < REOPEN_BATCH_SIZE):
+                return
+            batch = sorted(direct_pending, key=lambda item: (troop_ledger.distance_of(item), row_key(item)))
+            direct_pending.clear()
+            if left_page:
+                open_farm_lists(page, fresh=True)
+                left_page = False
+            changed_direct = False
+            try:
+                for item in batch:
+                    k = row_key(item)
+                    if item.get("active"):
+                        continue
+                    lane.yield_to_send()
+                    ok_open = activate_slot(page, int(item["list_id"]), item["slot_id"])
+                    if not ok_open:
+                        try:
+                            from travian.modules.farm_list_ui import scroll_slot_into_dom
+                            scroll_slot_into_dom(page, int(item["list_id"]), item["slot_id"])
+                            ok_open = activate_slot(page, int(item["list_id"]), item["slot_id"])
+                        except Exception:
+                            ok_open = False
+                    if not ok_open:
+                        alerts.every("close_failed", k, f"直接重開打不開：{_describe(farm_list, item)}")
+                        continue
+                    opened_at = time.time()
+                    item["active"] = True
+                    opened_inactive.add(k)
+                    state["closed"].pop(k, None)
+                    state["grace"].pop(k, None)
+                    state["follow_after"].pop(k, None)
+                    state.setdefault("clear_queue", {}).pop(k, None)
+                    record_row_opened(state, k, opened_at)
+                    stats["opened"] += 1
+                    changed_direct = True
+                    latency = max(0.0, opened_at - direct_decided.get(k, opened_at))
+                    print(
+                        f"[{_bs.stamp(opened_at)}] farm reopen direct {farm_list.get('name')} {item['x']}|{item['y']} -> opened "
+                        f"distance={item.get('distance')} latency={latency:.2f}s",
+                        flush=True,
+                    )
+            finally:
+                if changed_direct:
+                    _save_rules(state)
 
         def queue_substitute(blocked_slot) -> None:
             nonlocal substitute_budget
@@ -2270,14 +2532,88 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 return
 
         tribe_for_plan = tribe_of(village_key)
-        for slot in to_clear:
+
+        def enqueue_clear(item) -> None:
+            k = row_key(item)
+            queue = state.setdefault("clear_queue", {})
+            old = queue.get(k) if isinstance(queue.get(k), dict) else {}
+            active = bool(item.get("active"))
+            if active and k not in closed_now:
+                # Do not leave an unsafe active row available to Start all while clearing waits.
+                if not close_row(farm_list, item, "clear_pending", None):
+                    print(f"farm clear queue close failed {farm_list.get('name')} {item['x']}|{item['y']}", flush=True)
+                    return
+                item["active"] = False
+            queue[k] = {
+                "list_id": list_id,
+                "queued_at": float(old.get("queued_at") or time.time()),
+                "attempted_at": float(old.get("attempted_at") or 0),
+                "planned": k in plan_open_ids,
+                "substitute": k in substitute_ids,
+                "was_active": bool(active or old.get("was_active")),
+            }
+            batch = _rule_batches.get(_execution_id())
+            if batch is not None and batch["state"] is state:
+                batch["dirty"] = True
+
+        def candidates():
+            index = 0
+            previous = None
+            while index < len(to_clear):
+                if previous is not None and phase == "clear":
+                    state.setdefault("clear_queue", {}).pop(previous, None)
+                    previous = None
+                item = to_clear[index]
+                if phase == "clear" and clear_budget_exhausted():
+                    print(
+                        f"farm clear job budget reached list={farm_list.get('id')} "
+                        f"remaining={len(state.get('clear_queue') or {})}",
+                        flush=True,
+                    )
+                    return
+                if index % REOPEN_BATCH_SIZE == 0:
+                    if phase == "open":
+                        flush_direct(force=True)
+                    if index:
+                        batch = _rule_batches.get(_execution_id())
+                        if batch and batch["dirty"]:
+                            _save_rules(state, force=True)
+                    _bs.checkpoint(f"farm_list:oasis_batch:{list_id}:{index}")
+                    oasis_cache.prefetch(to_clear[index:index + REOPEN_BATCH_SIZE])
+                elif phase == "clear" or index >= len(to_clear) - 1:
+                    pass
+                index += 1
+                if phase == "clear":
+                    previous = row_key(item)
+                    clear_attempted[0] += 1
+                    q = state.setdefault("clear_queue", {}).get(previous)
+                    if isinstance(q, dict):
+                        q["attempted_at"] = time.time()
+                yield item
+            if previous is not None and phase == "clear":
+                state.setdefault("clear_queue", {}).pop(previous, None)
+
+        for slot in candidates():
             _bs.checkpoint(f"farm_list:oasis:{list_id}:{slot.get('x')}|{slot.get('y')}")
             # floor_short on one row must not skip the rest of the oasis list.
             # Each later row is still tried; a row that cannot be cleared is skipped on its own.
             key = row_key(slot)
+            if phase == "clear":
+                from travian.modules import target_admission
+                admission = target_admission.write_decision(
+                    page, slot["x"], slot["y"], operation="open", list_id=int(slot["list_id"]),
+                    list_name=str(farm_list.get("name") or ""),
+                )
+                if admission.blocked:
+                    continue
             # Out of the send lane from the clearing wave until its own single send is stamped.
             hold([key])
             _now_clear = time.time()
+            if phase == "open":
+                _wave = outbound_clearing_wave(state, key, _now_clear)
+                if _wave is not None or key in unrecorded_clear_attempts:
+                    enqueue_clear(slot)
+                    continue
             earlier = outbound_clearing_wave(state, key, _now_clear)
             if earlier is not None and not can_reuse_clearing_wave(
                 earlier, slot, (state.get("closed") or {}).get(key), _now_clear
@@ -2350,20 +2686,44 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             cap = patrol_state.get("clear_cap") or None
             cap_text = "none" if cap is None else str(cap)
             dynamic_count = fallback_count
+            if phase == "open" and (not patrol_state.get("enabled") or (tribe is not None and tribe not in CLEAR_UNIT)):
+                # Even with clearing disabled, a verified empty oasis can reopen directly.
+                before_nav = oasis_cache.stats["fallback"]
+                try:
+                    safe_info = oasis_cache.read(page, int(slot["x"]), int(slot["y"])) or {}
+                except Exception:
+                    safe_info = {}
+                if not oasis_cache.enabled or oasis_cache.stats["fallback"] != before_nav:
+                    left_page = True
+                safe_animals = [v for v in (safe_info.get("animals") or {}).values() if int(v or 0) > 0]
+                if not slot.get("active") and slot_color(slot) == "green" and safe_info.get("status") == "ok" and not safe_animals:
+                    direct_reopen_keys.add(key)
+                    opened.append(slot)
+                    direct_pending.append(slot)
+                    direct_decided[key] = time.time()
+                    flush_direct()
+                else:
+                    enqueue_clear(slot)
+                continue
             if not patrol_state.get("enabled"):
                 reason, result = "patrol_off", {}
             elif tribe is not None and tribe not in CLEAR_UNIT:
                 reason, result = "tribe_off", {}
             else:
-                smithy_levels, smithy_nav = smithy_for(village_id, village_key, tribe)
+                if phase == "open":
+                    smithy_levels, smithy_nav = {}, False
+                else:
+                    smithy_levels, smithy_nav = smithy_for(village_id, village_key, tribe)
                 if smithy_nav:
                     left_page = True
                 lane.yield_to_send()
+                before_nav = oasis_cache.stats["fallback"]
                 try:
-                    oasis_info = read_oasis_animals(page, int(slot["x"]), int(slot["y"])) or {}
+                    oasis_info = oasis_cache.read(page, int(slot["x"]), int(slot["y"])) or {}
                 except Exception as error:
                     oasis_info = {"status": "unreadable", "reason": type(error).__name__, "animals": {}}
-                left_page = True
+                if not oasis_cache.enabled or oasis_cache.stats["fallback"] != before_nav:
+                    left_page = True
                 oasis_status = oasis_info.get("status") or "unreadable"
                 _live_animals = {
                     k: int(v or 0)
@@ -2385,6 +2745,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 if not slot.get("active") and slot_color(slot) == "green" and oasis_status == "ok" and not _live_animals:
                     direct_reopen_keys.add(key)
                     opened.append(slot)
+                    direct_pending.append(slot)
+                    direct_decided[key] = time.time()
                     if key in substitute_ids:
                         substitute_budget -= 1
                     print(
@@ -2392,9 +2754,15 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                         f"distance={slot.get('distance')} color=green animals=0",
                         flush=True,
                     )
+                    if len(direct_pending) >= REOPEN_BATCH_SIZE:
+                        flush_direct(force=True)
+                    continue
+                if phase == "open":
+                    enqueue_clear(slot)
                     continue
                 pre_over_cap = None
-                fast_clear = bool(slot.get("active"))
+                queued_clear = (state.get("clear_queue") or {}).get(key) or {}
+                fast_clear = bool(slot.get("active") or (phase == "clear" and queued_clear.get("was_active")))
                 if oasis_status == "ok":
                     if tribe is not None:
                         clear_unit = CLEAR_UNIT.get(tribe)
@@ -2628,43 +2996,20 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 # floor, no pending row can be cleared; otherwise a cheaper row behind may still go.
                 if decision.get("have") is not None and int(decision["have"]) < CLEAR_MIN_COUNT:
                     reopen_floor_short = True
+        flush_direct(force=True)
         if left_page:
             open_farm_lists(page, fresh=True)
         for slot, close_reason in blocked_open:
             # An open red row that cannot be cleared would lose the next wave. Switch it off for now.
             close_row(farm_list, slot, close_reason, None)
         plan_open_keys = {row_key(item) for item in plan_open}
-        reopened_here = {row_key(slot) for slot in opened if not slot.get("active")}
+        reopened_here = opened_inactive | {row_key(slot) for slot in opened if not slot.get("active")}
         if plan_open:
             left = len([slot for slot in plan_open if row_key(slot) not in reopened_here])
             state.setdefault("open_pending", {})[village_key] = left
         for slot in opened:
             key = row_key(slot)
             if key in direct_reopen_keys:
-                if not slot.get("active"):
-                    lane.yield_to_send()
-                    ok_open = activate_slot(page, int(slot["list_id"]), slot["slot_id"])
-                    if not ok_open:
-                        try:
-                            from travian.modules.farm_list_ui import scroll_slot_into_dom
-                            scroll_slot_into_dom(page, int(slot["list_id"]), slot["slot_id"])
-                            ok_open = activate_slot(page, int(slot["list_id"]), slot["slot_id"])
-                        except Exception:
-                            ok_open = False
-                    if not ok_open:
-                        alerts.every("close_failed", key, f"直接重開打不開：{_describe(farm_list, slot)}")
-                        continue
-                    slot["active"] = True
-                    state["closed"].pop(key, None)
-                    state["grace"].pop(key, None)
-                    state["follow_after"].pop(key, None)
-                    record_row_opened(state, key, time.time())
-                    stats["opened"] += 1
-                    _save_rules(state)
-                    print(
-                        f"farm reopen direct {farm_list.get('name')} {slot['x']}|{slot['y']} -> opened",
-                        flush=True,
-                    )
                 continue
             not_before = None
             if key in clear_legs:
@@ -2759,6 +3104,121 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 continue
             follow_single(farm_list, slot, tribe)
 
+    ledgers: dict = {}
+
+    def run_clearing_job() -> None:
+        queue = state.setdefault("clear_queue", {})
+        disabled = disabled_farm_list_ids(lists)
+        current = {row_key(slot): slot for slot in slots}
+        for key in list(queue):
+            slot = current.get(key)
+            lid = str(key).split(":", 1)[0]
+            if (slot is None or lid in disabled or kinds.get(lid) != "oasis"
+                    or key in (state.get("ownership") or {})
+                    or key in (state.get("follow_after") or {})):
+                queue.pop(key, None)
+                continue
+            closed = (state.get("closed") or {}).get(key) or {}
+            if not slot.get("active") and closed.get("reason") in ("ownership", "admission", "troops_unavailable"):
+                queue.pop(key, None)
+
+        # Process by list, nearest pending oasis first across lists.
+        groups = []
+        for fl in lists:
+            lid = str(fl["id"])
+            rows = [slot for slot in by_list.get(lid, []) if row_key(slot) in queue]
+            if rows:
+                groups.append((min(troop_ledger.distance_of(slot) for slot in rows), fl, rows))
+        groups.sort(key=lambda g: g[0])
+
+        # Rotate lists: take the nearest row of each list round by round would require
+        # many context rebuilds. Keep batches small and move previously attempted rows later.
+        for _, fl, rows in groups:
+            if clear_budget_exhausted():
+                break
+            for start in range(0, len(rows), REOPEN_BATCH_SIZE):
+                if clear_budget_exhausted():
+                    break
+                batch = rows[start:start + REOPEN_BATCH_SIZE]
+                with _batch_rules(state):
+                    oasis_rows(fl, batch, phase="clear")
+                    state_batch = _rule_batches.get(_execution_id())
+                    if state_batch is not None:
+                        state_batch["dirty"] = True
+
+    def run_trim_job() -> None:
+        from travian.modules import troop_gateway
+        from travian.modules.manual_farm_optimizer import _edit_manual_slot_troops_ui
+        nonlocal ledgers
+        queue = state.setdefault("trim_queue", {})
+        if not troop_snap.total:
+            return
+        ledgers = troop_ledger.build_ledgers(
+            troop_snap, lists, slots, kinds, state,
+            now=time.time() if live_clock else now, world_speed=world_speed,
+            patrol_villages=(patrol_state.get("villages") or {}),
+        )
+        disabled = disabled_farm_list_ids(lists)
+        candidates = []
+        for led in ledgers.values():
+            for sl, new in led.trimmed:
+                k = row_key(sl)
+                # Only continue work already planned; a fresh main round adds new work.
+                if k in queue and str(sl.get("list_id")) not in disabled and sl.get("active"):
+                    candidates.append((sl, new))
+        candidates.sort(key=lambda pair: (
+            int((queue.get(row_key(pair[0])) or {}).get("attempts") or 0),
+            -troop_ledger.distance_of(pair[0]) if troop_ledger.distance_of(pair[0]) != float("inf") else float("-inf"),
+        ))
+        valid = {row_key(sl) for sl, _ in candidates}
+        for k in list(queue):
+            if k not in valid:
+                queue.pop(k, None)
+
+        started = time.monotonic()
+        paused = _paused_total()
+        done = failed = 0
+        try:
+            for index, (sl, new) in enumerate(candidates):
+                if index and _active_elapsed(started, paused) >= TRIM_JOB_SECONDS:
+                    break
+                k = row_key(sl)
+                lane.yield_to_send()
+                unit = next(iter(new))
+                with troop_gateway.write_reason("ledger_trim_far_non_oasis"):
+                    troop_gateway._local.replacement = None
+                    ok, why = _edit_manual_slot_troops_ui(
+                        page, int(sl["list_id"]), sl["slot_id"],
+                        unit=unit, troops=int(new[unit]), troops_map=dict(new),
+                    )
+                    replacement = troop_gateway.last_replacement(sl["list_id"], sl["slot_id"])
+                    if replacement is not None:
+                        sl["slot_id"] = replacement
+                if ok:
+                    sl["troops"] = dict(new)
+                    queue.pop(k, None)
+                    done += 1
+                else:
+                    failed += 1
+                    attempts = int((queue.get(k) or {}).get("attempts") or 0) + 1
+                    if attempts >= 3:
+                        queue.pop(k, None)
+                    else:
+                        queue[k] = dict(queue.get(k) or {}, attempts=attempts)
+                print(
+                    f"farm ledger write reason=ledger_trim_far_non_oasis list={sl['list_id']} "
+                    f"{sl.get('x')}|{sl.get('y')} troops={new} ok={ok}{'' if ok else ' why=' + str(why)}",
+                    flush=True,
+                )
+                if (index + 1) % REOPEN_BATCH_SIZE == 0:
+                    _save_rules(state)
+        finally:
+            _save_rules(state)
+        print(
+            f"[{_bs.stamp()}] farm trim job done={done} failed={failed} remaining={len(queue)}",
+            flush=True,
+        )
+
     def apply_troop_ledger() -> None:
         """Repair unsendable rows and apply the village ledger before the send lane starts."""
         from travian.modules.farm_rules import PLAN_GAP_SECONDS, row_plan_need
@@ -2785,6 +3245,10 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         changed = 0
         closed = 0
         open_farm_lists(page)
+        try:
+            troop_gateway.reconcile_pending(page)
+        except Exception as error:
+            print(f"troop gateway reconcile failed: {type(error).__name__}: {error}", flush=True)
 
         def write(sl, new, reason):
             nonlocal changed
@@ -2955,19 +3419,36 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     switched += 1
                     led.home[u] = max(0, int(led.home.get(u, 0)) - size)
 
-        # Apply far-row reductions farthest first. Bound one round; remaining rows are planned next round.
+        # Apply far-row reductions farthest first. Persist remaining work for the separate trim job.
         trim_queue = []
         for led in ledgers.values():
             for sl, new in led.trimmed:
                 trim_queue.append((troop_ledger.distance_of(sl), sl, new))
         trim_queue.sort(key=lambda item: -item[0] if item[0] != float("inf") else float("-inf"))
-        trim_started = time.time()
+        previous_trim = state.get("trim_queue") or {}
+        trim_state = {
+            row_key(sl): {
+                "troops": dict(new),
+                "attempts": int((previous_trim.get(row_key(sl)) or {}).get("attempts") or 0),
+            }
+            for _, sl, new in trim_queue
+        }
+        state["trim_queue"] = trim_state
+        if separate_jobs:
+            _save_rules(state)
+        trim_started = time.monotonic()
+        trim_paused = _paused_total()
+        trim_limit = TRIM_INITIAL_SECONDS if separate_jobs else 120
         trimmed_count = 0
-        for _, sl, new in trim_queue:
-            if time.time() - trim_started > 120:
+        for index, (_, sl, new) in enumerate(trim_queue):
+            elapsed = _active_elapsed(trim_started, trim_paused)
+            if elapsed > trim_limit and (index > 0 or not separate_jobs):
                 break
             if write(sl, new, "ledger_trim_far_non_oasis"):
                 trimmed_count += 1
+                trim_state.pop(row_key(sl), None)
+        if separate_jobs:
+            _save_rules(state)
 
         if changed:
             ledgers = build()
@@ -2991,13 +3472,28 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             flush=True,
         )
 
-    ledgers: dict = {}
-    try:
-        apply_troop_ledger()
-    except Exception as error:
-        import traceback
-        print(f"farm ledger failed: {type(error).__name__}: {error}", flush=True)
-        traceback.print_exc()
+    if job == "clear":
+        ledgers = troop_ledger.load_ledgers()
+        disabled_lists = disabled_farm_list_ids(lists)
+        run_clearing_job()
+    elif job == "trim":
+        run_trim_job()
+    else:
+        try:
+            apply_troop_ledger()
+        except Exception as error:
+            import traceback
+            print(f"farm ledger failed: {type(error).__name__}: {error}", flush=True)
+            traceback.print_exc()
+
+    if job:
+        _save_patrol(patrol_state)
+        _save_rules(state)
+        print(f"farm oasis cache job={job} {oasis_cache.summary()}", flush=True)
+        return {
+            "started": False, "checked": True, "startup": startup,
+            "lists_skipped": skipped, "patrol": patrol_state, "farm_lists": lists, **stats,
+        }
 
     if startup:
         # Plan every village first and hold its excess rows, then the send lane starts; the closes follow.
@@ -3027,7 +3523,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             continue
         oasis_rows(farm_list, by_list.get(key, []), closes_only=True)
 
-    for farm_list in lists:
+    ordered_lists = sorted(lists, key=lambda fl: 0 if kinds.get(str(fl["id"])) == "oasis" else 1)
+    for farm_list in ordered_lists:
         key = str(farm_list["id"])
         rows = by_list.get(key, [])
         if key in disabled_lists:
@@ -3041,10 +3538,14 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         _bs.checkpoint(f"farm_list:list:{key}")
         cover_sends()
         if kinds.get(key) == "oasis":
-            oasis_rows(farm_list, rows)
+            oasis_rows(farm_list, rows, phase="open")
         elif kinds.get(key) == "farm":
             farm_rows(farm_list, rows)
         _bs.mark_done("farm_lists_done", key)
+
+    # Direct callers without the persistent scheduler run the same separate clearing phase inline.
+    if not separate_jobs and state.get("clear_queue"):
+        run_clearing_job()
 
     # Re-check at the end of the round: reports collected meanwhile may have changed owners or lockouts.
     try:
@@ -3075,6 +3576,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         print(f"farm disposition failed: {type(error).__name__}: {error}", flush=True)
 
     _save_patrol(patrol_state)
+    print(f"farm oasis cache job=check {oasis_cache.summary()}", flush=True)
     print(
         f"farm check startup={startup} closed={stats['closed']} cleared={stats['cleared']} "
         f"opened={stats['opened']} single={stats['single']} parked={len(skipped)}"

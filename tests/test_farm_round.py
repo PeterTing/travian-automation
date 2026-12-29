@@ -70,7 +70,8 @@ class RoundCase(unittest.TestCase):
             "send_clear_wave": self.fake_clear,
             "send_rows": self.fake_send_rows,
             "send_round": self.fake_cover,
-            "_save_rules": lambda state: self.saved_state.update(rules.normalize_rules(state)),
+            "_save_rules_now": lambda state: self.saved_state.update(rules.normalize_rules(state)),
+            "_save_rules": self._batched_save_stub,
             "_save_patrol": lambda patrol: None,
         }
         self.saved = {name: getattr(module, name) for name in patches}
@@ -97,6 +98,15 @@ class RoundCase(unittest.TestCase):
             return _ts_mod.TroopSnapshot(total=tot, home=hm, tribes={})
 
         _ts_mod.fetch_troop_snapshot = _fake_snap
+
+    def _batched_save_stub(self, state, *, force=False):
+        batch = module._rule_batches.get(module._execution_id())
+        if not force and batch is not None and batch["state"] is state:
+            batch["dirty"] = True
+            return
+        module._save_rules_now(state)
+        if batch is not None and batch["state"] is state:
+            batch["dirty"] = False
 
     def tearDown(self):
         from travian.modules import troop_snapshot as _ts_mod

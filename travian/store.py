@@ -57,6 +57,8 @@ DEFAULTS = {
             "interval_max": 900,
         },
         "report_collector": {"enabled": True, "interval_min": 120, "interval_max": 180},
+        "oasis_clear": {"enabled": True, "interval_min": 5, "interval_max": 10},
+        "farm_trim": {"enabled": True, "interval_min": 5, "interval_max": 10},
         "dead_farm": {
             "enabled": False,
             "interval_min": 1800,

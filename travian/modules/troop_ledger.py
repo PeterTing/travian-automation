@@ -526,3 +526,45 @@ def pending_repair_rows() -> set[str]:
         ):
             out.add(key)
     return out
+
+
+def load_snapshot(max_age: float = 30 * 60):
+    """Reuse the latest persisted unified snapshot for short follow-up jobs."""
+    from travian.modules.troop_snapshot import TroopSnapshot
+    now = time.time()
+    with connect() as c:
+        rows = c.execute("SELECT * FROM village_snapshots").fetchall()
+    if not rows:
+        return None
+    latest = max(float(r["fetched_at"]) for r in rows)
+    if now - latest > max_age:
+        return None
+    rows = [r for r in rows if now - float(r["fetched_at"]) <= max_age]
+    return TroopSnapshot(
+        total={int(r["village_id"]): json.loads(r["total_json"]) for r in rows},
+        home={int(r["village_id"]): json.loads(r["home_json"]) for r in rows},
+        tribes={int(r["village_id"]): int(r["tribe"]) for r in rows if r["tribe"] is not None},
+        fetched_at=latest,
+    )
+
+
+def load_ledgers() -> dict[int, VillageLedger]:
+    with connect() as c:
+        rows = c.execute("SELECT village_id,allocation_json FROM allocations").fetchall()
+    out = {}
+    for r in rows:
+        a = json.loads(r["allocation_json"])
+        vid = int(r["village_id"])
+        out[vid] = VillageLedger(
+            vid,
+            total=dict(a.get("total") or {}),
+            home=dict(a.get("home") or {}),
+            oasis_budget=dict(a.get("oasis_budget") or {}),
+            non_oasis_budget=dict(a.get("non_oasis_budget") or {}),
+            oasis_need=dict(a.get("oasis_need") or {}),
+            non_oasis_need=dict(a.get("non_oasis_need") or {}),
+            inflight=dict(a.get("inflight") or {}),
+            row_caps=dict(a.get("row_caps") or {}),
+            pressured=list(a.get("pressured") or []),
+        )
+    return out

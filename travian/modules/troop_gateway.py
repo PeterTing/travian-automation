@@ -10,6 +10,8 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from typing import Any, Callable
 
 from travian.modules import troop_ledger as ledger
@@ -615,6 +617,74 @@ def execute(
     if after:
         deactivate_if_needed(after)
     return fail(f"troop_gateway:{status}")
+
+
+def reconcile_pending(page) -> dict:
+    """Resolve writes interrupted before their read-back was saved, using a fresh game view."""
+    with ledger.connect() as c:
+        pending = [dict(r) for r in c.execute(
+            "SELECT * FROM troop_writes WHERE status='pending' ORDER BY id"
+        ).fetchall()]
+    if not pending:
+        return {"verified": 0, "unresolved": 0}
+
+    from travian.modules.farm_list import open_farm_lists
+    open_farm_lists(page, fresh=True)
+    verified = unresolved = 0
+    for w in pending:
+        if w["x"] is not None and w["y"] is not None:
+            row = read_row(page, w["list_id"], x=w["x"], y=w["y"])
+        else:
+            row = read_row(page, w["list_id"], slot_id=w["slot_id"])
+        found = bool(row.get("found")) and row.get("troops") is not None
+        actual = ledger.clean(row.get("troops")) if found else None
+        requested = ledger.clean(json.loads(w["requested_json"] or "{}"))
+
+        with ledger.connect() as c:
+            later = c.execute(
+                """SELECT id,status,after_json FROM troop_writes
+                   WHERE id>? AND list_id=? AND x IS ? AND y IS ? AND status='verified'
+                   ORDER BY id LIMIT 1""",
+                (w["id"], w["list_id"], w["x"], w["y"]),
+            ).fetchone()
+
+        when = datetime.fromtimestamp(time.time(), ZoneInfo("Asia/Taipei")).isoformat(timespec="seconds")
+        if found and actual == requested:
+            status = "verified"
+            detail = f"reconciled interrupted write at {when}: live={actual}"
+        elif later is not None:
+            status = "superseded"
+            detail = f"reconciled interrupted write at {when}: later verified write={later['id']}; live={actual}"
+        elif found:
+            status = "readback_mismatch"
+            detail = f"reconciled interrupted write at {when}: expected={requested}; live={actual}"
+        else:
+            # Only mark a row missing when the containing list itself was read successfully.
+            try:
+                from travian.modules.farm_list import list_farm_lists
+                known = {str(f.get("id")) for f in (list_farm_lists(page) or []) if isinstance(f, dict)}
+            except Exception:
+                known = set()
+            if str(w["list_id"]) not in known:
+                unresolved += 1
+                continue
+            # A list can exist while part of its UI is not rendered; don't invent a result
+            # unless this was an addition that never appeared.
+            if w["operation"] == "add":
+                status = "write_failed"
+                detail = f"reconciled interrupted addition at {when}: row not found"
+            else:
+                status = "interrupted"
+                detail = f"reconciled interrupted write at {when}: row no longer present"
+        _finish(int(w["id"]), status, actual, detail, slot_id=row.get("slot_id") if found else None)
+        if status == "verified":
+            verified += 1
+        print(
+            f"troop gateway reconciled id={w['id']} list={w['list_id']} {w['x']}|{w['y']} "
+            f"status={status} live={actual}",
+            flush=True,
+        )
+    return {"verified": verified, "unresolved": unresolved}
 
 
 def last_replacement(list_id, slot_id):

@@ -40,3 +40,7 @@ _atexit.register(_shutil.rmtree, _LEDGER_TMP, True)
 
 from tests.start_all_compat import install as _install_start_all_compat
 _install_start_all_compat()
+
+from travian.modules import oasis_cache as _oasis_cache
+_oasis_cache.DB_PATH = _Path(_LEDGER_TMP) / "oasis_cache.sqlite3"
+_oasis_cache.REPORT_DB_PATH = _Path(_LEDGER_TMP) / "reports.sqlite3"

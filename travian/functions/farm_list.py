@@ -28,6 +28,7 @@ def run(page, params: dict) -> dict:
         rules=auto.get("rules") or {},
         now=time.time(),
         startup=startup,
+        separate_jobs=True,
     )
     result["action"] = params.get("action") or "check"
     wake = time.time() + random.uniform(*CHECK_GAP_SECONDS)
@@ -37,6 +38,11 @@ def run(page, params: dict) -> dict:
         if patrol:
             data["automations"]["farm_list"]["patrol"] = patrol
         data["clocks"]["farm_list"] = when
+        queued_rules = data["automations"]["farm_list"].get("rules") or {}
+        if queued_rules.get("clear_queue"):
+            data["clocks"]["oasis_clear"] = 0
+        if queued_rules.get("trim_queue"):
+            data["clocks"]["farm_trim"] = 0
 
     update(mutate)
     return result
