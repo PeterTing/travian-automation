@@ -93,14 +93,10 @@ class TestT70OasisBadSwordClose(unittest.TestCase):
         ):
             fs.send_round(Page(), lane, notify=alerts.append, clock=lambda: NOW)
 
-        self.assertEqual(deactivated, [(1931, "93247")])
+        # Phase 2 single-owner: send lane never closes rows; check-lane planner owns all closes.
+        self.assertEqual(deactivated, [])
         self.assertEqual(sent, [("1931", ["93248"])])
-        saved = self.mem["automations"]["farm_list"]["rules"]
-        self.assertEqual(saved["closed"]["1931:75:67"]["reason"], "sword")
-        self.assertEqual(saved["closed"]["1931:75:67"]["color"], "red")
-        self.assertTrue(any(k.startswith("oasis_red:1931:75:67:") for k in saved["notified"]))
-        self.assertEqual(len(alerts), 1)
-        self.assertIn("75|67", alerts[0])
+        self.assertEqual(alerts, [])
 
     def test_send_round_uses_clearing_wait_when_wave_in_flight(self):
         rows = [_slot(1931, "93247", 75, 67, active=True, icon="3", raid_at=NOW - 60)]
@@ -133,9 +129,8 @@ class TestT70OasisBadSwordClose(unittest.TestCase):
         ):
             fs.send_round(Page(), lane, notify=alerts.append, clock=lambda: NOW)
 
-        self.assertEqual(deactivated, [(1931, "93247")])
-        saved = self.mem["automations"]["farm_list"]["rules"]
-        self.assertEqual(saved["closed"]["1931:75:67"]["reason"], "clearing_wait")
+        # Phase 2 single-owner: send lane never closes rows; check-lane planner owns clearing_wait closes.
+        self.assertEqual(deactivated, [])
         self.assertEqual(alerts, [])
 
     def test_save_rules_merges_send_lane_closed_and_notified(self):

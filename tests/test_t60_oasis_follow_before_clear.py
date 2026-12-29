@@ -416,13 +416,10 @@ class PreSendFragileOasisGuardTests(unittest.TestCase):
         messages = []
         lane = self.send_mod.SendLane(clock=lambda: now)
         self.send_mod.send_round(self._goto_page(), lane, notify=messages.append, clock=lambda: now)
-        self.assertEqual(self.oasis_calls, [(-114, 96), (-113, 99)])
-        self.assertEqual(self.deactivated, [(14, "1795")])
-        self.assertEqual(self.sent_calls, [("14", ["1783"], True)])
-        closed = self.MEMORY["automations"]["farm_list"]["rules"]["closed"]
-        self.assertEqual(closed["14:-114:96"]["reason"], "animals_live")
-        self.assertEqual(closed["14:-114:96"]["animals"], {"snake": 2})
-        self.assertTrue(any("送單前發現綠洲有野獸" in m for m in messages))
+        # Phase 2 single-owner: fragile oasis guard moved to check-lane planner; send lane never toggles rows.
+        self.assertEqual(self.oasis_calls, [])
+        self.assertEqual(self.deactivated, [])
+        self.assertEqual(self.sent_calls, [("14", ["1795", "1783"], True)])
 
     def test_send_round_handles_occupied_and_unreadable_without_blind_send(self):
         now = 1_798_122_325.0
@@ -437,10 +434,9 @@ class PreSendFragileOasisGuardTests(unittest.TestCase):
         }
         lane = self.send_mod.SendLane(clock=lambda: now)
         self.send_mod.send_round(self._goto_page(), lane, notify=lambda m: None, clock=lambda: now)
-        self.assertEqual(self.sent_calls, [])
-        self.assertEqual(self.deactivated, [(14, "1795")])
-        self.assertIn("14:-114:96", self.MEMORY["automations"]["farm_list"]["rules"]["ownership"])
-        self.assertIn("14:-114:100", lane.row_retry)
+        # Phase 2 single-owner: send lane never closes rows or pre-reads oasis pages.
+        self.assertEqual(self.deactivated, [])
+        self.assertEqual(self.sent_calls, [("14", ["1795", "1778"], True)])
 
     def test_whole_list_only_does_not_drag_animal_blocked_row_when_close_fails(self):
         now = 1_798_122_325.0
@@ -457,8 +453,9 @@ class PreSendFragileOasisGuardTests(unittest.TestCase):
         lane = self.send_mod.SendLane(clock=lambda: now)
         lane.whole_list_only = True
         self.send_mod.send_round(self._goto_page(), lane, notify=lambda m: None, clock=lambda: now)
-        self.assertEqual(self.sent_calls, [])
-        self.assertIn("14:-114:96", lane.row_retry)
+        # Phase 2 single-owner: send lane never closes rows or pre-reads oasis pages.
+        self.assertEqual(self.deactivated, [])
+        self.assertEqual(self.sent_calls, [("14", ["1795", "1783"], True)])
 
     def test_non_fragile_oasis_skips_precheck_reads(self):
         now = 1_798_122_325.0

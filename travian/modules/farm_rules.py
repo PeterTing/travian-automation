@@ -128,15 +128,27 @@ def unit_label(tribe, unit) -> str:
 def normalize_rules(raw: dict | None) -> dict:
     raw = raw if isinstance(raw, dict) else {}
     state = {}
-    for name in (
+    known_dicts = (
         "row_sent", "row_target", "grace", "closed", "ownership", "notified", "alerted", "planned_at", "speed",
         "smithy", "follow_after", "refused_rows", "close_retry", "reopen_after", "plan_total", "open_pending",
-        "allow_yellow", "reopened_red", "clearing_waves", "clear_meta", "clear_unconfirmed", "row_sends", "row_opened_at", "meta",
-    ):
+        "allow_yellow", "reopened_red", "clearing_waves", "clear_meta", "clear_unconfirmed", "row_sends", "row_opened_at",
+        "fragile_checked_at", "meta",
+    )
+    for name in known_dicts:
         value = raw.get(name)
         state[name] = dict(value) if isinstance(value, dict) else {}
     pending = raw.get("pending_alerts")
     state["pending_alerts"] = list(pending) if isinstance(pending, list) else []
+    # Preserve any additional planner state keys so they are never silently dropped on reload/save.
+    for key, value in raw.items():
+        if key in state or key == "start_all_holds":
+            continue
+        if isinstance(value, dict):
+            state[key] = dict(value)
+        elif isinstance(value, list):
+            state[key] = list(value)
+        else:
+            state[key] = value
     return state
 
 
@@ -780,6 +792,78 @@ def clear_wave(
     slowest = slowest_cavalry(tribe, row_troops) if include_slowest else None
     if slowest and slowest != unit:
         units[slowest] = 1
+    budget = (demand.get("oasis_budget") or demand.get("total")) if demand else None
+    clearing_out = (demand.get("clearing_out") or {}) if demand else {}
+    checked = [key for key in units]
+    reserve = 0
+    if budget:
+        # Unified troop snapshot path: first confirm the village's snapshot budget actually owns
+        # the clearing wave, then check reserve and steady capacity against budget minus committed,
+        # never against instantaneous home troops while raids are in transit.
+        if slowest and slowest != unit and int(budget.get(slowest, 0)) - int(clearing_out.get(slowest, 0)) < 1:
+            return {"skip": "missing_slowest", "slowest": slowest}
+        if int(budget.get(unit, 0)) - int(clearing_out.get(unit, 0)) < units[unit]:
+            return {
+                "skip": "short_clear",
+                "have": max(0, int(budget.get(unit, 0)) - int(clearing_out.get(unit, 0))),
+                "need": units[unit],
+                "unit": unit,
+            }
+        if demand:
+            burst = demand["burst"] if demand.get("burst") is not None else (demand.get("window") or {})
+            pending = pending_need or {}
+            needs = {}
+            for key in checked:
+                base = int(burst.get(key, 0)) + int(pending.get(key, 0)) + int((row_troops or {}).get(key, 0) or 0)
+                needs[key] = math.ceil(base * CLEAR_DEMAND_BUFFER)
+            reserve = needs.get(unit, 0)
+            for key in checked:
+                have = int(budget.get(key, 0)) - int(clearing_out.get(key, 0)) - units.get(key, 0)
+                if have < needs[key]:
+                    return {"skip": "demand_reserve", "unit": key, "left": have, "need": needs[key], "reserve": needs[key]}
+            steady = demand.get("steady") or {}
+            for key in checked:
+                have = int(budget.get(key, 0)) - int(clearing_out.get(key, 0)) - units.get(key, 0)
+                need = math.ceil(int(steady.get(key, 0)) * (1.0 + CLEAR_STEADY_MARGIN))
+                if have < need:
+                    return {"skip": "steady_cap", "unit": key, "left": have, "need": need, "reserve": reserve}
+        need_follow = dict(pending_need or {})
+        for key, value in (row_troops or {}).items():
+            need_follow[key] = need_follow.get(key, 0) + int(value or 0)
+        short_follow = sorted(
+            key for key, value in need_follow.items()
+            if value > 0 and (int(budget.get(key, 0)) - int(clearing_out.get(key, 0)) - units.get(key, 0)) < value
+        )
+        if short_follow:
+            return {"skip": "follow_short", "short": short_follow}
+        # Snapshot confirms the village owns enough troops; check physical home count for dispatch.
+        # If troops are temporarily in transit, defer ("in_transit") instead of reporting short_clear.
+        if slowest and slowest != unit and home.get(slowest, 0) < 1:
+            if int(budget.get(slowest, 0)) - int(clearing_out.get(slowest, 0)) >= 1:
+                return {
+                    "skip": "in_transit",
+                    "unit": slowest,
+                    "slowest": slowest,
+                    "have": home.get(slowest, 0),
+                    "need": 1,
+                    "total": int(budget.get(slowest, 0)),
+                    "reserve": reserve,
+                }
+            return {"skip": "missing_slowest", "slowest": slowest}
+        if home.get(unit, 0) < units[unit]:
+            if int(budget.get(unit, 0)) - int(clearing_out.get(unit, 0)) >= units[unit]:
+                return {
+                    "skip": "in_transit",
+                    "unit": unit,
+                    "have": home.get(unit, 0),
+                    "need": units[unit],
+                    "total": int(budget.get(unit, 0)),
+                    "reserve": reserve,
+                }
+            return {"skip": "short_clear", "have": home.get(unit, 0), "need": units[unit], "unit": unit}
+        return {"units": units, "reserve": reserve, "slowest": slowest}
+
+    # Legacy fallback when no unified troop snapshot is supplied.
     if slowest and slowest != unit and home.get(slowest, 0) < 1:
         return {"skip": "missing_slowest", "slowest": slowest}
     if home.get(unit, 0) < units[unit]:
@@ -787,15 +871,8 @@ def clear_wave(
     after = dict(home)
     for key, value in units.items():
         after[key] = after.get(key, 0) - value
-    checked = [key for key in units]
-    # The slowest-cavalry escort is a single troop that oasis rows use only in small numbers and
-    # that returns with every raid; reserving a whole burst of it kept planned 08 reopens blocked
-    # (live: demand_reserve left t6 ~29-47 < need 61 while the clearing unit t4 had ~130-220 home).
-    # Its burst reserve is checked against the village total (home + waves on the road) instead.
     burst_checked = [key for key in checked if key == unit]
-    reserve = 0
     if demand:
-        # One burst (the next send of every open row). Older callers without burst fall back to window.
         burst = demand["burst"] if demand.get("burst") is not None else (demand.get("window") or {})
         pending = pending_need or {}
         needs = {}
@@ -807,24 +884,12 @@ def clear_wave(
         if short:
             key = short[0]
             return {"skip": "demand_reserve", "unit": key, "left": after.get(key, 0), "need": needs[key], "reserve": needs[key]}
-        total = demand.get("total")
         for key in checked:
             if key == unit or key not in needs:
                 continue
-            if total:
-                have = int(total.get(key, 0)) - int((demand.get("clearing_out") or {}).get(key, 0)) - units.get(key, 0)
-            else:
-                have = after.get(key, 0)
+            have = after.get(key, 0)
             if have < needs[key]:
                 return {"skip": "demand_reserve", "unit": key, "left": have, "need": needs[key], "reserve": needs[key]}
-        if total:
-            steady = demand.get("steady") or {}
-            out = demand.get("clearing_out") or {}
-            for key in checked:
-                have = int(total.get(key, 0)) - int(out.get(key, 0)) - units.get(key, 0)
-                need = math.ceil(int(steady.get(key, 0)) * (1.0 + CLEAR_STEADY_MARGIN))
-                if have < need:
-                    return {"skip": "steady_cap", "unit": key, "left": have, "need": need, "reserve": reserve}
     need = dict(pending_need or {})
     for key, value in (row_troops or {}).items():
         need[key] = need.get(key, 0) + int(value or 0)

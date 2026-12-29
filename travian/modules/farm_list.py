@@ -74,6 +74,7 @@ from travian.modules.oasis_combat import (
     UNIT_STATS,
     animals_signature,
     format_animals_zh,
+    oasis_wave_is_fragile,
     oasis_wave_is_unsafe,
     read_oasis_animals,
     read_smithy_levels,
@@ -1218,6 +1219,7 @@ def _save_rules(state: dict) -> None:
             elif isinstance(mine, dict) and theirs_at > float(mine.get("at") or 0):
                 merged_closed[key] = theirs
         out["closed"] = merged_closed
+        out.pop("start_all_holds", None)
         auto["rules"] = out
 
     update(mutate)
@@ -2099,6 +2101,53 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 close_row(farm_list, slot, "sword", "oasis_yellow" if col == "yellow" else "oasis_red", col)
         if closes_only:
             return
+        # Fragile active oasis row guard (moved from send lane to check-lane planner).
+        if hasattr(page, "goto"):
+            f_tribe = tribe_of(village_key)
+            if f_tribe is not None:
+                f_checked = state.setdefault("fragile_checked_at", {})
+                f_smithy, f_snav = smithy_for(village_id, village_key, f_tribe)
+                f_left_page = bool(f_snav)
+                f_to_close: list[tuple[dict, str, dict]] = []
+                for slot in rows:
+                    fkey = row_key(slot)
+                    if not slot.get("active") or actions.get(fkey) != "ok" or fkey in closed_now:
+                        continue
+                    if slot.get("x") is None or slot.get("y") is None:
+                        continue
+                    if not oasis_wave_is_fragile(f_tribe, slot.get("troops"), smithy_levels=f_smithy):
+                        continue
+                    if now - float(f_checked.get(fkey) or 0) < 600.0:
+                        continue
+                    lane.yield_to_send()
+                    try:
+                        f_info = read_oasis_animals(page, int(slot["x"]), int(slot["y"])) or {}
+                    except Exception:
+                        f_info = {"status": "unreadable", "animals": {}}
+                    f_left_page = True
+                    f_status = f_info.get("status") or "unreadable"
+                    if f_status == "occupied":
+                        f_checked[fkey] = now
+                        f_to_close.append((slot, "ownership", {}))
+                    elif f_status == "ok":
+                        f_checked[fkey] = now
+                        f_animals = {k: int(v or 0) for k, v in (f_info.get("animals") or {}).items() if int(v or 0) > 0}
+                        if f_animals:
+                            f_to_close.append((slot, "animals_live", f_animals))
+                if f_left_page:
+                    open_farm_lists(page, fresh=True)
+                for slot, f_reason, f_animals in f_to_close:
+                    fkey = row_key(slot)
+                    if f_reason == "ownership":
+                        state["ownership"][fkey] = now
+                        alerts.once("ownership", fkey, f"{_describe(farm_list, slot)}（巡檢發現綠洲已被佔領，已停發）")
+                        close_row(farm_list, slot, "ownership", None)
+                    else:
+                        sig = animals_signature(f_animals)
+                        alerts.once("oasis_animals", f"{fkey}:{sig}", f"{_describe(farm_list, slot)}：{format_animals_zh(f_animals)}")
+                        close_row(farm_list, slot, "animals_live", None)
+                        if fkey in state.get("closed", {}):
+                            state["closed"][fkey]["animals"] = f_animals
         plan = village_plan(village_id, village_key) if village_id else None
         # Troops short: every row over the limit closes now. Fewer open rows is fine; too many is not.
         plan_close = {row_key(slot) for slot in (plan or {}).get("close", []) if str(slot["list_id"]) == list_id}
@@ -2142,6 +2191,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             if slot.get("active")
         ]
         opened, blocked_open = [], []
+        direct_reopen_keys: set[str] = set()
         left_page = False
         plan_open_ids = {row_key(item) for item in plan_open}
         farm_rows_here = [
@@ -2323,6 +2373,17 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     elif key in substitute_ids:
                         queue_substitute(slot)
                     continue
+                if not slot.get("active") and slot_color(slot) == "green" and oasis_status == "ok" and not _live_animals:
+                    direct_reopen_keys.add(key)
+                    opened.append(slot)
+                    if key in substitute_ids:
+                        substitute_budget -= 1
+                    print(
+                        f"farm direct reopen {farm_list.get('name')} {slot['x']}|{slot['y']} "
+                        f"distance={slot.get('distance')} color=green animals=0",
+                        flush=True,
+                    )
+                    continue
                 pre_over_cap = None
                 fast_clear = bool(slot.get("active"))
                 if oasis_status == "ok":
@@ -2446,6 +2507,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                         world_speed=world_speed, artifact=speed_factor, ts_level=speed_level,
                     )
                     demand["total"] = (state.get("plan_total") or {}).get(village_key) or None
+                    if plan and plan.get("oasis_budget"):
+                        demand["oasis_budget"] = dict(plan["oasis_budget"])
                     demand["clearing_out"] = dict(clearing_out)
                     return clear_wave(form_tribe, slot.get("troops") or {}, home, rainbow, bag, count, demand, include_slowest=not fast_clear)
 
@@ -2499,6 +2562,16 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 )
                 continue
             decision = result.get("decision") or {}
+            if reason == "in_transit":
+                print(
+                    f"farm clear deferred {farm_list.get('name')} {slot['x']}|{slot['y']} "
+                    f"in_transit unit={decision.get('unit')} have={decision.get('have')} "
+                    f"need={decision.get('need')} total={decision.get('total')}",
+                    flush=True,
+                )
+                if slot.get("active"):
+                    blocked_open.append((slot, "in_transit"))
+                continue
             if reason == "over_cap":
                 animals_text = format_animals_zh(decision.get("animals"))
                 sig = animals_signature(decision.get("animals"))
@@ -2558,6 +2631,32 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             state.setdefault("open_pending", {})[village_key] = left
         for slot in opened:
             key = row_key(slot)
+            if key in direct_reopen_keys:
+                if not slot.get("active"):
+                    lane.yield_to_send()
+                    ok_open = activate_slot(page, int(slot["list_id"]), slot["slot_id"])
+                    if not ok_open:
+                        try:
+                            from travian.modules.farm_list_ui import scroll_slot_into_dom
+                            scroll_slot_into_dom(page, int(slot["list_id"]), slot["slot_id"])
+                            ok_open = activate_slot(page, int(slot["list_id"]), slot["slot_id"])
+                        except Exception:
+                            ok_open = False
+                    if not ok_open:
+                        alerts.every("close_failed", key, f"直接重開打不開：{_describe(farm_list, slot)}")
+                        continue
+                    slot["active"] = True
+                    state["closed"].pop(key, None)
+                    state["grace"].pop(key, None)
+                    state["follow_after"].pop(key, None)
+                    record_row_opened(state, key, time.time())
+                    stats["opened"] += 1
+                    _save_rules(state)
+                    print(
+                        f"farm reopen direct {farm_list.get('name')} {slot['x']}|{slot['y']} -> opened",
+                        flush=True,
+                    )
+                continue
             not_before = None
             if key in clear_legs:
                 departed, clear_leg, clear_units, clear_tribe = clear_legs[key]

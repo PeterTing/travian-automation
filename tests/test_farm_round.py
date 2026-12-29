@@ -582,7 +582,7 @@ class ReopenByTroops(RoundCase):
         self.clear_with(lambda sent: {"t4": 5000 - 200 * sent if sent < 3 else 150, "t5": 300, "t6": 300})
         self.run_round(state=self.state_with_off_rows())
         self.assertEqual(len(self.calls["open"]), 3)
-        self.assertTrue(any(decision.get("skip") in {"reserve", "short_clear", "demand_reserve"} for _, decision in self.calls["clear"]))
+        self.assertTrue(any(decision.get("skip") in {"reserve", "short_clear", "demand_reserve", "in_transit"} for _, decision in self.calls["clear"]))
 
 class ReopenCadence(ReopenByTroops):
     def waiting(self, **extra):
@@ -734,7 +734,9 @@ class DynamicOasisClearing(RoundCase):
         self.assertGreaterEqual(by_x[11]["t4"], 5)
         # Active red row uses fast clear (pure t4, no slow t6 escort): min_n=69 -> ceil(69*1.15)=80
         self.assertEqual(by_x[11], {"t4": 80})
-        self.assertEqual(by_x[12], {"t4": 9, "t6": 1})
+        # x=12 is closed, green, and has 0 animals -> directly reopened without a clear wave.
+        self.assertNotIn(12, by_x)
+        self.assertIn("s212", self.calls["open"])
         self.assertEqual(by_x[13], {"t4": 17, "t6": 1})
         # Smithy read once and cached in state["smithy"]["500"]
         self.assertEqual(self.smithy_calls, 1)
@@ -835,8 +837,10 @@ class DynamicOasisClearing(RoundCase):
             (13, 0): {"status": "ok", "animals": {}},
         }
         res = self.run_round()
-        cleared_xs = [x for x, _ in self.calls["clear"]]
-        self.assertEqual(sorted(cleared_xs), [12, 13])
+        # x=12 and x=13 are closed green oases with 0 animals -> directly reopened without clear waves.
+        self.assertEqual(self.calls["clear"], [])
+        self.assertIn("s212", self.calls["open"])
+        self.assertIn("s213", self.calls["open"])
         self.assertIn("s211", self.calls["close"])
         self.assertIn(rules.row_key(self.slots[1]), self.saved_state["ownership"])
         self.assertIn("綠洲已被佔領", res["alert_text"])
@@ -872,7 +876,7 @@ class DynamicOasisClearing(RoundCase):
     def test_demand_reserve_on_heavy_pending_row_does_not_block_rows_behind_it(self):
         # The first pending row is refused by the reserve; later pending rows are still tried.
         self.slots = [row(2, 10, 0), row(2, 12, 1, active=False), row(2, 13, 2, active=False)]
-        self.oasis_by_xy = {(12, 0): {"status": "ok", "animals": {}}, (13, 0): {"status": "ok", "animals": {}}}
+        self.oasis_by_xy = {(12, 0): {"status": "ok", "animals": {"rat": 10}}, (13, 0): {"status": "ok", "animals": {"rat": 10}}}
         seen = []
         def clear(page, *, village_id, x, y, decide, dry_run=False):
             if dry_run:
@@ -1040,7 +1044,7 @@ class BlockedPlannedOpenSubstitute(DynamicOasisClearing):
         blocked = row(2, 90, 20, active=False, distance=12.0)
         later = row(2, 91, 21, active=False, distance=60.0)
         self.slots = opened + [blocked, later]
-        self.oasis_by_xy = {(90, 0): {"status": "ok", "animals": {}}, (91, 0): {"status": "ok", "animals": {}}}
+        self.oasis_by_xy = {(90, 0): {"status": "ok", "animals": {"rat": 10}}, (91, 0): {"status": "ok", "animals": {"rat": 10}}}
         base = [(s, rules.row_plan_need(s, 7)) for s in opened]
         need_one = rules.steady_troop_need(base + [(blocked, rules.row_plan_need(blocked, 7))])
         waves_out = sum(rules.row_plan_need(s, 7)["out"] for s in opened)

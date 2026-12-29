@@ -316,12 +316,11 @@ def save_send_state(
     notes: dict,
     stamped: set[str],
     refused: bool = False,
-    *,
-    closed_updates: dict | None = None,
-    ownership_updates: dict | None = None,
-    notified_updates: dict | None = None,
 ) -> None:
-    """Write this lane's part only: row clocks (the later send wins), grace clocks, and pre-send oasis guards."""
+    """Write this lane's part only: row clocks (the later send wins) and grace send stamps.
+
+    The send lane never opens or closes rows and never overwrites planner state keys.
+    """
     from travian.store import update
 
     def mutate(data):
@@ -338,229 +337,16 @@ def save_send_state(
             if mine is not None and key in grace and grace[key].get("pending"):
                 grace[key] = mine
         current["grace"] = grace
-        if "start_all_holds" in state:
-            current["start_all_holds"] = dict(state.get("start_all_holds") or {})
+        current.pop("start_all_holds", None)
         if refused:
             marks = dict(current.get("refused_rows") or {})
             marks.update(state.get("refused_rows") or {})
             current["refused_rows"] = marks
-        if closed_updates:
-            closed = dict(current.get("closed") or {})
-            closed.update(closed_updates)
-            current["closed"] = closed
-        if ownership_updates:
-            ownership = dict(current.get("ownership") or {})
-            ownership.update(ownership_updates)
-            current["ownership"] = ownership
-        if notified_updates:
-            notified = dict(current.get("notified") or {})
-            notified.update(notified_updates)
-            current["notified"] = notified
         auto["rules"] = current
         auto["send_notes"] = {name: notes[name] for name in ("notified", "alerted", "pending_alerts")}
 
     update(mutate)
 
-
-def _guard_fragile_oasis_rows(
-    page,
-    farm,
-    farm_list: dict,
-    rows: list,
-    *,
-    state: dict,
-    notes: dict,
-    alerts: Alerts,
-    patrol_villages: dict,
-    now: float,
-    clock,
-    lane: SendLane,
-    stamped: set[str],
-    hold_extra: set[str],
-) -> list:
-    """Check live animals before sending fragile active oasis waves so respawned beasts are skipped."""
-    if not rows or not hasattr(page, "goto"):
-        return rows
-    from travian.modules import oasis_combat
-
-    vid = farm_list.get("village_id")
-    vkey = str(vid or "")
-    tribe = (patrol_villages.get(vkey) or {}).get("tribe")
-    if tribe is None:
-        return rows
-    s_levels = smithy_inputs(state, vkey, now)
-    list_id = str(farm_list.get("id") or "")
-    name = farm_list.get("name") or list_id
-    fragile = [
-        slot for slot in rows
-        if slot.get("x") is not None and slot.get("y") is not None
-        and oasis_combat.oasis_wave_is_fragile(tribe, slot.get("troops"), smithy_levels=s_levels)
-    ]
-    if not fragile:
-        return rows
-    kept = []
-    fragile_keys = {row_key(slot) for slot in fragile}
-    to_close: list[tuple[dict, str, dict]] = []
-    left_page = False
-    for slot in rows:
-        key = row_key(slot)
-        if key not in fragile_keys:
-            kept.append(slot)
-            continue
-        try:
-            info = oasis_combat.read_oasis_animals(page, int(slot["x"]), int(slot["y"])) or {}
-        except Exception as error:
-            info = {"status": "unreadable", "reason": type(error).__name__, "animals": {}}
-        left_page = True
-        status = info.get("status") or "unreadable"
-        if status == "occupied":
-            to_close.append((slot, "ownership", {}))
-            hold_extra.add(key)
-            continue
-        if status != "ok":
-            hold_extra.add(key)
-            lane.row_retry[key] = clock() + OASIS_PRECHECK_RETRY_SECONDS
-            print(
-                f"send {name} oasis check_retry {slot['x']}|{slot['y']} "
-                f"status={status} reason={info.get('reason')}",
-                flush=True,
-            )
-            continue
-        animals = oasis_combat.normalize_animals(info.get("animals"))
-        if animals:
-            to_close.append((slot, "animals_live", animals))
-            hold_extra.add(key)
-            continue
-        kept.append(slot)
-    if left_page:
-        farm.open_farm_lists(page, fresh=True)
-    if to_close:
-        closed_updates: dict = {}
-        ownership_updates: dict = {}
-        check_now = clock()
-        for slot, reason, animals in to_close:
-            key = row_key(slot)
-            outcome = ""
-            if slot.get("slot_id") is not None and list_id.isdigit():
-                outcome = farm.deactivate_slot(page, int(list_id), slot["slot_id"])
-            if outcome:
-                slot["active"] = False
-            else:
-                lane.row_retry[key] = check_now + OASIS_PRECHECK_RETRY_SECONDS
-            if reason == "ownership":
-                ownership_updates[key] = check_now
-                state.setdefault("ownership", {})[key] = check_now
-                alerts.once("ownership", key, f"{farm._describe(farm_list, slot)}（送單前發現綠洲已被佔領，已停發）")
-                print(
-                    f"send {name} oasis occupied {slot['x']}|{slot['y']} -> {outcome or 'close_failed'}",
-                    flush=True,
-                )
-            else:
-                record = {"reason": "animals_live", "at": check_now, "animals": animals}
-                closed_updates[key] = record
-                state.setdefault("closed", {})[key] = record
-                sig = oasis_combat.animals_signature(animals)
-                animals_text = oasis_combat.format_animals_zh(animals)
-                alerts.once("oasis_animals", f"{key}:{sig}", f"{farm._describe(farm_list, slot)}：{animals_text}")
-                print(
-                    f"send {name} oasis animals {slot['x']}|{slot['y']} animals={animals} -> {outcome or 'close_failed'}",
-                    flush=True,
-                )
-        save_send_state(
-            state,
-            notes,
-            stamped,
-            False,
-            closed_updates=closed_updates,
-            ownership_updates=ownership_updates,
-        )
-    return kept
-
-
-
-def _close_bad_sword_oasis_rows(
-    page,
-    farm,
-    rows_by_list: dict,
-    lists: dict,
-    bad_sword_blocked: set[str],
-    *,
-    state: dict,
-    notes: dict,
-    alerts: Alerts,
-    lane: SendLane,
-    stamped: set[str],
-    clock,
-) -> None:
-    """Deactivate active red/yellow oasis rows right away on the send lane.
-
-    The check lane can be busy clearing dozens of oasis rows in another village; closing
-    here keeps bad-sword oasis rows off in the game UI immediately and notifies once.
-    """
-    if not bad_sword_blocked or not hasattr(farm, "deactivate_slot"):
-        return
-    index: dict[str, tuple[str, dict, dict]] = {}
-    for list_id, rows in (rows_by_list or {}).items():
-        fl = (lists or {}).get(str(list_id)) or {"id": list_id}
-        for slot in rows or ():
-            index[row_key(slot)] = (str(list_id), fl, slot)
-    closed_updates: dict = {}
-    notified_updates: dict = {}
-    check_now = clock()
-    grace_map = state.get("grace") or {}
-    for key in sorted(bad_sword_blocked):
-        if key in lane.row_retry:
-            continue
-        item = index.get(key)
-        if not item:
-            continue
-        list_id, farm_list, slot = item
-        if not slot.get("active") or slot.get("slot_id") is None or not list_id.isdigit():
-            continue
-        col = slot_color(slot)
-        if col not in ("red", "yellow"):
-            continue
-        grace = grace_map.get(key)
-        if isinstance(grace, dict) and grace_status(slot, grace, check_now) == "waiting":
-            continue
-        name = farm_list.get("name") or list_id
-        wave = outbound_clearing_wave(state, key, check_now)
-        reason = "clearing_wait" if wave is not None else "sword"
-        try:
-            outcome = farm.deactivate_slot(page, int(list_id), slot["slot_id"])
-        except Exception as error:
-            outcome = ""
-            print(
-                f"send close_failed {reason} {name} {slot.get('x')}|{slot.get('y')} err={type(error).__name__}",
-                flush=True,
-            )
-        if not outcome:
-            lane.row_retry[key] = check_now + OASIS_PRECHECK_RETRY_SECONDS
-            print(f"send close_failed {reason} {name} {slot.get('x')}|{slot.get('y')}", flush=True)
-            continue
-        slot["active"] = False
-        record = {"reason": reason, "at": check_now, "color": col, "raid_at": slot.get("raid_at")}
-        closed_updates[key] = record
-        state.setdefault("closed", {})[key] = record
-        if reason == "sword":
-            kind = "oasis_yellow" if col == "yellow" else "oasis_red"
-            if not sword_event_seen(state, kind, key, slot.get("raid_at")):
-                note = "（本來就關著）" if outcome == "already" else ""
-                alerts.once(kind, f"{key}:{slot.get('raid_at') or ''}", farm._describe(farm_list, slot, col) + note)
-                before_notified = set((state.get("notified") or {}).keys())
-                sword_event_mark(state, kind, key, slot.get("raid_at"), check_now)
-                for nkey in set((state.get("notified") or {}).keys()) - before_notified:
-                    notified_updates[nkey] = state["notified"][nkey]
-        print(f"send close {reason} {name} {slot.get('x')}|{slot.get('y')} -> {outcome}", flush=True)
-    if closed_updates or notified_updates:
-        save_send_state(
-            state,
-            notes,
-            stamped,
-            False,
-            closed_updates=closed_updates,
-            notified_updates=notified_updates,
-        )
 
 
 OASIS_GUARD_SECONDS = 120.0
@@ -808,114 +594,6 @@ def _earliest_oasis_due(
 
 
 
-def sync_start_all_holds(
-    page,
-    lists: dict,
-    all_slots: list,
-    rows_by_list: dict,
-    state: dict,
-    *,
-    send_blocked: set[str],
-    disabled_lids: set[str],
-    surplus_held: set[str],
-    limit: int = 220,
-) -> dict:
-    """Make "active" mean "should be sent" so Start All can be pressed.
-
-    Rows that must not go out (grace, held, standby, disabled village, surplus
-    reserve, waiting demolition) are switched off and remembered. When the hold
-    ends, only those remembered rows are switched back on.
-    """
-    from travian.modules import farm_list as farm
-
-    holds = dict(state.get("start_all_holds") or {})
-    must_off = set(send_blocked) | set(surplus_held)
-    changed = {"off": 0, "on": 0, "failed": 0}
-    budget = limit
-
-    def _toggle(slot, lid, turn_on: bool) -> bool:
-        sid = slot.get("slot_id")
-        if sid is None or not str(lid).isdigit():
-            print(f"send start_all hold toggle failed {lid} {slot.get('x')}|{slot.get('y')} slot=missing", flush=True)
-            return False
-        def _once() -> bool:
-            if turn_on:
-                return bool(farm.activate_slot(page, int(lid), sid))
-            return bool(farm.deactivate_slot(page, int(lid), sid))
-        try:
-            if _once():
-                return True
-            # Long lists virtualize rows; bring the slot into the DOM and retry once.
-            try:
-                from travian.modules.farm_list_ui import scroll_slot_into_dom
-                scroll_slot_into_dom(page, int(lid), sid)
-            except Exception:
-                pass
-            if _once():
-                return True
-            why = getattr(farm, "LAST_CLOSE_FAIL", "") or "unknown"
-            print(
-                f"send start_all hold toggle failed {lid} {slot.get('x')}|{slot.get('y')} "
-                f"slot={sid} on={turn_on} why={why}",
-                flush=True,
-            )
-            return False
-        except Exception as exc:
-            print(f"send start_all hold toggle failed {lid} {slot.get('x')}|{slot.get('y')} {type(exc).__name__}", flush=True)
-            return False
-
-    # Standby / holding lists and disabled-village lists: active rows must be off.
-    for slot in all_slots or ():
-        if budget <= 0:
-            break
-        if not isinstance(slot, dict) or not slot.get("active"):
-            continue
-        lid = str(slot.get("list_id"))
-        if lid in lists and lid not in disabled_lids:
-            continue
-        if _toggle(slot, lid, False):
-            slot["active"] = False
-            changed["off"] += 1
-        else:
-            changed["failed"] += 1
-        budget -= 1
-
-    for lid, rows in (rows_by_list or {}).items():
-        for slot in rows or ():
-            if budget <= 0:
-                break
-            if not isinstance(slot, dict):
-                continue
-            key = row_key(slot)
-            blocked = key in must_off or str(lid) in disabled_lids
-            if slot.get("active") and blocked:
-                if _toggle(slot, lid, False):
-                    slot["active"] = False
-                    holds[key] = {"list_id": str(lid), "slot_id": slot.get("slot_id")}
-                    changed["off"] += 1
-                else:
-                    changed["failed"] += 1
-                budget -= 1
-            elif (not slot.get("active")) and key in holds and not blocked:
-                if _toggle(slot, lid, True):
-                    slot["active"] = True
-                    holds.pop(key, None)
-                    changed["on"] += 1
-                else:
-                    changed["failed"] += 1
-                budget -= 1
-            elif slot.get("active") and key in holds and not blocked:
-                holds.pop(key, None)
-
-    state["start_all_holds"] = holds
-    if changed["off"] or changed["on"] or changed["failed"]:
-        print(
-            f"send start_all holds off={changed['off']} on={changed['on']} failed={changed['failed']} remembered={len(holds)}",
-            flush=True,
-        )
-    return changed
-
-
 
 def start_all_rhythm_allows(
     lists: dict,
@@ -1086,21 +764,7 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         now,
         world_speed=farm._world_speed(),
     )
-    grace_blocked = grace_wait_keys(rows_by_list, state, now)
     bad_sword_blocked = oasis_bad_sword_keys(rows_by_list, lists, state, now)
-    _close_bad_sword_oasis_rows(
-        page,
-        farm,
-        rows_by_list,
-        lists,
-        bad_sword_blocked,
-        state=state,
-        notes=notes,
-        alerts=alerts,
-        lane=lane,
-        stamped=stamped,
-        clock=clock,
-    )
     from travian.config import SERVER
     from travian.modules.dead_farm_map import DEFAULT_DB_PATH
     from travian.modules.observation_scout import load_cranny_blocked_coords
@@ -1133,7 +797,8 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     # farm.disabled_villages: never send from those villages' lists (oasis or not).
     disabled_lids = disabled_farm_list_ids(lists)
     disabled_rows = disabled_village_row_keys(rows_by_list, disabled_lids)
-    hold_extra = clearing_blocked | grace_blocked | bad_sword_blocked | non_oasis_bad_sword | cranny_blocked | disabled_rows
+    # Rows in clear-grace stay open and are NOT held or closed by the send lane.
+    hold_extra = clearing_blocked | bad_sword_blocked | non_oasis_bad_sword | cranny_blocked | disabled_rows
     send_blocked = lane.blocked() | hold_extra
     # Lists the game refused a moment ago wait out their retry time instead of being tried every few seconds.
     lane.backoff = {key: until for key, until in lane.backoff.items() if until > now}
@@ -1222,16 +887,8 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                     }
                 except Exception:
                     pass
-        sync_start_all_holds(
-            page,
-            lists,
-            all_slots,
-            rows_by_list,
-            state,
-            send_blocked=send_blocked,
-            disabled_lids=disabled_lids,
-            surplus_held=surplus_held_keys,
-        )
+        # Send lane never toggles rows; the check-lane planner is the sole owner of row
+        # open/close state. Start all is pressed as is; refusals are only logged.
         _sa_ok, _sa_why = can_use_start_all(
             lists,
             all_slots,
@@ -1239,7 +896,7 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
             due_batches,
             state,
             clock(),
-            send_blocked=send_blocked,
+            send_blocked=set(),
             disabled_lids=disabled_lids,
         )
         if _sa_ok:
@@ -1451,22 +1108,7 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                 continue
             rows = fit
             batch = dict(batch, slots=fit)
-        if _list_kind_for_priority(farm_list, rows_by_list.get(list_id, [])) == "oasis":
-            rows = _guard_fragile_oasis_rows(
-                page,
-                farm,
-                farm_list,
-                rows,
-                state=state,
-                notes=notes,
-                alerts=alerts,
-                patrol_villages=patrol_villages,
-                now=now,
-                clock=clock,
-                lane=lane,
-                stamped=stamped,
-                hold_extra=hold_extra,
-            )
+        # Fragile oasis guards now run on the check-lane planner; send lane never toggles rows.
             send_blocked |= hold_extra
             if not rows:
                 continue

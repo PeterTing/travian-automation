@@ -85,10 +85,9 @@ class TestT71OasisPostClearRed(unittest.TestCase):
         ):
             fs.send_round(Page(), lane, notify=alerts.append, clock=lambda: now)
 
-        self.assertEqual(deactivated, [(898, "52164")])
+        # Phase 2 single-owner: send lane never closes rows; check-lane planner owns closing and re-clearing.
+        self.assertEqual(deactivated, [])
         self.assertEqual(sent, [])
-        self.assertEqual(len(alerts), 1)
-        self.assertIn("159|140", alerts[0])
 
     def test_pre_clear_and_near_departure_red_stay_waiting(self):
         lists = {"898": {"id": "898", "name": "oasis-wood-crop", "village_id": 18059}}

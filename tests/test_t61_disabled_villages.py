@@ -78,7 +78,6 @@ class TestT61DisabledVillages(unittest.TestCase):
                 patch.object(farm_list, "fill_missing_rows", lambda page, ls, sl: sl), \
                 patch.object(patrol, "red_sword_slots", lambda page: [dict(r) for r in rows]), \
                 patch.object(farm_send, "send_rows", fake_send), \
-                patch.object(farm_send, "_guard_fragile_oasis_rows", lambda page, farm, fl, r, **kw: r), \
                 patch.object(dead_farm_map, "DEFAULT_DB_PATH", "/nonexistent/t61.sqlite3"):
             lane = farm_send.SendLane(clock=lambda: now)
             farm_send.send_round(_Page(), lane, notify=lambda t: None, clock=lambda: now, rng=_Rng())
