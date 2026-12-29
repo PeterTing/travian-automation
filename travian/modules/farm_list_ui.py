@@ -847,6 +847,7 @@ def is_oasis_ordered_first(
     rows_by_list: dict[str, list[dict]],
     *,
     classify_fn: Callable[[dict, list[dict]], str] | None = None,
+    disabled_lids: set[str] | frozenset[str] | None = None,
 ) -> tuple[bool, list[dict]]:
     """Check whether every village places all active oasis lists above all active non-oasis lists.
 
@@ -857,21 +858,20 @@ def is_oasis_ordered_first(
     Returns `(all_ordered, moves_needed)` where each move dict is:
       `{"village_id": int, "oasis_list_id": str, "target_list_id": str, "oasis_sort": int, "target_sort": int}`
     """
-    from travian.modules.farm_rules import classify_list
+    from travian.modules.farm_rules import is_holding_list_name, is_oasis_list as _canonical_oasis
 
     def _kind(fl: dict, rows: list[dict]) -> str:
         if classify_fn is not None:
             return classify_fn(fl, rows)
-        k, _ = classify_list(rows)
-        if k == "oasis":
-            return "oasis"
-        name = str(fl.get("name") or "").lower()
-        if "oasis" in name or "綠洲" in name or "绿洲" in name:
+        if _canonical_oasis(fl, rows):
             return "oasis"
         return "other"
 
+    disabled_set = {str(x) for x in (disabled_lids or ())}
     by_village: dict[int, list[dict]] = {}
     for lid, fl in (lists or {}).items():
+        if str(lid) in disabled_set or is_holding_list_name(fl.get("name")):
+            continue
         rows = rows_by_list.get(str(lid)) or []
         kind = _kind(fl, rows)
         active_cnt = sum(1 for r in rows if r.get("active"))
@@ -905,9 +905,16 @@ def is_oasis_ordered_first(
         others = [x for x in items if x["kind"] != "oasis"]
         if not oases:
             continue
-        # Desired oasis order: closest-first by minimum row distance, then list id.
-        # All oasis lists must precede all non-oasis lists.
-        desired_oases = sorted(oases, key=lambda x: (x["min_dist"], int(x["id"]) if x["id"].isdigit() else 0))
+        # Desired oasis order: closest-first by minimum row distance when distances are known;
+        # when any oasis list lacks distance data (e.g. DOM fallback), preserve current oasis
+        # relative sort_index order so we never flip oasis-vs-oasis by arbitrary list id.
+        all_dists_known = all(o["min_dist"] != float("inf") for o in oases)
+        if all_dists_known:
+            desired_oases = sorted(
+                oases, key=lambda x: (x["min_dist"], int(x["id"]) if x["id"].isdigit() else 0)
+            )
+        else:
+            desired_oases = sorted(oases, key=lambda x: x["sort_index"])
         desired_prefix_ids = [o["id"] for o in desired_oases]
         current_prefix_ids = [x["id"] for x in items[:len(desired_oases)]]
         if current_prefix_ids == desired_prefix_ids:
@@ -926,10 +933,11 @@ def is_oasis_ordered_first(
         if need_move_up_to < 0:
             continue
         # Drag desired_oases[need_move_up_to] down to desired_oases[0] to the top in reverse order.
+        # Never emit a self-drag (oasis_list_id == target_list_id).
         top_id = items[0]["id"]
         top_sort = items[0]["sort_index"]
         for o in reversed(desired_oases[:need_move_up_to + 1]):
-            if o["id"] == top_id and need_move_up_to == 0:
+            if o["id"] == top_id:
                 continue
             moves.append({
                 "village_id": vid,
@@ -950,6 +958,7 @@ def ensure_oasis_lists_first_ui(
     rows_by_list: dict[str, list[dict]],
     *,
     classify_fn: Callable[[dict, list[dict]], str] | None = None,
+    disabled_lids: set[str] | frozenset[str] | None = None,
     max_drags: int = 12,
 ) -> dict[str, Any]:
     """Drag misplaced active oasis lists above non-oasis lists using Travian's native drag handle.
@@ -957,7 +966,9 @@ def ensure_oasis_lists_first_ui(
     Strictly Playwright UI mouse drag-and-drop (`div.dragAndDrop[data-list=...]` -> top
     `.farmListHeader` inside the same village). Idempotent: performs 0 drags when already ordered.
     """
-    ok, moves = is_oasis_ordered_first(lists, rows_by_list, classify_fn=classify_fn)
+    ok, moves = is_oasis_ordered_first(
+        lists, rows_by_list, classify_fn=classify_fn, disabled_lids=disabled_lids
+    )
     if ok:
         return {"ok": True, "moved": 0, "errors": []}
     if any(m.get("reason") == "missing_sort_index" for m in moves):
@@ -991,6 +1002,8 @@ def ensure_oasis_lists_first_ui(
     for move in moves[:max(1, int(max_drags))]:
         oid = str(move["oasis_list_id"])
         tid = str(move["target_list_id"])
+        if not oid or not tid or oid == tid:
+            continue
         try:
             src = page.locator(f'div.dragAndDrop[data-list="{oid}"]').first
             dst = page.locator(f'div.dragAndDrop[data-list="{tid}"]').first

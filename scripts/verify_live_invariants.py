@@ -72,7 +72,11 @@ def _is_oasis_list(fl: dict[str, Any]) -> bool:
 
 
 def _is_holding_list(fl: dict[str, Any]) -> bool:
-    return str(fl.get("name") or "").strip() in HOLDING_LIST_NAMES
+    try:
+        from travian.modules.farm_rules import is_holding_list_name
+        return is_holding_list_name(fl.get("name"))
+    except Exception:
+        return str(fl.get("name") or "").strip().lower() in {n.lower() for n in HOLDING_LIST_NAMES}
 
 
 def _is_disabled_village(vid: int | None) -> bool:
@@ -584,21 +588,33 @@ def verify_invariants(
         "violations": {"sword": bad_sword[:10], "locked": locked_active[:10]},
     }
 
-    # 11. Oasis cadence <= 11 min, non-oasis <= 25 min
+    # 11. Oasis cadence <= 11 min (including 0-active oasis lists with rows — blind spot fix!), non-oasis <= 25 min
     oasis_late = []
     non_oasis_late = []
     for fl in fls:
         if _is_disabled_village(fl.get("ownerVillage", {}).get("id")) or _is_holding_list(fl):
             continue
-        act = sum(1 for s in (fl.get("slots") or []) if s.get("isActive"))
-        if act == 0:
-            continue
+        slots_here = fl.get("slots") or []
+        act = sum(1 for s in slots_here if s.get("isActive"))
         ls = fl.get("lastStartedTime")
         age_min = (now - float(ls)) / 60.0 if ls else 9999.0
         if _is_oasis_list(fl):
-            if age_min > 11.0:
-                oasis_late.append({"list_id": fl["id"], "name": fl["name"], "active": act, "age_min": round(age_min, 2)})
+            if not slots_here:
+                continue
+            if act == 0:
+                oasis_late.append({
+                    "list_id": fl["id"], "name": fl["name"], "active": 0,
+                    "total": len(slots_here), "age_min": round(age_min, 2),
+                    "reason": "fully_closed_oasis",
+                })
+            elif age_min > 11.0:
+                oasis_late.append({
+                    "list_id": fl["id"], "name": fl["name"], "active": act,
+                    "total": len(slots_here), "age_min": round(age_min, 2),
+                })
         else:
+            if act == 0:
+                continue
             if age_min > 25.0:
                 non_oasis_late.append({"list_id": fl["id"], "name": fl["name"], "active": act, "age_min": round(age_min, 2)})
     results["11_send_cadence"] = {

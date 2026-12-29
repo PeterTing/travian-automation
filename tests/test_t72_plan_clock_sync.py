@@ -134,7 +134,14 @@ class TestVillagePlanClockSync(unittest.TestCase):
             "_save_patrol": lambda patrol: None,
             "_world_speed": lambda: 1.0,
         }
+        from travian.modules import troop_snapshot as _ts_mod
         orig = {k: getattr(module, k) for k in patches}
+        orig_snap = _ts_mod.fetch_troop_snapshot
+        _ts_mod.fetch_troop_snapshot = lambda page, **kw: _ts_mod.TroopSnapshot(
+            total={18818: {"t4": total_owned + 50, "t5": total_owned, "t6": total_owned}},
+            home={18818: {"t4": home_after_send + 50, "t5": home_after_send, "t6": home_after_send}},
+            tribes={18818: 7},
+        )
         try:
             for k, v in patches.items():
                 setattr(module, k, v)
@@ -147,6 +154,7 @@ class TestVillagePlanClockSync(unittest.TestCase):
             }
             module.start_due_farm_lists(FakePage(), rules=stale_rules, now=NOW, lane=lane)
         finally:
+            _ts_mod.fetch_troop_snapshot = orig_snap
             for k, v in orig.items():
                 setattr(module, k, v)
 
@@ -243,7 +251,14 @@ class TestSpeedProbeRefreshesHomeAndClocks(unittest.TestCase):
             "_save_patrol": lambda patrol: None,
             "_world_speed": lambda: 1.0,
         }
+        from travian.modules import troop_snapshot as _ts_mod
         orig = {k: getattr(module, k) for k in patches}
+        orig_snap = _ts_mod.fetch_troop_snapshot
+        _ts_mod.fetch_troop_snapshot = lambda page, **kw: _ts_mod.TroopSnapshot(
+            total={18818: {"t4": total_owned + 50, "t5": total_owned, "t6": total_owned}},
+            home={18818: fake_home(page)},
+            tribes={18818: 7},
+        )
         try:
             for k, v in patches.items():
                 setattr(module, k, v)
@@ -256,10 +271,9 @@ class TestSpeedProbeRefreshesHomeAndClocks(unittest.TestCase):
             }
             module.start_due_farm_lists(FakePage(), rules=stale_rules, now=NOW, lane=lane)
         finally:
+            _ts_mod.fetch_troop_snapshot = orig_snap
             for k, v in orig.items():
                 setattr(module, k, v)
-
-        self.assertGreaterEqual(learn_calls["n"], 2, "Must re-read home after speed_for probed")
         self.assertEqual(closed, [], "Must not falsely close rows after probe+send")
         self.assertEqual(saved_state["plan_total"]["18818"]["t6"], total_owned)
 

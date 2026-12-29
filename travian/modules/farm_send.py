@@ -568,25 +568,21 @@ OASIS_GUARD_SECONDS = 120.0
 # Standby / holding lists are never sent: their rows are parked targets (under-surplus dead farms,
 # pending scouts, failed scouts). Travian creates newly added rows ACTIVE, so a standby row can be
 # active in the UI; the send lane must still never raid from these lists.
-_STANDBY_EXACT = {"auto-dead-failed", "auto-dead-pending"}
-_STANDBY_MARKERS = ("waiting", "standby", "parked")
+from travian.modules.farm_rules import (
+    is_standby_farm_list as _is_standby_canonical,
+    is_oasis_list as _is_oasis_list_canonical,
+)
 
 
 def is_standby_farm_list(name) -> bool:
-    low = str(name or "").strip().lower()
-    if str(name or "").strip() in ("觀察", "山洞大於倉庫"):
-        # Observation and cranny>warehouse holding lists are never sent.
-        return True
-    if low in _STANDBY_EXACT:
-        return True
-    return low.startswith("auto-dead-") and any(m in low for m in _STANDBY_MARKERS)
+    return _is_standby_canonical(name)
 
 
 def _list_kind_for_priority(farm_list: dict, rows: list) -> str:
     name = str(farm_list.get("name") or "").strip().lower()
     if name.startswith("auto-dead-"):
         return "auto_dead"
-    if "oasis" in name or classify_list(rows)[0] == "oasis":
+    if _is_oasis_list_canonical(farm_list, rows):
         return "oasis"
     return "normal"
 
@@ -1004,8 +1000,10 @@ def can_use_start_all(
         if lid in disabled_lids:
             return False, f"disabled_village_active:list={lid}"
 
-    # 2. Verify oasis lists sit above non-oasis lists in every village.
-    ordered, moves = is_oasis_ordered_first(lists, rows_by_list, classify_fn=_list_kind_for_priority)
+    # 2. Verify oasis lists sit above non-oasis lists in every village (excluding disabled villages).
+    ordered, moves = is_oasis_ordered_first(
+        lists, rows_by_list, classify_fn=_list_kind_for_priority, disabled_lids=disabled_lids
+    )
     if not ordered:
         why = moves[0].get("reason") if moves else "unordered"
         return False, f"oasis_not_first:{why}:{len(moves)}"
@@ -1203,12 +1201,14 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
             ensure_oasis_lists_first_ui,
             is_oasis_ordered_first,
         )
-        _ordered, _moves = is_oasis_ordered_first(lists, rows_by_list, classify_fn=_list_kind_for_priority)
+        _ordered, _moves = is_oasis_ordered_first(
+            lists, rows_by_list, classify_fn=_list_kind_for_priority, disabled_lids=disabled_lids
+        )
         _last_reord = float(getattr(lane, "last_reorder_at", 0.0) or 0.0)
         if not _ordered and _moves and not any(m.get("reason") == "missing_sort_index" for m in _moves):
             lane.last_reorder_at = clock()
             _reord = ensure_oasis_lists_first_ui(
-                page, lists, rows_by_list, classify_fn=_list_kind_for_priority,
+                page, lists, rows_by_list, classify_fn=_list_kind_for_priority, disabled_lids=disabled_lids,
             )
             print(f"send reorder_oasis moved={_reord.get('moved', 0)} errors={_reord.get('errors') or []}", flush=True)
             if _reord.get("moved", 0) > 0:

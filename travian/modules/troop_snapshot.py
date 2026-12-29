@@ -274,10 +274,16 @@ def fetch_statistics_troops(page, *, timeout_ms: int = 15_000) -> tuple[dict[int
         url = urljoin(base_url, "/village/statistics/troops")
         resp = page.request.get(url, timeout=timeout_ms)
         if not resp or not getattr(resp, "ok", False):
+            status = getattr(resp, "status", None) if resp else None
+            print(f"troop_snapshot: statistics fetch failed status={status}", flush=True)
             return {}, {}
         html = resp.text()
-        return parse_statistics_troops_html(html)
-    except Exception:
+        totals, tribes = parse_statistics_troops_html(html)
+        if not totals:
+            print(f"troop_snapshot: statistics page parsed 0 villages html_len={len(html or '')}", flush=True)
+        return totals, tribes
+    except Exception as exc:
+        print(f"troop_snapshot: statistics fetch error {type(exc).__name__}: {exc}", flush=True)
         return {}, {}
 
 

@@ -143,6 +143,7 @@ def _visible_send_error(page) -> str:
 
 _SCOUT_SEND_FAILURES: dict[tuple[str, int], int] = {}
 _CATA_SKIP_UNTIL: dict[tuple[str, int], float] = {}
+_CATA_RETRY_AT: dict[tuple[str, int], float] = {}
 
 
 def send_scout_wave(
@@ -2425,18 +2426,12 @@ def load_live_dead_farm_context(
         roster: dict[str, int] = troop_snap.total_for(stub.village_id)
         snap_tribe = troop_snap.tribe_for(stub.village_id)
         tribe = int(snap_tribe) if snap_tribe is not None else stub.tribe
-        # Fallback to rally-point read only if the unified snapshot returned nothing for a needed village.
-        if (not troops and not roster) and (not needed_tokens or village_matches_selector(stub, needed_tokens)):
-            try:
-                form_info = learn_village(page, stub.village_id) or {}
-                raw_home = _home_troops(page) or {}
-                troops = {str(k): int(v) for k, v in raw_home.items() if int(v or 0) > 0}
-                if form_info.get("tribe") is not None:
-                    tribe = int(form_info["tribe"])
-                if not roster:
-                    roster = dict(troops)
-            except Exception as exc:
-                print(f"dead_farm: failed reading troops for {stub.name} ({stub.village_id}): {exc}", flush=True)
+        # Never fall back to estimating owned totals from instantaneous home troops when statistics page read failed.
+        if not roster and (not needed_tokens or village_matches_selector(stub, needed_tokens)):
+            print(
+                f"dead_farm: troop_snapshot missing total for {stub.name} ({stub.village_id}); skipping roster fallback",
+                flush=True,
+            )
         villages_out.append(
             VillageSupply(
                 village_id=stub.village_id,
@@ -5107,7 +5102,7 @@ def run_dead_farm_cycle(
                         continue
                     _mxy = (int(_mt["x"]), int(_mt["y"]))
                     if _mxy not in _latest_coords:
-                        db.update_target_state(
+                        db.update_target(
                             server, int(_mt["village_id"]), state="excluded", fail_reason="target_missing"
                         )
                         _mt["state"] = "excluded"
@@ -5930,22 +5925,68 @@ def run_dead_farm_cycle(
             for _sl in (live_slots or []):
                 if _sl.get("list_id") is not None:
                     _rows_by_lid_cata.setdefault(int(_sl["list_id"]), []).append(_sl)
+            from travian.modules.troop_snapshot import non_oasis_tied_troops as _cata_non_oasis_tied
+            from travian.modules.farm_rules import clear_demand as _cata_clear_demand, CLEAR_DEMAND_BUFFER as _CATA_BUF
+
+            _cata_snap = (live or {}).get("troop_snapshot") if isinstance(live, dict) else None
+            _cata_non_oasis_comm = _cata_non_oasis_tied(live_farm_lists or [], live_slots or [])
             cata_village_supplies: list[VillageSupply] = []
             escort_reserves: dict[tuple[int, str], int] = {}
+            escort_affordable_by_vid: dict[int, dict[str, int]] = {}
             for _v in villages_list:
+                _vid_int = int(_v.village_id)
                 _home = dict(_v.available_troops or {})
+                _snap_tot = (
+                    _cata_snap.total_for(_vid_int)
+                    if _cata_snap is not None and hasattr(_cata_snap, "total_for")
+                    else {}
+                )
+                if not _snap_tot:
+                    _snap_tot = {str(u): int(c) for u, c in (getattr(_v, "roster_troops", None) or {}).items() if int(c or 0) > 0}
                 _oasis_rows = [
                     _sl
                     for _lid, _fl in _fl_by_id_cata.items()
                     if _fl.get("village_id") is not None
-                    and int(_fl["village_id"]) == int(_v.village_id)
+                    and int(_fl["village_id"]) == _vid_int
                     and _cata_list_kind(_fl, _rows_by_lid_cata.get(_lid, [])) == "oasis"
                     for _sl in _rows_by_lid_cata.get(_lid, [])
                 ]
+                _committed: dict[str, int] = dict(_cata_non_oasis_comm.get(_vid_int) or {})
                 if _oasis_rows:
-                    _v_art, _v_ts = _cata_speed_inputs(_fl_rules_cata, str(_v.village_id), ts)
-                    _v_pend = int((_fl_rules_cata.get("open_pending") or {}).get(str(_v.village_id)) or 0)
-                    _v_tot = (_fl_rules_cata.get("plan_total") or {}).get(str(_v.village_id))
+                    _v_art, _v_ts = _cata_speed_inputs(_fl_rules_cata, str(_vid_int), ts)
+                    _v_pend = int((_fl_rules_cata.get("open_pending") or {}).get(str(_vid_int)) or 0)
+                    _steady_rows = _oasis_rows if _v_pend > 0 else [r for r in _oasis_rows if r.get("active")]
+                    if _steady_rows:
+                        _dem = _cata_clear_demand(
+                            _v.tribe,
+                            _steady_rows,
+                            [],
+                            None,
+                            world_speed=float(get_param(config, "dead_farm.world_speed") or 1.0),
+                            artifact=_v_art,
+                            ts_level=_v_ts,
+                        )
+                        for _u, _sc in (_dem.get("steady") or {}).items():
+                            _committed[str(_u)] = _committed.get(str(_u), 0) + int(math.ceil(int(_sc or 0) * _CATA_BUF))
+                        for _u, _bc in (_dem.get("burst") or {}).items():
+                            if _u not in ("t7", "t8"):
+                                escort_reserves[(_vid_int, str(_u))] = int(math.ceil(int(_bc or 0) * _CATA_BUF))
+                if _snap_tot:
+                    _affordable = {
+                        str(_u): max(0, int(_tc or 0) - int(_committed.get(str(_u), 0) or 0))
+                        for _u, _tc in _snap_tot.items()
+                        if str(_u) not in ("t7", "t8")
+                    }
+                    escort_affordable_by_vid[_vid_int] = _affordable
+                    _safe_troops = dict(_affordable)
+                    for _su in ("t7", "t8"):
+                        if _su in _home or _su in _snap_tot:
+                            _safe_troops[_su] = int(_home.get(_su, _snap_tot.get(_su, 0)) or 0)
+                    cata_village_supplies.append(_cata_replace(_v, available_troops=_safe_troops))
+                elif _oasis_rows:
+                    _v_art, _v_ts = _cata_speed_inputs(_fl_rules_cata, str(_vid_int), ts)
+                    _v_pend = int((_fl_rules_cata.get("open_pending") or {}).get(str(_vid_int)) or 0)
+                    _v_tot = (_fl_rules_cata.get("plan_total") or {}).get(str(_vid_int))
                     _budget = _cata_surplus_budget(
                         _home,
                         _oasis_rows,
@@ -5958,7 +5999,7 @@ def run_dead_farm_cycle(
                     )
                     for _u, _hcnt in _home.items():
                         if _u != "t8":
-                            escort_reserves[(int(_v.village_id), _u)] = max(
+                            escort_reserves[(_vid_int, _u)] = max(
                                 0, int(_hcnt or 0) - int(_budget.get(_u, 0) or 0)
                             )
                     _safe_troops = dict(_budget)
@@ -6200,6 +6241,7 @@ def run_dead_farm_cycle(
                     dry_run=cata_dry_run,
                     now=ts,
                     min_escort_reserve=escort_reserves.get((cplan.source_village_id, cplan.escort_unit), 0),
+                    affordable_escort=escort_affordable_by_vid.get(int(cplan.source_village_id)),
                     alliance_policies=alliance_policies,
                     excluded_alliances=cata_excl,
                     allowed_alliances=cata_allow,
@@ -6217,13 +6259,22 @@ def run_dead_farm_cycle(
                     )
                 elif cres.get("error"):
                     _err = str(cres.get("error"))
-                    if _err.startswith(("catapult_target_option_missing:", "alliance_catapult_forbidden:")):
-                        _CATA_SKIP_UNTIL[(server, int(cplan.target_village_id))] = ts + 3600.0
-                    print(
-                        f"dead_farm: catapult skipped {cplan.target_x}|{cplan.target_y} "
-                        f"{cplan.building_type} lv{cplan.building_level}: {_err}",
-                        flush=True,
-                    )
+                    if cres.get("in_transit"):
+                        _retry_s = int(cres.get("retry_after_s") or 180)
+                        _CATA_RETRY_AT[(server, int(cplan.target_village_id))] = ts + _retry_s
+                        print(
+                            f"dead_farm: catapult deferred_in_transit {cplan.target_x}|{cplan.target_y} "
+                            f"{cplan.building_type} lv{cplan.building_level}: {_err} retry_after={_retry_s}s",
+                            flush=True,
+                        )
+                    else:
+                        if _err.startswith(("catapult_target_option_missing:", "alliance_catapult_forbidden:")):
+                            _CATA_SKIP_UNTIL[(server, int(cplan.target_village_id))] = ts + 3600.0
+                        print(
+                            f"dead_farm: catapult skipped {cplan.target_x}|{cplan.target_y} "
+                            f"{cplan.building_type} lv{cplan.building_level}: {_err}",
+                            flush=True,
+                        )
     except Exception as _cexc:
         print(f"dead_farm: catapult phase error {type(_cexc).__name__}: {_cexc}", flush=True)
 

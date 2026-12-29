@@ -198,7 +198,8 @@ def is_oasis_row(slot: dict) -> tuple[bool, str]:
     """
     if slot.get("is_oasis") is True:
         return True, "flag"
-    if "oasis" in str(slot.get("target_type") or "").lower():
+    _tt = str(slot.get("target_type") or "").strip().lower()
+    if "oasis" in _tt or _tt == "3":
         return True, "type"
     name = " ".join(
         str(slot.get(field) or "") for field in ("target_name", "village_name", "player_name")
@@ -219,6 +220,96 @@ def classify_list(rows: list) -> tuple[str, str]:
         return "empty", "no rows"
     oasis, why = is_oasis_row(ordered[0])
     return ("oasis" if oasis else "farm"), why
+
+
+# Canonical parked/holding/standby list classifier — strictly by list purpose (name/role),
+# NEVER by active == 0.
+STANDBY_LIST_EXACT_LOWER = frozenset({
+    "觀察",
+    "山洞大於倉庫",
+    "auto-dead-pending",
+    "auto-dead-failed",
+})
+MANUAL_HOLDING_LIST_EXACT_LOWER = frozenset({
+    "next target",
+    "wait-scout",
+    "wait scout",
+    "scout",
+})
+HOLDING_LIST_EXACT_LOWER = STANDBY_LIST_EXACT_LOWER | MANUAL_HOLDING_LIST_EXACT_LOWER
+HOLDING_AUTO_DEAD_MARKERS = ("waiting", "standby", "parked")
+OASIS_LIST_NAME_TOKENS = (
+    "oasis",
+    "綠洲",
+    "绿洲",
+    "wood-crop",
+    "iron-brick",
+    "brick-iron",
+    "brick-icon",
+)
+
+
+def is_standby_farm_list(name) -> bool:
+    """True iff list name is a system standby/observation/cranny list (never derived from active==0)."""
+    raw = str(name or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if low in STANDBY_LIST_EXACT_LOWER or raw in STANDBY_LIST_EXACT_LOWER:
+        return True
+    return low.startswith("auto-dead-") and any(m in low for m in HOLDING_AUTO_DEAD_MARKERS)
+
+
+def is_holding_list_name(name) -> bool:
+    """True iff list name denotes any parked/holding/standby list (never derived from active==0)."""
+    if is_standby_farm_list(name):
+        return True
+    raw = str(name or "").strip()
+    return bool(raw) and raw.lower() in MANUAL_HOLDING_LIST_EXACT_LOWER
+
+
+def is_oasis_list(farm_list: dict | None, rows: list | None = None) -> bool:
+    """True iff a farm list is an oasis list by rows or name (never holding or auto-dead-*)."""
+    name = str((farm_list or {}).get("name") or "").strip()
+    if is_holding_list_name(name):
+        return False
+    low = name.lower()
+    if low.startswith("auto-dead-"):
+        return False
+    if rows:
+        kind, _ = classify_list(rows)
+        if kind == "oasis":
+            return True
+    return any(tok in low for tok in OASIS_LIST_NAME_TOKENS)
+
+
+def classify_list_purpose(
+    farm_list: dict | None,
+    rows: list | None = None,
+    *,
+    disabled_village_ids: set[int] | frozenset[int] | None = None,
+) -> str:
+    """Unified list purpose classifier: disabled_village | holding | oasis | farm | empty.
+
+    Never derives parked/holding status from active == 0.
+    """
+    fl = farm_list or {}
+    vid = fl.get("village_id")
+    if vid is None and isinstance(fl.get("ownerVillage"), dict):
+        vid = fl["ownerVillage"].get("id")
+    if vid is not None and disabled_village_ids:
+        try:
+            if int(vid) in disabled_village_ids:
+                return "disabled_village"
+        except (TypeError, ValueError):
+            pass
+    if is_holding_list_name(fl.get("name")):
+        return "holding"
+    if is_oasis_list(fl, rows):
+        return "oasis"
+    if rows:
+        return "farm"
+    return "empty"
 
 
 # ---------------------------------------------------------------- ownership
@@ -1506,6 +1597,7 @@ def plan_village(
     now: float | None = None,
     total_owned: dict | None = None,
     non_oasis_reserved: dict | None = None,
+    require_total_owned: bool = False,
 ) -> dict:
     """Which oasis rows of one village fit the troops.
 
@@ -1522,6 +1614,8 @@ def plan_village(
         if plan is None:
             return {"unread": row_key(slot), "close": [], "open": [], "keep": [], "total": {}}
         plans.append((slot, plan))
+    if require_total_owned and not total_owned:
+        return {"unread": "troop_snapshot_missing", "close": [], "open": [], "keep": [], "total": {}}
     if total_owned:
         total = {str(key): max(0, int(value or 0)) for key, value in total_owned.items() if int(value or 0) > 0}
     else:

@@ -23,6 +23,8 @@ from travian.modules.farm_rules import (
     TOURNAMENT_LEVEL_MAX_AGE_SECONDS,
     Alerts,
     classify_list,
+    is_holding_list_name,
+    is_oasis_list,
     clear_wave,
     clear_wave_speed,
     slowest_cavalry,
@@ -1472,7 +1474,14 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     kinds: dict[str, str] = {}
     counts: dict[str, int] = {}
     for list_id, rows in by_list.items():
-        kind, why = classify_list(rows)
+        fl_meta = info.get(list_id) or {}
+        if is_holding_list_name(fl_meta.get("name")):
+            kind, why = "holding", "purpose"
+        elif is_oasis_list(fl_meta, rows):
+            _rk, _rw = classify_list(rows)
+            kind, why = "oasis", (_rw if _rk == "oasis" else "list-name")
+        else:
+            kind, why = classify_list(rows)
         kinds[list_id] = kind
         counts[f"{kind}:{why}"] = counts.get(f"{kind}:{why}", 0) + 1
     print(f"farm kinds {counts} ownership={len(state['ownership'])} notice={len(entries)}", flush=True)
@@ -1486,8 +1495,6 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             if _stot:
                 state.setdefault("plan_total", {})[str(_svid)] = dict(_stot)
 
-    def in_use(list_id: str) -> bool:
-        return any(slot.get("active") for slot in by_list.get(list_id, []))
 
     plans: dict[str, dict | None] = {}
     pending_need: dict[str, dict] = {}
@@ -1675,64 +1682,36 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         snap_total = troop_snap.total_for(village_id)
         snap_home = troop_snap.home_for(village_id)
         snap_tribe = troop_snap.tribe_for(village_id)
+        if not snap_total:
+            print(
+                f"farm plan skipped village={village_key} reason=troop_snapshot_missing",
+                flush=True,
+            )
+            return None
         tribe = snap_tribe if snap_tribe in UNITS else tribe_of(village_key)
-        if snap_total and tribe is not None:
-            home = snap_home
-            plan_now = time.time() if live_clock else now
-            _refresh_clocks_from_store(state)
-            if not startup:
-                state["planned_at"][village_key] = plan_now
-        else:
-            learned, home, plan_now = _read_home_and_clocks()
+        if tribe is None:
+            learned, _home_unused, _plan_now_unused = _read_home_and_clocks()
             if learned.get("player"):
                 remember_villages(patrol_state, learned["player"])
             tribe = learned.get("tribe") if learned.get("tribe") in UNITS else tribe_of(village_key)
-            if not startup:
-                state["planned_at"][village_key] = plan_now
-            if not home or tribe is None:
-                open_farm_lists(page, fresh=True)
-                alerts.every("plan_unread", village_key, f"{village_name(village_key)}：讀不到在家兵力或種族")
+            open_farm_lists(page, fresh=True)
+            if tribe is None:
+                alerts.every("plan_unread", village_key, f"{village_name(village_key)}：讀不到種族")
                 return None
+        home = snap_home
+        plan_now = time.time() if live_clock else now
+        _refresh_clocks_from_store(state)
+        if not startup:
+            state["planned_at"][village_key] = plan_now
         factor, level, speed_navigated = speed_for(village_id, village_key, tribe, home or snap_total, rows)
         if speed_navigated:
-            if not snap_total:
-                learned, home, plan_now = _read_home_and_clocks()
-                if learned.get("player"):
-                    remember_villages(patrol_state, learned["player"])
-                if not startup:
-                    state["planned_at"][village_key] = plan_now
-                if not home:
-                    open_farm_lists(page, fresh=True)
-                    alerts.every("plan_unread", village_key, f"{village_name(village_key)}：讀不到在家兵力或種族")
-                    return None
             open_farm_lists(page, fresh=True)
-        inflight = village_inflight_troops(
-            all_oasis_rows,
-            state,
-            village_key,
-            tribe,
-            plan_now,
-            world_speed=world_speed,
-            artifact=factor,
-            ts_level=level,
-        )
-        if snap_total:
-            owned_now = dict(snap_total)
-        else:
-            owned_now = {str(k): int(v or 0) for k, v in (home or {}).items()}
-            for slot in all_oasis_rows:
-                if slot.get("active"):
-                    for unit, value in (slot.get("troops") or {}).items():
-                        owned_now[str(unit)] = owned_now.get(str(unit), 0) + int(value or 0) * max(1, int(slot.get("running") or 0))
-            for unit, value in (inflight or {}).items():
-                owned_now[str(unit)] = owned_now.get(str(unit), 0) + int(value or 0)
-            for unit, value in ((state.get("plan_total") or {}).get(village_key) or {}).items():
-                owned_now[str(unit)] = max(owned_now.get(str(unit), 0), int(value or 0))
+        owned_now = dict(snap_total)
         if _rewrite_unavailable_oasis_units(page, village_key, all_oasis_rows, owned_now):
             lane.yield_to_send()
             _refresh_clocks_from_store(state)
             plan_now = time.time() if live_clock else now
-        non_oasis_res = non_oasis_reserved_map.get(int(village_id)) if snap_total else None
+        non_oasis_res = non_oasis_reserved_map.get(int(village_id))
         plan = plan_village(
             rows,
             tribe,
@@ -1741,11 +1720,11 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             artifact=factor,
             ts_level=level,
             open_limit=None,
-            inflight=inflight,
             state=state,
             now=plan_now,
-            total_owned=snap_total or None,
+            total_owned=snap_total,
             non_oasis_reserved=non_oasis_res,
+            require_total_owned=True,
         )
         if plan.get("unread"):
             alerts.every("plan_unread", village_key, f"{village_name(village_key)}：有列讀不到兵數或距離，暫不規劃")
@@ -2152,9 +2131,6 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             and row_key(slot) not in skip_follow
         ]
         to_clear += plan_open
-        if startup:
-            # Start-up only closes. Open red rows still get their clearing wave; off rows wait.
-            to_clear = [slot for slot in to_clear if slot.get("active")]
         if not to_clear:
             return
         tribe = tribe_of(village_key)
@@ -2709,8 +2685,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         if key in disabled_lists:
             skipped.append({"farm_list": farm_list, "reason": "village_disabled"})
             continue
-        if rows and kinds.get(key) != "oasis" and not in_use(key):
-            skipped.append({"farm_list": farm_list, "reason": "inactive"})
+        if is_holding_list_name(farm_list.get("name")):
+            skipped.append({"farm_list": farm_list, "reason": "holding"})
             continue
         cover_sends()
         if kinds.get(key) == "oasis":

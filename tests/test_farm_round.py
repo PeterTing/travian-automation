@@ -77,8 +77,31 @@ class RoundCase(unittest.TestCase):
         self.saved = {name: getattr(module, name) for name in patches}
         for name, value in patches.items():
             setattr(module, name, value)
+        from travian.modules import troop_snapshot as _ts_mod
+        self._orig_fetch_troop_snapshot = _ts_mod.fetch_troop_snapshot
+
+        def _fake_snap(page, **kw):
+            if getattr(self, "troop_snapshot_override", None) is not None:
+                return self.troop_snapshot_override
+            vids = {int(item["village_id"]) for item in self.lists if item.get("village_id") is not None}
+            vids |= {int(s["village_id"]) for s in getattr(self, "slots", []) if s.get("village_id") is not None}
+            hm = {vid: dict(self.home) for vid in vids}
+            tot = {vid: dict(self.home) for vid in vids}
+            for s in getattr(self, "slots", []):
+                if s.get("active") and s.get("village_id") is not None:
+                    vid = int(s["village_id"])
+                    if vid in tot:
+                        pn = rules.row_plan_need(s, 7, ts_level=getattr(self, "ts_level", 0))
+                        if pn:
+                            for u, c in pn["per_wave"].items():
+                                tot[vid][u] = tot[vid].get(u, 0) + c * pn["out"]
+            return _ts_mod.TroopSnapshot(total=tot, home=hm, tribes={})
+
+        _ts_mod.fetch_troop_snapshot = _fake_snap
 
     def tearDown(self):
+        from travian.modules import troop_snapshot as _ts_mod
+        _ts_mod.fetch_troop_snapshot = self._orig_fetch_troop_snapshot
         for name, value in self.saved.items():
             setattr(module, name, value)
 
@@ -952,12 +975,20 @@ class ZeroOpenOasisAutoOpenTests(DynamicOasisClearing):
         self.run_round(state=state)
         self.assertEqual(self.calls["open"], ["s70710", "s70711"])
 
-    def test_zero_open_non_oasis_farm_list_still_stays_parked(self):
-        self.lists = [{"id": 99, "name": "villages", "village_id": 500, "order": 0}]
-        self.slots = [row(99, 10, 0, active=False, name="SomeVillage")]
+    def test_zero_open_non_oasis_farm_list_not_parked_only_holding_is_parked(self):
+        self.lists = [
+            {"id": 99, "name": "villages", "village_id": 500, "order": 0},
+            {"id": 100, "name": "觀察", "village_id": 500, "order": 1},
+            {"id": 101, "name": "auto-dead-waiting", "village_id": 500, "order": 2},
+        ]
+        self.slots = [
+            row(99, 10, 0, active=False, name="SomeVillage"),
+            row(100, 11, 0, active=False, name="ObservedVillage"),
+            row(101, 12, 0, active=False, name="WaitingVillage"),
+        ]
         res = self.run_round()
-        self.assertEqual(len(res["lists_skipped"]), 1)
-        self.assertEqual(res["lists_skipped"][0]["farm_list"]["id"], 99)
+        skipped_ids = {item["farm_list"]["id"] for item in res["lists_skipped"]}
+        self.assertEqual(skipped_ids, {100, 101})
 
 
 class BlockedPlannedOpenSubstitute(DynamicOasisClearing):

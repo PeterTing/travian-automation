@@ -409,24 +409,26 @@ def classify_rows(
     names = {lid: str(fl.get("name") or "").strip() for lid, fl in info.items()}
     obs_lists = {lid for lid, n in names.items() if is_observation_list(n)}
     cranny_lists = {lid for lid, n in names.items() if is_cranny_list(n)}
-    standby_names = {lid for lid, n in names.items() if n.lower().startswith("auto-dead-") and any(
-        m in n.lower() for m in ("waiting", "pending", "failed"))}
+    from travian.modules.farm_rules import is_standby_farm_list, is_oasis_list as _canonical_is_oasis_list
+
+    standby_names = {
+        lid for lid, n in names.items()
+        if is_standby_farm_list(n) and lid not in obs_lists and lid not in cranny_lists
+    }
 
     rows_by_lid: dict[int, list[dict]] = {}
     for sl in slots or []:
         if _int(sl.get("list_id")) is not None:
             rows_by_lid.setdefault(int(sl["list_id"]), []).append(sl)
-    oasis_name_tokens = ("oasis", "wood-crop", "brick-iron", "brick-icon", "綠洲")
 
     def is_oasis_list(lid: int) -> bool:
-        if lid in obs_lists or lid in cranny_lists:
+        if lid in obs_lists or lid in cranny_lists or lid in standby_names:
             return False
         if kinds.get(str(lid)) == "oasis":
             return True
-        low = names.get(lid, "").lower()
-        if any(tok in low for tok in oasis_name_tokens):
-            return True
         rows = rows_by_lid.get(lid, [])
+        if _canonical_is_oasis_list(info.get(lid), rows):
+            return True
         oasis_like = sum(1 for r in rows if _target_kind(r) in ("oasis", "occupied_oasis"))
         return bool(rows) and oasis_like * 2 > len(rows)
 

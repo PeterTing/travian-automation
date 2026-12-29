@@ -722,6 +722,7 @@ def send_catapult_attack(
     dry_run: bool = True,
     now: float | None = None,
     min_escort_reserve: int = 0,
+    affordable_escort: dict[str, int] | None = None,
     alliance_policies: dict[str, dict[str, Any]] | None = None,
     excluded_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
     allowed_alliances: str | list[str] | tuple[str, ...] | set[str] | None = None,
@@ -819,7 +820,23 @@ def send_catapult_attack(
         result["error"] = f"insufficient_{siege_unit}:have={home.get(siege_unit, 0)},need={plan.catapults}"
         return result
     esc_have = int(home.get(plan.escort_unit, 0) or 0)
-    if esc_have - int(min_escort_reserve) < plan.escort_count:
+    if affordable_escort is not None:
+        esc_affordable = int(affordable_escort.get(plan.escort_unit, 0) or 0)
+        if esc_affordable < plan.escort_count:
+            result["error"] = (
+                f"insufficient_escort:{plan.escort_unit}:affordable={esc_affordable},"
+                f"home={esc_have},need={plan.escort_count}"
+            )
+            return result
+        if esc_have < plan.escort_count:
+            result["in_transit"] = True
+            result["retry_after_s"] = 180
+            result["error"] = (
+                f"escort_in_transit:{plan.escort_unit}:home={esc_have},"
+                f"affordable={esc_affordable},need={plan.escort_count}"
+            )
+            return result
+    elif esc_have - int(min_escort_reserve) < plan.escort_count:
         result["error"] = (
             f"insufficient_escort:{plan.escort_unit}:have={esc_have},"
             f"reserve={min_escort_reserve},need={plan.escort_count}"
