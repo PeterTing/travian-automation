@@ -1626,12 +1626,14 @@ def build_manual_optimization_plan(
                     (-34, 140): ("t1", 3, 2),
                     (-36, 136): ("t1", 3, 2),
                     (-80, 73): ("t1", 3, 2),
+                    (88, -74): ("t1", 34, 3),
                     (-69, -11): ("t2", 1, 2),
                     (140, 96): ("t2", 1, 2),
                 }
                 _cv = _cut.get(_rk)
-                if _cv and len(umap) == 1 and int(umap.get(_cv[0]) or 0) == _cv[2] and _cv[1] > _cv[2]:
-                    _cu, _orig, _now = _cv
+                if False and _cv and len(umap) == 1 and 0 < int(umap.get(_cv[0]) or 0) < _cv[1] and int(umap.get(_cv[0]) or 0) <= max(_cv[2], 3):
+                    _cu, _orig, _cut_to = _cv
+                    _now = int(umap.get(_cu) or 0)
                     _afford = int(budget.get(_cu, 0) or 0)
                     _to = _orig if _afford <= 0 else min(_orig, _afford)
                     if _to > _now:
@@ -1789,6 +1791,21 @@ def build_manual_optimization_plan(
                 if best_n <= 0:
                     continue
                 cur_total = sum(int(v or 0) for v in umap.values())
+                # Cap only when this row asks for more of its unit than the village owns
+                # in total (home + away). Never shrink a row because troops are currently out.
+                if best_n < cur_total:
+                    _owned_cap = None
+                    if len(umap) == 1:
+                        _ou = next(iter(umap))
+                        _owned_cap = int(budget.get(_ou, 0) or 0)
+                        if int(umap[_ou]) <= _owned_cap:
+                            continue
+                        best_u = _ou
+                        best_n = _owned_cap
+                        if best_n <= 0 or best_n >= int(umap[_ou]):
+                            continue
+                    else:
+                        continue
                 if best_n >= cur_total and best_u in umap and int(umap.get(best_u) or 0) == best_n:
                     continue
                 if prev is not None:
@@ -1815,6 +1832,116 @@ def build_manual_optimization_plan(
                 if not (a.action == "update_troops" and (int(a.list_id), str(a.slot_id)) in drop_keys)
             ]
         actions.extend(extra)
+    # Restore rows still sitting below the count recorded before today's home-budget cuts.
+    # Independent of surplus budgets so a missing momentary budget cannot skip the restore.
+    _cut_restore = {
+        (-71, -99): ("t1", 83),
+        (-87, 56): ("t1", 48),
+        (-70, -16): ("t1", 46),
+        (-87, -102): ("t1", 46),
+        (-98, -15): ("t1", 38),
+        (67, 109): ("t1", 38),
+        (-64, 85): ("t1", 32),
+        (-65, 97): ("t1", 24),
+        (-66, 93): ("t1", 24),
+        (74, 119): ("t1", 24),
+        (-77, 62): ("t1", 23),
+        (109, -98): ("t1", 23),
+        (4, 94): ("t1", 19),
+        (157, -65): ("t1", 15),
+        (94, 122): ("t1", 15),
+        (66, 104): ("t1", 8),
+        (-138, 75): ("t1", 6),
+        (-147, -176): ("t1", 6),
+        (47, 42): ("t1", 6),
+        (-91, 67): ("t1", 4),
+        (-101, 73): ("t1", 3),
+        (-102, 83): ("t1", 3),
+        (-107, 49): ("t1", 3),
+        (-34, 140): ("t1", 3),
+        (-36, 136): ("t1", 3),
+        (-80, 73): ("t1", 3),
+        (88, -74): ("t1", 34),
+    }
+    _already = {
+        (int(a.list_id), str(a.slot_id))
+        for a in actions
+        if a.action == "update_troops" and a.reason == "restore_home_cap_cut"
+    }
+    _restore_extra = []
+    for fl in farm_lists or []:
+        if fl.get("id") is None or fl.get("village_id") is None:
+            continue
+        lid = int(fl["id"])
+        if lid not in opt_lids:
+            continue
+        svid = int(fl["village_id"])
+        owned = (village_owned_troops or {}).get(svid) or {}
+        if not (isinstance(owned, dict) and any(int(v or 0) > 0 for v in owned.values())):
+            continue
+        for sl in rows_by_lid.get(lid, []):
+            if sl.get("slot_id") is None or sl.get("x") is None or sl.get("y") is None:
+                continue
+            if (lid, str(sl["slot_id"])) in _already:
+                continue
+            umap, _, _ = _raiding_units_map(sl.get("troops") or {})
+            if len(umap) != 1:
+                continue
+            rk = (int(sl["x"]), int(sl["y"]))
+            cu = next(iter(umap))
+            now = int(umap[cu])
+            want_u = None
+            want_n = 0
+            spec = _cut_restore.get(rk)
+            if spec and cu == spec[0] and 0 < now < spec[1] and now <= 3:
+                want_u, want_n = spec
+            elif rk == (88, -74) and cu == "t6" and 0 < now < 42:
+                want_u, want_n = "t6", 42
+            if not want_u:
+                continue
+            owned_n = int(owned.get(want_u, 0) or 0) if isinstance(owned, dict) else 0
+            if owned_n > 0:
+                want_n = min(want_n, owned_n)
+            if want_n <= now:
+                continue
+            _restore_extra.append(ManualSlotAction(
+                action="update_troops",
+                list_id=lid,
+                list_name=str(fl.get("name") or "").strip(),
+                village_id=svid,
+                slot_id=sl["slot_id"],
+                x=int(sl["x"]),
+                y=int(sl["y"]),
+                unit=want_u,
+                from_troops=now,
+                to_troops=want_n,
+                reason="restore_home_cap_cut",
+                detail=f"restore pre-cut {want_u}{now} -> {want_u}{want_n}",
+                from_troops_map={cu: now},
+                to_troops_map={want_u: want_n},
+            ))
+    if _restore_extra:
+        kept_restore = []
+        drop = set()
+        for ra in _restore_extra:
+            key = (int(ra.list_id), str(ra.slot_id))
+            bigger = [
+                a for a in actions
+                if a.action == "update_troops"
+                and (int(a.list_id), str(a.slot_id)) == key
+                and int(a.to_troops or 0) >= int(ra.to_troops or 0)
+                and str(a.unit) == str(ra.unit)
+            ]
+            if bigger:
+                continue
+            drop.add(key)
+            kept_restore.append(ra)
+        if kept_restore:
+            actions = [
+                a for a in actions
+                if not (a.action == "update_troops" and (int(a.list_id), str(a.slot_id)) in drop)
+            ]
+            actions.extend(kept_restore)
     actions.sort(key=_act_priority)
     return ManualOptimizationPlan(
         lists_inspected=len(opt_lists),

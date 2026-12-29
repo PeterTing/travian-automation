@@ -4979,6 +4979,12 @@ def run_dead_farm_cycle(
             ]
             if _up_acts:
                 print(f"dead_farm: manual_opt upsize_lootable_carry planned={_up_acts}", flush=True)
+            _restore_acts = [
+                f"{a.x}|{a.y}:{a.unit}{a.from_troops}->{a.to_troops}"
+                for a in m_plan.actions
+                if a.reason == "restore_home_cap_cut"
+            ]
+            print(f"dead_farm: manual_opt restore_home_cap_cut planned={_restore_acts}", flush=True)
             m_max_acts = int(get_param(config, "dead_farm.manual_max_actions_per_cycle") or 150)
             from travian.modules.farm_list_ui import format_ui_timing as _fmt_ui_t, reset_ui_timing as _rst_ui_t
             _rst_ui_t()
