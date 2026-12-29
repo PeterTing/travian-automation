@@ -375,14 +375,14 @@ def plan_existing(policy: TargetAdmissionPolicy, lists: list[dict], slots: list[
 
 
 def enforce(page, lists: list[dict], slots: list[dict], kinds: dict | None = None,
-            state: dict | None = None, *, time_budget: float = 120.0) -> dict:
+            state: dict | None = None) -> dict:
     """Apply admission to existing rows through the Playwright UI and mutate the in-memory slots."""
     from travian.config import SERVER
     from travian.modules import farm_disposition as fd
     from travian.modules.farm_rules import row_key
 
     stopped_locked: list[dict] = []
-    summary = {"deleted": [], "deactivated": [], "moved": [], "waiting": 0, "deferred": 0,
+    summary = {"deleted": [], "deactivated": [], "moved": [], "waiting": 0,
                "skipped_disabled": 0, "errors": []}
     path = default_db()
     if not path.exists() or page is None:
@@ -399,7 +399,8 @@ def enforce(page, lists: list[dict], slots: list[dict], kinds: dict | None = Non
     for sl in slots or []:
         if str(sl.get("list_id")) in disabled and policy.slot(sl).blocked:
             summary["skipped_disabled"] += 1
-    started = time.monotonic()
+    plan.sort(key=lambda d: 0 if d["reason"] in (
+        "living_player_locked", "own_alliance_asi", "living_player_observation") else 1)
 
     def record(d: dict, disposition: str | None = None) -> None:
         now = time.time()
@@ -467,9 +468,6 @@ def enforce(page, lists: list[dict], slots: list[dict], kinds: dict | None = Non
                 if fd.running_attacks(sl):
                     summary["waiting"] += 1
                     continue
-                if time.monotonic() - started > time_budget:
-                    summary["deferred"] += 1
-                    continue
                 if d["disposition"] == "observation":
                     svid = d["source_village_id"]
                     if svid is None:
@@ -536,7 +534,7 @@ def enforce(page, lists: list[dict], slots: list[dict], kinds: dict | None = Non
     print(
         f"farm admission checked={len(slots)} blocked={len(plan)} deleted={len(summary['deleted'])} "
         f"deactivated={len(summary['deactivated'])} moved={len(summary['moved'])} "
-        f"waiting_inflight={summary['waiting']} deferred={summary['deferred']} "
+        f"waiting_inflight={summary['waiting']} "
         f"disabled_village={summary['skipped_disabled']} errors={summary['errors'][:4]}",
         flush=True,
     )

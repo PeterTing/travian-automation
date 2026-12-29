@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from travian.browser_scheduler import ui_operation as _scheduled_ui_operation
 from travian.config import SERVER
 from travian.browser_scheduler import checkpoint as _bs_checkpoint
 from travian.keyboard import button
@@ -882,6 +883,7 @@ def ensure_managed_lists_only_losses(
     return summary
 
 
+@_scheduled_ui_operation
 def _add_slot_to_managed_list_ui(
     page,
     list_id: int,
@@ -1135,6 +1137,7 @@ def _read_slot_troops_from_dom(page, list_id: int, slot_id) -> dict[str, int] | 
     return read_slot_troops_from_dom(page, int(list_id), slot_id, scroll_fn=_scroll_slot_into_dom)
 
 
+@_scheduled_ui_operation
 def _update_slot_troops_ui(
     page,
     list_id: int,
@@ -1292,6 +1295,7 @@ def _delete_slot_from_managed_list_ui(
     return _delete_slot_ui(page, list_id, slot_id, diag_log=diag_log)
 
 
+@_scheduled_ui_operation
 def _delete_slot_ui(
     page,
     list_id: int,

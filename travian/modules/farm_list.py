@@ -5,6 +5,7 @@ import re
 import time
 
 from travian.browser import WAIT_FOR_TIMEOUT_MS
+from travian.browser_scheduler import ui_operation as _scheduled_ui_operation
 from travian.config import SERVER
 from travian.modules.buildings import list_buildings
 from travian.modules.farm_rules import (
@@ -806,6 +807,7 @@ def _ensure_farm_list_expanded(page, list_id: int) -> bool:
     return True
 
 
+@_scheduled_ui_operation
 def activate_slot(page, list_id: int, slot_id) -> bool:
     """Turn one switched-off farm-list row back on if the central admission policy allows it."""
     from travian.modules import target_admission
@@ -895,6 +897,7 @@ def _slot_is_off(page, slot_id) -> bool:
     return "disabled" in ((row.first.get_attribute("class") or "").split())
 
 
+@_scheduled_ui_operation
 def deactivate_slot(page, list_id: int, slot_id) -> str:
     """Turn off one farm-list row.
 
@@ -1654,6 +1657,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     def village_plan(village_id, village_key: str) -> dict | None:
         if village_key in plans:
             return plans[village_key]
+        _bs.checkpoint(f"farm_list:plan:{village_key}")
         plans[village_key] = None
         rows = []
         all_oasis_rows = []

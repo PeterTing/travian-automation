@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from travian.browser_scheduler import ui_operation as _scheduled_ui_operation
 from travian.modules.observation_scout import is_residence_demolished
 
 OBSERVATION_LIST_NAME = "觀察"
@@ -941,6 +942,7 @@ def _read_lists(page) -> tuple[list[dict], list[dict]]:
     return lists, slots
 
 
+@_scheduled_ui_operation
 def _create_named_farm_list(page, village_id: int, list_name: str) -> bool:
     """Create a farm list with the given name on one village, with onlyLosses enabled."""
     from travian.automations.dead_farm import _dismiss_open_dialogs
@@ -984,6 +986,7 @@ def _create_cranny_list(page, village_id: int) -> bool:
     return _create_named_farm_list(page, village_id, CRANNY_LIST_NAME)
 
 
+@_scheduled_ui_operation
 def _add_row(page, list_id: int, x: int, y: int, troops: dict) -> bool:
     """Add (x|y) to a list. The new row is switched off right away (Travian adds rows active)."""
     from travian.automations.dead_farm import _dismiss_open_dialogs
@@ -1053,6 +1056,7 @@ def _add_row(page, list_id: int, x: int, y: int, troops: dict) -> bool:
     return True
 
 
+@_scheduled_ui_operation
 def _ensure_off(page, lid: int, sid) -> bool:
     from travian.modules.farm_list import deactivate_slot, open_farm_lists
 
@@ -1063,6 +1067,7 @@ def _ensure_off(page, lid: int, sid) -> bool:
     return bool(res)
 
 
+@_scheduled_ui_operation
 def _delete(page, lid: int, sid) -> bool:
     from travian.automations.dead_farm import _delete_slot_ui
     from travian.modules.farm_list import open_farm_lists

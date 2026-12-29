@@ -1,6 +1,7 @@
 """Persistent, fair main-browser scheduler with cooperative, resumable time slices."""
 from __future__ import annotations
 
+import functools
 import json
 import queue
 import sqlite3
@@ -178,6 +179,8 @@ class SliceContext:
         self.suspended = False
         self.save_callback = None
         self.resume_callback = None
+        self.ui_depth = 0
+        self.switches = 0
 
     def save(self) -> None:
         self.scheduler.save_checkpoint(int(self.task["_scheduler_id"]), self.checkpoint)
@@ -191,6 +194,9 @@ class SliceContext:
         return self.recovering and str(key) in (self.checkpoint.get(bucket) or [])
 
     def point(self, label: str) -> None:
+        # A compound UI operation (for example adding a row and immediately switching it off) is atomic.
+        if self.ui_depth:
+            return
         if time.monotonic() - self.started < self.budget:
             return
         if not self.scheduler.has_waiting(int(self.task["_scheduler_id"])):
@@ -200,6 +206,7 @@ class SliceContext:
             self.save_callback()
         self.save()
         self.suspended = True
+        self.switches += 1
         try:
             self.parent.switch()
         finally:
@@ -232,6 +239,28 @@ def checkpoint(label: str) -> None:
     ctx = current_context()
     if ctx is not None:
         ctx.point(label)
+
+
+def ui_operation(fn):
+    # Complete UI operations are atomic scheduling boundaries.
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        ctx = current_context()
+        if ctx is None:
+            return fn(*args, **kwargs)
+        before = ctx.switches
+        ctx.point(f"{ctx.task.get('function')}:ui:{fn.__module__.rsplit('.', 1)[-1]}.{fn.__name__}")
+        ctx.ui_depth += 1
+        try:
+            if ctx.switches != before and not ctx.resume_callback:
+                page = args[0] if args else kwargs.get("page")
+                if page is not None:
+                    from travian.modules.farm_list import open_farm_lists
+                    open_farm_lists(page, fresh=True)
+            return fn(*args, **kwargs)
+        finally:
+            ctx.ui_depth -= 1
+    return wrapper
 
 
 def mark_done(bucket: str, key) -> None:

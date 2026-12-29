@@ -119,7 +119,7 @@ class AdmissionTests(Base):
              mock.patch.object(fd, "_delete", side_effect=lambda pg, l, s: calls.append(("delete", s)) or True), \
              mock.patch.object(pp, "_default_sender", return_value=None):
             res = ta.enforce(object(), lists, slots, {"10": "farm", "20": "oasis"}, {})
-        self.assertEqual(calls[:2], [("off", 1), ("off", 2)])
+        self.assertEqual(calls[:2], [("off", 2), ("off", 1)])  # ASI is stopped before other blocked rows
         self.assertIn(("delete", 1), calls)
         self.assertIn(("delete", 3), calls)
         self.assertNotIn(("delete", 2), calls)
@@ -344,3 +344,86 @@ class SchedulerTests(unittest.TestCase):
         with mock.patch.object(bot, "FUNCTIONS", funcs):
             bot.consume(mock.Mock(), q2, Results(), stopped)
         self.assertEqual(seen, [True])
+
+
+class AdmissionFairnessTests(Base):
+    def test_slow_deactivation_does_not_prevent_deletion(self):
+        lists = [{"id": 10, "name": "dead", "village_id": 17314, "village": "08"}]
+        slots = [self.slot(1, 101), self.slot(2, 103, active=False), self.slot(3, 102, running=2)]
+        deleted = []
+        clock = [100.0]
+
+        def off(pg, lid, sid):
+            clock[0] += 300
+            return True
+
+        fake_time = types.SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
+        with mock.patch.object(ta, "time", fake_time), \
+             mock.patch.object(fd, "_ensure_off", side_effect=off), \
+             mock.patch.object(fd, "_delete", side_effect=lambda pg, l, s: deleted.append(s) or True), \
+             mock.patch.object(pp, "_default_sender", return_value=None):
+            res = ta.enforce(object(), lists, slots, {"10": "farm"}, {})
+        self.assertEqual(sorted(deleted), [1, 2])
+        self.assertEqual(res["waiting"], 1)
+        self.assertEqual([x["slot_id"] for x in slots], [3])
+
+    def test_every_ui_operation_yields_during_admission(self):
+        from travian.modules import farm_list as fl
+        path = Path(self.tmp.name) / "q.sqlite3"
+        q = bs.PersistentFairQueue(path)
+        stopped = threading.Event()
+        events = []
+        lists = [{"id": 10, "name": "dead", "village_id": 17314, "village": "08"}]
+        slots = [self.slot(1, 101), self.slot(2, 105, active=False)]
+
+        page = mock.Mock()
+
+        @bs.ui_operation
+        def inner(pg):
+            events.append("inner")
+
+        @bs.ui_operation
+        def outer(pg):
+            events.append("outer-start")
+            inner(pg)
+            events.append("outer-end")
+
+        @bs.ui_operation
+        def action(pg, lid, sid):
+            outer(pg)
+            return True
+
+        def farm(pg, params):
+            ta.enforce(pg, lists, slots, {"10": "farm"}, {})
+            return {}
+
+        def report(pg, params):
+            events.append("report")
+            return {}
+
+        class Results(queue.Queue):
+            def put(inner_self, item, *args, **kwargs):
+                super().put(item, *args, **kwargs)
+                if inner_self.qsize() == 2:
+                    stopped.set()
+
+        q.put({"function": "farm_list", "params": {}})
+        q.put({"function": "report_collector", "params": {}})
+        bot = load_bot()
+        with mock.patch.object(bot, "FUNCTIONS", {"farm_list": types.SimpleNamespace(run=farm),
+                                                  "report_collector": types.SimpleNamespace(run=report)}), \
+             mock.patch.dict(bs.CHUNK_SECONDS, {"farm_list": 0.0}), \
+             mock.patch.object(fd, "_ensure_off", action), \
+             mock.patch.object(fd, "_delete", action), \
+             mock.patch.object(fl, "open_farm_lists"), \
+             mock.patch.object(pp, "_default_sender", return_value=None):
+            bot.consume(page, q, Results(), stopped)
+        self.assertIn("report", events)
+        i = events.index("report")
+        self.assertEqual(i % 3, 0, events)
+        self.assertLess(i, len(events) - 1)
+        self.assertEqual(slots[-1]["slot_id"], 2)
+        self.assertEqual(len(slots), 1)
+        self.assertTrue(getattr(fl.deactivate_slot, "__wrapped__", None))
+        self.assertTrue(getattr(fl.activate_slot, "__wrapped__", None))
+        self.assertTrue(getattr(fd._delete, "__wrapped__", None))
