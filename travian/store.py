@@ -56,6 +56,7 @@ DEFAULTS = {
             "interval_min": 600,
             "interval_max": 900,
         },
+        "report_collector": {"enabled": True, "interval_min": 120, "interval_max": 180},
         "dead_farm": {
             "enabled": False,
             "interval_min": 1800,

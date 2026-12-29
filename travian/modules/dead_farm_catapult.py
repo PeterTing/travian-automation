@@ -302,10 +302,11 @@ def is_alliance_catapult_allowed(
     aid = _norm_alliance_id(target)
     aname = _norm_alliance_name(target)
 
-    # Hardcoded non-overridable guard for ASI and KOALA
-    if (aid is not None and aid in NO_CATAPULT_ALLIANCE_IDS) or (
-        aname and aname in NO_CATAPULT_ALLIANCE_NAMES
-    ):
+    from travian.modules.target_admission import TargetAdmissionPolicy
+    central = TargetAdmissionPolicy(exclude_natars=False)
+    if central.decide(owner={"alliance_id": aid, "alliance_name": aname}, operation="catapult").blocked:
+        return False
+    if aid is not None and aid in NO_CATAPULT_ALLIANCE_IDS:
         return False
 
     excl = {tok.upper() for tok in parse_csv_tokens(excluded_alliances)}
@@ -765,6 +766,18 @@ def send_catapult_attack(
     ):
         result["error"] = f"alliance_catapult_forbidden:{plan.target_alliance_name or plan.target_alliance_id}"
         return result
+
+    from travian.modules import target_admission
+    admission = (
+        target_admission.load_policy(store.db_path, server)
+        if store is not None and server and store.db_path != target_admission.default_db()
+        else target_admission.current()
+    )
+    if admission is not None:
+        verdict = admission.decide(plan.target_x, plan.target_y, plan.target_village_id, operation="catapult")
+        if verdict.blocked:
+            result["error"] = f"admission_catapult_forbidden:{verdict.reason}"
+            return result
 
     if plan.attack_type != "normal":
         result["error"] = "catapult_must_be_normal_attack"

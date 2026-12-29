@@ -1,5 +1,6 @@
 """Regression tests for T-75: prevent 「山洞大於倉庫」 and active raiding lists from coexisting."""
 from __future__ import annotations
+from tests.admission_helpers import with_natars_allowed
 
 import json
 import tempfile
@@ -39,6 +40,7 @@ class T75CrannyCoexistenceGuardTests(unittest.TestCase):
         if updates:
             self.store.update_target(SERVER, vid, **updates)
 
+    @with_natars_allowed
     def test_stale_cranny_copy_deleted_when_active_peer_hauls_green(self) -> None:
         self._seed(
             16537, 27, 76,
@@ -71,6 +73,7 @@ class T75CrannyCoexistenceGuardTests(unittest.TestCase):
         self.assertEqual(by_lid[2271]["reason"], "cranny_stale_hauled")
         self.assertNotIn(2056, by_lid)
 
+    @with_natars_allowed
     def test_stamped_cranny_keeps_hold_list_and_moves_active_peer(self) -> None:
         self._seed(
             16537, 27, 76,
@@ -102,6 +105,7 @@ class T75CrannyCoexistenceGuardTests(unittest.TestCase):
         self.assertEqual(by_lid[2271]["disposition"], "cranny_hold")
         self.assertEqual(by_lid[2056]["disposition"], "move_cranny")
 
+    @with_natars_allowed
     def test_unstamped_cranny_moves_inactive_or_zero_haul_peer(self) -> None:
         self._seed(
             16537, 27, 76,

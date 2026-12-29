@@ -19,6 +19,7 @@ from travian.modules.login import login
 from travian.modules.telegram import answer_callback, delete_message, edit_message, get_updates, send_message
 from travian.notifications import NOTIFICATIONS
 from travian.schedule import enqueue_due, reschedule_automation_after_finish
+from travian.browser_scheduler import PersistentFairQueue
 from travian.config import JOIN_PASSCODE
 from travian.store import allow_chat, flags, load, update
 
@@ -314,6 +315,8 @@ def browser_loop(tasks, results, stopped: threading.Event) -> None:
 
 
 def consume(page, tasks, results, stopped: threading.Event) -> None:
+    if isinstance(tasks, PersistentFairQueue):
+        return consume_persistent(page, tasks, results, stopped)
     while not stopped.is_set():
         try:
             task = tasks.get(timeout=1)
@@ -328,6 +331,13 @@ def consume(page, tasks, results, stopped: threading.Event) -> None:
                 raise
             result = {"error": str(error)}
         results.put({"task": task, "result": result})
+
+
+def consume_persistent(page, tasks: PersistentFairQueue, results, stopped: threading.Event) -> None:
+    from travian.browser_scheduler import consume_persistent as run
+    return run(page, tasks, results, stopped, functions=FUNCTIONS,
+               login_retry=lambda pg, action: with_login_retry(pg, action),
+               is_page_closed=lambda pg, err: page_closed(pg, err))
 
 
 def _retry_due_player_pause_alerts() -> None:
@@ -377,9 +387,10 @@ def scheduler_loop(tasks, inflight: Inflight, stopped: threading.Event) -> None:
 
 
 def main() -> None:
-    tasks: queue.Queue = queue.Queue()
+    tasks = PersistentFairQueue()
     results: queue.Queue = queue.Queue()
     inflight = Inflight()
+    tasks.restore_inflight(inflight)
     stopped = threading.Event()
 
     # The farm check runs at once after login: its start-up troop check closes rows

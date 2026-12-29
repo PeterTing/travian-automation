@@ -314,6 +314,12 @@ def ingest_manual_slot_raids(
     recorded = 0
     zero_candidates: list[tuple[int, int, str]] = []
     coord_map = target_vid_by_coord or {}
+    with store._connect() as conn:
+        _manual_seen = {
+            str(r[0]) for r in conn.execute(
+                "SELECT report_id FROM processed_scout_reports WHERE server=? AND "
+                "(report_id LIKE 'raid:%' OR report_id LIKE 'manual_slot_raid:%')", (server,))
+        }
 
     for lid, fl in opt_lids.items():
         lname = str(fl.get("name") or "").strip()
@@ -333,34 +339,27 @@ def ingest_manual_slot_raids(
             icon = _slot_icon_code(sl)
             if raid_at and last_haul is not None and icon in ("1", "2", "3"):
                 key = f"manual_slot_raid:{sl.get('slot_id')}:{raid_at}"
-                if not store.is_scout_report_processed(server, key):
+                from travian.modules.farm_owner_reports import _report_id
+                rid = _report_id(sl)
+                ident = f"raid:{rid}" if rid else key
+                if ident not in _manual_seen:
+                    _manual_seen.add(ident)
                     sword = "green" if icon == "1" else ("yellow" if icon == "2" else "red")
                     try:
                         r_ts = float(raid_at) if float(raid_at) > 1_000_000_000 else ts
                     except (TypeError, ValueError):
                         r_ts = ts
-                    haul_val = max(0, int(last_haul))
-                    with store._connect() as _dconn:
-                        _dup = _dconn.execute(
-                            "SELECT 1 FROM raid_history "
-                            "WHERE server = ? AND village_id = ? AND raided_at = ? AND haul_total = ? AND sword_color = ? "
-                            "LIMIT 1",
-                            (server, int(tvid), float(r_ts), haul_val, sword),
-                        ).fetchone()
-                    if _dup:
-                        store.mark_scout_report_processed(server, key, target_village_id=tvid, now=ts)
-                    else:
-                        store.record_raid(
-                            server,
-                            tvid,
-                            haul_total=haul_val,
-                            carry_capacity=max(0, int(booty_max)),
-                            sword_color=sword,
-                            farm_list_name=lname,
-                            source_village_id=svid,
-                            raided_at=r_ts,
-                        )
-                        store.mark_scout_report_processed(server, key, target_village_id=tvid, now=ts)
+                    if store.record_raid_report(
+                        server, int(tvid), rid,
+                        haul_total=max(0, int(last_haul)),
+                        carry_capacity=max(0, int(booty_max)),
+                        sword_color=sword,
+                        farm_list_name=lname,
+                        source_village_id=svid,
+                        raided_at=r_ts,
+                        legacy_key=key,
+                        now=ts,
+                    ):
                         recorded += 1
                 if last_haul == 0 and icon == "1":
                     m = store.get_raid_metrics(server, tvid, window_hours=168.0, now=ts)
@@ -1927,6 +1926,8 @@ def apply_manual_optimization_plan(
         return (p, int(a.list_id))
 
     for act in sorted(plan.actions, key=_act_prio):
+        from travian.browser_scheduler import checkpoint as _bs_checkpoint
+        _bs_checkpoint('dead_farm:for act in sorted(plan.actions, key=_act_prio):')
         if applied >= max_actions:
             break
         if max_seconds > 0 and (time.monotonic() - started_at) >= max_seconds:

@@ -707,6 +707,9 @@ def list_farm_lists(page) -> list:
             }));
         }"""
     )
+    from travian.modules import target_admission
+    if isinstance(raw, list):
+        target_admission.remember([r for r in raw if isinstance(r, dict)], [])
     return raw
 
 
@@ -804,7 +807,10 @@ def _ensure_farm_list_expanded(page, list_id: int) -> bool:
 
 
 def activate_slot(page, list_id: int, slot_id) -> bool:
-    """Turn one switched-off farm-list row back on after its clearing troops have left."""
+    """Turn one switched-off farm-list row back on if the central admission policy allows it."""
+    from travian.modules import target_admission
+    if not target_admission.slot_write_allowed(page, list_id, slot_id, "open"):
+        return False
     if not _ensure_farm_list_expanded(page, int(list_id)):
         return False
     row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
@@ -857,6 +863,29 @@ def activate_slot(page, list_id: int, slot_id) -> bool:
     except Exception:
         return False
     return True
+
+
+def planner_reopen_rows(page, reopens: list[dict], current_slots: list[dict], policy, *, max_actions: int) -> tuple[list, list]:
+    """Execute the planner's non-oasis reopen decisions; every target is re-evaluated first."""
+    opened, errors = [], []
+    index = {(str(s.get("list_id")), str(s.get("slot_id"))): s for s in current_slots or []}
+    for d in reopens:
+        if len(opened) >= max_actions:
+            break
+        cur = index.get((str(d["list_id"]), str(d["slot_id"])))
+        if cur is None or cur.get("active"):
+            continue
+        label = f"{d['list_name']}@{d.get('source_village') or d.get('source_village_id')} {d['x']}|{d['y']}"
+        verdict = policy.slot(cur, "open")
+        if verdict.blocked:
+            errors.append(f"reopen_denied:{label}:{verdict.reason}")
+            continue
+        if activate_slot(page, int(d["list_id"]), d["slot_id"]):
+            opened.append(f"{label} reason={d['reason']}")
+            print(f"farm planner reopened {label} reason={d['reason']} {d.get('detail') or ''}", flush=True)
+        else:
+            errors.append(f"reopen:{label}")
+    return opened, errors
 
 
 def _slot_is_off(page, slot_id) -> bool:
@@ -1487,6 +1516,39 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         kinds[list_id] = kind
         counts[f"{kind}:{why}"] = counts.get(f"{kind}:{why}", 0) + 1
     print(f"farm kinds {counts} ownership={len(state['ownership'])} notice={len(entries)}", flush=True)
+    from travian import browser_scheduler as _bs
+    _slice = _bs.current_context()
+    if _slice is not None:
+        def _save_slice():
+            _save_rules(state)
+            _save_patrol(patrol_state)
+        def _resume_slice():
+            open_farm_lists(page, fresh=True)
+            from travian.modules import target_admission as _ta
+            _ta.invalidate()
+        _slice.save_callback = _save_slice
+        _slice.resume_callback = _resume_slice
+
+    # Central admission policy: re-evaluate every existing row, including active ones, before planning.
+    admission_changed = False
+    try:
+        from travian.modules import target_admission
+        admission_result = target_admission.enforce(page, lists, slots, kinds, state)
+        by_list = {}
+        for slot in slots:
+            by_list.setdefault(str(slot.get("list_id")), []).append(slot)
+        for rows in by_list.values():
+            rows.sort(key=lambda slot: (slot.get("order") is None, slot.get("order") or 0))
+        adm_changed = bool(admission_result["deleted"] or admission_result["deactivated"] or admission_result["moved"])
+        admission_changed = adm_changed
+    except Exception as error:
+        print(f"farm admission failed: {type(error).__name__}: {error}", flush=True)
+        admission_result = {}
+    if admission_changed:
+        stats_admission_closed = len(admission_result.get("deactivated") or [])
+        _save_rules(state)
+    else:
+        stats_admission_closed = 0
 
     # Single unified troop snapshot per round: /village/statistics/troops (total) + viewData ownTroopsAtTown (home).
     from travian.modules.troop_snapshot import fetch_troop_snapshot, non_oasis_tied_troops
@@ -1507,7 +1569,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     unrecorded_clear_attempts = state.setdefault("clear_unconfirmed", {})
     skipped = []
     closed_now: set[str] = set()
-    stats = {"closed": 0, "cleared": 0, "opened": 0, "single": 0}
+    stats = {"closed": stats_admission_closed, "cleared": 0, "opened": 0, "single": 0}
 
     def tribe_of(village_key: str):
         known = (patrol_state.get("villages") or {}).get(village_key) or {}
@@ -2263,6 +2325,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
 
         tribe_for_plan = tribe_of(village_key)
         for slot in to_clear:
+            _bs.checkpoint(f"farm_list:oasis:{list_id}:{slot.get('x')}|{slot.get('y')}")
             # floor_short on one row must not skip the rest of the oasis list.
             # Each later row is still tried; a row that cannot be cleared is skipped on its own.
             key = row_key(slot)
@@ -2787,20 +2850,27 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         if is_holding_list_name(farm_list.get("name")):
             skipped.append({"farm_list": farm_list, "reason": "holding"})
             continue
+        if _bs.already_done("farm_lists_done", key):
+            continue
+        _bs.checkpoint(f"farm_list:list:{key}")
         cover_sends()
         if kinds.get(key) == "oasis":
             oasis_rows(farm_list, rows)
         elif kinds.get(key) == "farm":
             farm_rows(farm_list, rows)
+        _bs.mark_done("farm_lists_done", key)
 
-    # Owner changes seen in lastRaid reports (e.g. Natars village conquered by ASI):
-    # deactivate in-flight rows, delete rows with running == 0, on every non-oasis list.
-    owner_guard = {}
+    # Re-check at the end of the round: reports collected meanwhile may have changed owners or lockouts.
     try:
-        from travian.modules.farm_owner_reports import run_owner_guard
-        owner_guard = run_owner_guard(page, slots, lists, kinds, now=now)
+        from travian.modules import target_admission
+        target_admission.invalidate()
+        final_admission = target_admission.enforce(page, lists, slots, kinds, state)
+        stats["closed"] += len(final_admission["deactivated"])
+        by_list = {}
+        for slot in slots:
+            by_list.setdefault(str(slot.get("list_id")), []).append(slot)
     except Exception as error:
-        print(f"farm owner guard failed: {type(error).__name__}: {error}", flush=True)
+        print(f"farm admission final pass failed: {type(error).__name__}: {error}", flush=True)
 
     # Peter 2026-12-23: no lingering paused rows. Living-player / ASI / occupied-oasis rows are
     # deleted, zero-haul Natars move to the source village's 觀察 list, every other switched-off

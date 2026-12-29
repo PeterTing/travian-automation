@@ -1,4 +1,5 @@
 import tempfile
+from tests.admission_helpers import with_natars_allowed
 import unittest
 from pathlib import Path
 
@@ -148,6 +149,7 @@ class TestCatapultIntelFreshness(unittest.TestCase):
         self.assertEqual(defense_intel_block_reason(t_drop, now=now, require_fresh_intel=True), "population_drop:200->185")
         self.assertIsNone(defense_intel_block_reason(t_fresh, now=now, require_fresh_intel=True))
 
+    @with_natars_allowed
     def test_send_catapult_attack_blocks_stale_pop_drop_missing_and_allows_fresh(self) -> None:
         now = 1798179600.0
         self._seed_target(10004, 111, 110)

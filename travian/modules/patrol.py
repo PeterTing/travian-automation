@@ -638,7 +638,10 @@ def red_sword_slots(page) -> list[dict]:
             return found;
         }"""
     )
-    return list(raw or [])
+    slots = list(raw or [])
+    from travian.modules import target_admission
+    target_admission.remember([], [s for s in slots if isinstance(s, dict)])
+    return slots
 
 
 def _set_input(box, value) -> None:

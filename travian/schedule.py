@@ -31,10 +31,11 @@ def enqueue_due(tasks, inflight, now: float | None = None) -> None:
         def mutate(data, clock=module.name, due=when):
             data["clocks"][clock] = due
 
-        update(mutate)
         task["requester"] = {"kind": "automation", "name": module.name}
         task["inflight"] = key
+        # Persist the task before advancing its clock, so a crash cannot lose it.
         tasks.put(task)
+        update(mutate)
         print(f"queued {module.name}", flush=True)
         if module.name == "dead_farm":
             consume = getattr(module, "consume_trigger", None)

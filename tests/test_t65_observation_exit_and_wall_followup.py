@@ -1,4 +1,5 @@
 from __future__ import annotations
+from tests.admission_helpers import with_natars_allowed
 
 import tempfile
 import unittest
@@ -45,6 +46,7 @@ class T65ObservationExitAndWallFollowupTests(unittest.TestCase):
         if updates:
             self.store.update_target(SERVER, vid, **updates)
 
+    @with_natars_allowed
     def test_obs_row_deleted_when_active_on_another_farm_list(self) -> None:
         self._seed_target(
             10003, 112, 106,
@@ -81,6 +83,7 @@ class T65ObservationExitAndWallFollowupTests(unittest.TestCase):
         self.assertEqual(obs_dec[0]["disposition"], "delete")
         self.assertEqual(obs_dec[0]["reason"], "duplicate_in_active_list")
 
+    @with_natars_allowed
     def test_cranny_blocked_obs_row_is_preserved_even_if_other_list_active(self) -> None:
         self._seed_target(
             12345, 96, 71,
@@ -114,6 +117,7 @@ class T65ObservationExitAndWallFollowupTests(unittest.TestCase):
         self.assertEqual(by_lid[2261]["disposition"], "move_cranny")
         self.assertEqual(by_lid[2056]["disposition"], "move_cranny")
 
+    @with_natars_allowed
     def test_observation_restart_ready_does_not_bounce_original_back_to_obs(self) -> None:
         self._seed_target(
             14467, 82, 125,
@@ -182,7 +186,7 @@ class T65ObservationExitAndWallFollowupTests(unittest.TestCase):
         with (
             mock.patch("travian.modules.dead_farm_map.DEFAULT_DB_PATH", self.db_path),
             mock.patch("travian.config.SERVER", SERVER),
-            mock.patch("travian.store.load", return_value={}),
+            mock.patch("travian.store.load", return_value={"params": {"dead_farm": {"exclude_natars": False}}}),
             mock.patch.object(fd, "classify_rows", side_effect=classify_with_stale_move),
             mock.patch.object(fd, "_read_lists", side_effect=fake_read),
             mock.patch.object(fd, "_delete", side_effect=fake_delete),

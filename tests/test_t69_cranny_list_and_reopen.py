@@ -5,6 +5,7 @@
 4. Defense scout with an already-fresh resource scout advances to scouted_ready (no redundant res scout).
 """
 from __future__ import annotations
+from tests.admission_helpers import with_natars_allowed
 
 import json
 import sqlite3
@@ -49,6 +50,7 @@ class TestT69CrannyListAndReopen(unittest.TestCase):
         self.assertFalse(is_optimizable_manual_list({"id": 999, "name": CRANNY_LIST_NAME}, []))
         self.assertIn(CRANNY_LIST_NAME, _NON_RAID_NAME_TOKENS)
 
+    @with_natars_allowed
     def test_classify_routes_cranny_blocked_to_dedicated_list(self):
         with tempfile.TemporaryDirectory() as td:
             db_path = Path(td) / "df.sqlite3"

@@ -825,7 +825,12 @@ class DeadFarmStore:
                     continue
 
             tribe_id = int(latest["tribe_id"])
-            if exclude_natars and (tribe_id == 5 or pid == 1):
+            from travian.modules.target_admission import TargetAdmissionPolicy
+            if TargetAdmissionPolicy(exclude_natars=exclude_natars).decide(
+                owner={"player_id": pid, "player_name": str(latest["player_name"] or ""),
+                       "tribe_id": tribe_id},
+                operation="add",
+            ).blocked:
                 continue
 
             pname = str(latest["player_name"] or "")
@@ -1288,6 +1293,96 @@ class DeadFarmStore:
                 ),
             )
             return int(cur.lastrowid)
+
+    def record_raid_report(
+        self,
+        server: str,
+        village_id: int,
+        report_id: str | None,
+        *,
+        haul_total: int,
+        carry_capacity: int,
+        sword_color: str,
+        farm_list_name: str = "",
+        source_village_id: int | None = None,
+        sent_troops: dict | None = None,
+        raided_at: float | None = None,
+        legacy_key: str | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Atomically record one battle report, deduplicated by its game report ID across all lists."""
+        ts = time.time() if now is None else float(now)
+        at = ts if raided_at is None else float(raided_at)
+        rid = str(report_id or "").strip()
+        keys = [k for k in ((f"raid:{rid}" if rid else None), (f"raid_report:{rid}" if rid else None)) if k]
+        if not rid and legacy_key:
+            keys.append(legacy_key)
+        sword = str(sword_color).lower()
+        with self._connect() as conn:
+            conn.execute(
+                """CREATE TABLE IF NOT EXISTS collected_raid_reports (
+                    server TEXT NOT NULL,
+                    report_id TEXT NOT NULL,
+                    village_id INTEGER NOT NULL,
+                    raid_history_id INTEGER,
+                    collected_at REAL NOT NULL,
+                    PRIMARY KEY (server, report_id)
+                )"""
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_collected_raid_history ON collected_raid_reports(server, raid_history_id)"
+            )
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            if rid:
+                row = conn.execute(
+                    "SELECT 1 FROM collected_raid_reports WHERE server=? AND report_id=?", (server, rid)
+                ).fetchone()
+                if row:
+                    return False
+            for k in keys + ([legacy_key] if legacy_key else []):
+                row = conn.execute(
+                    "SELECT 1 FROM processed_scout_reports WHERE server=? AND report_id=?", (server, k)
+                ).fetchone()
+                if row:
+                    if rid:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO collected_raid_reports(server,report_id,village_id,collected_at) "
+                            "VALUES (?,?,?,?)", (server, rid, int(village_id), ts))
+                    return False
+            dup = None
+            if raided_at is not None:
+                dup = conn.execute(
+                    """SELECT h.id FROM raid_history h
+                       WHERE h.server=? AND h.village_id=? AND h.raided_at=? AND h.haul_total=? AND h.sword_color=?
+                         AND NOT EXISTS (SELECT 1 FROM collected_raid_reports c
+                                         WHERE c.server=h.server AND c.raid_history_id=h.id)
+                       LIMIT 1""",
+                    (server, int(village_id), at, max(0, int(haul_total)), sword),
+                ).fetchone()
+            history_id = int(dup[0]) if dup else None
+            inserted = history_id is None
+            if inserted:
+                cur = conn.execute(
+                    """INSERT INTO raid_history
+                       (server,village_id,farm_list_name,source_village_id,sent_troops_json,
+                        haul_total,carry_capacity,sword_color,raided_at)
+                       VALUES (?,?,?,?,?,?,?,?,?)""",
+                    (server, int(village_id), farm_list_name,
+                     int(source_village_id) if source_village_id is not None else None,
+                     json.dumps(sent_troops or {}, sort_keys=True), max(0, int(haul_total)),
+                     max(0, int(carry_capacity or 0)), sword, at),
+                )
+                history_id = int(cur.lastrowid)
+            if rid:
+                conn.execute(
+                    "INSERT INTO collected_raid_reports(server,report_id,village_id,raid_history_id,collected_at) "
+                    "VALUES (?,?,?,?,?)", (server, rid, int(village_id), history_id, ts))
+            for k in set([x for x in ((f"raid:{rid}" if rid else None), legacy_key) if x]):
+                conn.execute(
+                    "INSERT OR IGNORE INTO processed_scout_reports(server,report_id,target_village_id,processed_at) "
+                    "VALUES (?,?,?,?)", (server, k, int(village_id), ts))
+            return inserted
 
     def raid_sword_summary(self, server: str) -> dict[int, dict]:
         """Per target: latest recorded raid sword, and whether any green raid brought loot.

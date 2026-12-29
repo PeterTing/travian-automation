@@ -1,6 +1,7 @@
 """Regression tests for T-68: oasis clear-wait safety and demolished targets leaving observation."""
 
 from __future__ import annotations
+from tests.admission_helpers import with_natars_allowed
 
 import tempfile
 import time
@@ -148,6 +149,7 @@ class DemolishedTargetsNeverReturnToObservationTests(unittest.TestCase):
         self.assertFalse(is_demolished_zero_defense(ctx["targets"][20002]))
         self.assertFalse(is_demolished_zero_defense(ctx["targets"][20003]))
 
+    @with_natars_allowed
     def test_demolished_zero_haul_target_leaves_observation_and_does_not_bounce_back(self):
         self._seed(16498, 125, 103, wall_level=0, residence_level=0, palace_level=0, command_center_level=0,
                    fail_reason="zero_haul_cranny:1798339246")

@@ -1,4 +1,5 @@
 from __future__ import annotations
+from tests.admission_helpers import with_natars_allowed
 
 import json
 import tempfile
@@ -84,6 +85,7 @@ class T74ObservationReentryDupAndSwordCooldownTests(unittest.TestCase):
         self.assertFalse(is_residence_demolished({"village_id": 4, "residence_level": 0, "wall_level": 1, "has_defenders": 1}))
         self.assertFalse(is_residence_demolished({"village_id": 5, "residence_level": None, "wall_level": 1, "has_defenders": 0}))
 
+    @with_natars_allowed
     def test_demolished_residence_with_wall_leaves_observation_and_never_reenters(self) -> None:
         # 30|90: obs + inactive original, zero_haul_cranny, r=0, w=1
         self._seed(16919, 30, 90, state="scout_res_queued", wall_level=1, residence_level=0,

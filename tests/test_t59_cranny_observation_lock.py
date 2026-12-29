@@ -1,4 +1,5 @@
 from __future__ import annotations
+from tests.admission_helpers import with_natars_allowed
 
 import json
 import tempfile
@@ -79,6 +80,7 @@ class TestT59CrannyObservationLock(unittest.TestCase):
                 ),
             )
 
+    @with_natars_allowed
     def test_disposition_keeps_cranny_blocked_target_in_observation_despite_haul(self):
         vid = 17288
         self._seed_target(vid, 48, 105, fail_reason=f"{OBS_CRANNY}:10000")
@@ -117,6 +119,8 @@ class TestT59CrannyObservationLock(unittest.TestCase):
         ctx = fd.load_context(self.db_path, SERVER)
         ctx["own_aids"] = {19}
         ctx["owners"][vid] = {"player_id": 77, "player_name": "mate", "alliance_id": 19, "alliance_name": "ASI"}
+        ctx["admission"].owners[vid] = dict(ctx["owners"][vid], x=10, y=10)
+        ctx["admission"].__post_init__()
         lists = [{"id": 2189, "name": "dead-h", "village_id": 18268, "village": "02"}]
         sl = {
             "list_id": 2189, "slot_id": 1, "x": 10, "y": 10, "target_id": vid,

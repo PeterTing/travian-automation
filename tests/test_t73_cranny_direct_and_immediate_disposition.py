@@ -9,6 +9,7 @@
    a leave:cranny= or restart: decision so targets do not linger in 「觀察」 waiting for the next farm check.
 """
 from __future__ import annotations
+from tests.admission_helpers import with_natars_allowed
 
 import json
 import tempfile
@@ -55,6 +56,7 @@ class T73CrannyDirectAndImmediateDispositionTests(unittest.TestCase):
                 haul_total=0, carry_capacity=80, sword_color="green", raided_at=2000.0 + i * 60,
             )
 
+    @with_natars_allowed
     def test_obs_row_with_cranny_gt_wh_in_resources_json_moves_to_cranny_without_stamp(self) -> None:
         self._seed(
             16877, 31, 42,
@@ -76,6 +78,7 @@ class T73CrannyDirectAndImmediateDispositionTests(unittest.TestCase):
         self.assertEqual(decs[0]["reason"], "cranny_gt_warehouse_hold")
         self.assertIn("cranny=3280>warehouse_lb=1200", decs[0]["detail"])
 
+    @with_natars_allowed
     def test_zero_haul_natars_with_known_cranny_gt_wh_skips_observation_goes_straight_to_cranny(self) -> None:
         self._seed(
             16877, 31, 42,
@@ -97,6 +100,7 @@ class T73CrannyDirectAndImmediateDispositionTests(unittest.TestCase):
         self.assertEqual(decs[0]["disposition"], "move_cranny")
         self.assertEqual(decs[0]["reason"], "cranny_gt_warehouse_hold")
 
+    @with_natars_allowed
     def test_active_row_not_moved_by_resources_json_alone_but_moved_when_stamped(self) -> None:
         self._seed(
             19001, 18, 74,
@@ -131,6 +135,7 @@ class T73CrannyDirectAndImmediateDispositionTests(unittest.TestCase):
         self.assertNotIn(1, by_sid)
         self.assertEqual(by_sid[2]["disposition"], "move_cranny")
 
+    @with_natars_allowed
     def test_prior_wci_haul_prevents_resources_json_cranny_move(self) -> None:
         self._seed(
             19003, 32, 43,

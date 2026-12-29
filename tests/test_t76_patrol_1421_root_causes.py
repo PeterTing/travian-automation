@@ -1,4 +1,5 @@
 import json
+from tests.admission_helpers import with_natars_allowed
 import sqlite3
 import tempfile
 import unittest
@@ -164,6 +165,7 @@ class TestT76Patrol1421RootCauses(unittest.TestCase):
         slot = {"x": 65, "y": 122, "target_id": 17347, "last_raid_haul": 0}
         self.assertFalse(fd._zero_haul(slot, ctx, self.db_path, SERVER))
 
+    @with_natars_allowed
     def test_disabled_village_observation_demolished_exits_without_adding_to_disabled_list(self) -> None:
         self._seed(
             11817, -120, 103,
@@ -184,7 +186,7 @@ class TestT76Patrol1421RootCauses(unittest.TestCase):
         added = []
 
         fd._LAST_RUN["at"] = 0.0
-        with patch("travian.modules.dead_farm_map.DEFAULT_DB_PATH", self.db_path),                 patch("travian.config.SERVER", SERVER),                 patch("travian.store.load", lambda: {"params": {"farm": {"disabled_villages": "00-1C"}}}),                 patch("travian.modules.farm_rules.disabled_farm_list_ids", lambda ls: {"2266", "137"}),                 patch.object(fd, "_read_lists", lambda page: (lists, slots)),                 patch.object(fd, "_delete", lambda page, lid, sid: (deleted.append((lid, sid)) or True)),                 patch.object(fd, "_add_row", lambda page, lid, x, y, troops: (added.append((lid, x, y)) or True)):
+        with patch("travian.modules.dead_farm_map.DEFAULT_DB_PATH", self.db_path),                 patch("travian.config.SERVER", SERVER),                 patch("travian.store.load", lambda: {"params": {"farm": {"disabled_villages": "00-1C"}, "dead_farm": {"exclude_natars": False}}}),                 patch("travian.modules.farm_rules.disabled_farm_list_ids", lambda ls: {"2266", "137"}),                 patch.object(fd, "_read_lists", lambda page: (lists, slots)),                 patch.object(fd, "_delete", lambda page, lid, sid: (deleted.append((lid, sid)) or True)),                 patch.object(fd, "_add_row", lambda page, lid, x, y, troops: (added.append((lid, x, y)) or True)):
             summary = fd.run_disposition(
                 object(),
                 slots,

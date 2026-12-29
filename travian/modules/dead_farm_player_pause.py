@@ -891,6 +891,7 @@ def run_player_troop_pause(
     now: float | None = None,
     sender: Callable[[str], Any] | None = None,
     reload_live: Callable[[], tuple[list[dict[str, Any]], list[dict[str, Any]]]] | None = None,
+    enforced_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Detect troop triggers, persist player lockouts, pause all villages of locked players, notify once."""
     ts = time.time() if now is None else float(now)
@@ -924,7 +925,9 @@ def run_player_troop_pause(
     rows = find_active_locked_rows(farm_lists, slots, owners, locked_players)
     summary["active_rows_found"] = len(rows)
     paused: list[dict[str, Any]] = []
-    if rows and page is not None and not dry_run:
+    if enforced_rows is not None:
+        paused = [r for r in enforced_rows if int(r["player_id"]) in locked_players]
+    elif rows and page is not None and not dry_run:
         paused, errs = pause_rows(page, rows)
         summary["errors"].extend(errs)
     summary["paused"] = len(paused)

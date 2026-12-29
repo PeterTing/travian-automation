@@ -1,4 +1,5 @@
 import tempfile
+from tests.admission_helpers import with_natars_allowed
 import unittest
 from pathlib import Path
 
@@ -58,8 +59,9 @@ class DispositionClassifyTests(unittest.TestCase):
         got = {(d["slot_id"]): (d["disposition"], d["reason"]) for d in self.classify(lists, slots, {"1": "farm"}, c)}
         self.assertEqual(got[1], ("delete", "living_player_locked"))
         self.assertEqual(got[2], ("delete", "own_alliance_asi"))
-        self.assertNotEqual(got.get(3, (None,))[0], "delete")
+        self.assertEqual(got.get(3), ("delete", "living_player_locked"))
 
+    @with_natars_allowed
     def test_zero_haul_natars_go_to_observation_and_settler_placeholder_is_special(self):
         lists = [
             {"id": 1, "name": "dead", "village_id": 10, "village": "02"},
@@ -78,6 +80,7 @@ class DispositionClassifyTests(unittest.TestCase):
         self.assertEqual(got[2], ("observation", "zero_haul_observation"))
         self.assertEqual(got[3], ("special", "settler_placeholder"))
 
+    @with_natars_allowed
     def test_observation_copy_with_later_haul_is_restored_to_original_list(self):
         lists = [
             {"id": 1, "name": "dead-h", "village_id": 10, "village": "02"},
@@ -99,6 +102,7 @@ class DispositionClassifyTests(unittest.TestCase):
         # A copy on another village's observation list does not count.
         self.assertNotEqual(got[3][0], "observation")
 
+    @with_natars_allowed
     def test_every_inactive_row_gets_a_reason_and_reasons_are_saved(self):
         lists = [
             {"id": 1, "name": "dead", "village_id": 10, "village": "08"},

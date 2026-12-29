@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from travian.config import SERVER
+from travian.browser_scheduler import checkpoint as _bs_checkpoint
 from travian.keyboard import button
 from travian.modules.dead_farm_map import DeadFarmStore, fetch_map_sql
 from travian.modules.dead_farm_planner import (
@@ -570,21 +571,16 @@ def fetch_and_ingest_probe_raids(
                 }"""
             ) or []
             for rec in parse_raid_overview_rows(rows):
-                key = f"raid:{rec['report_id']}"
-                if store.is_scout_report_processed(server, key):
-                    continue
-                store.record_raid(
-                    server,
-                    int(tvid),
+                if store.record_raid_report(
+                    server, int(tvid), rec["report_id"],
                     haul_total=rec["haul_total"],
                     carry_capacity=rec["carry_capacity"],
                     sword_color=rec["sword_color"],
                     farm_list_name=lname,
                     source_village_id=int(svid),
-                    raided_at=ts,
-                )
-                store.mark_scout_report_processed(server, key, target_village_id=int(tvid), now=ts)
-                recorded += 1
+                    now=ts,
+                ):
+                    recorded += 1
         except Exception as exc:
             print(f"dead_farm: failed reading probe raids for vid={tvid}: {exc}", flush=True)
     return recorded
@@ -684,6 +680,12 @@ def ingest_managed_slot_last_raids(
         if fl.get("id") is not None and fl.get("village_id") is not None
     }
     recorded = 0
+    with store._connect() as conn:
+        _raid_seen = {
+            str(r[0]) for r in conn.execute(
+                "SELECT report_id FROM processed_scout_reports WHERE server=? AND "
+                "(report_id LIKE 'raid:%' OR report_id LIKE 'managed_slot_raid:%')", (server,))
+        }
     for sl in live_slots or []:
         if sl.get("x") is None or sl.get("y") is None:
             continue
@@ -704,31 +706,19 @@ def ingest_managed_slot_last_raids(
         key = f"managed_slot_raid:{slot_key}:{int(raid_ts)}"
         if recorded_tvids is not None:
             recorded_tvids.add(int(tvid))
-        if store.is_scout_report_processed(server, key):
-            continue
+        from travian.modules.farm_owner_reports import _report_id
+        rid = _report_id(sl)
+        ident = f"raid:{rid}" if rid else key
+        if _raid_seen is not None:
+            if ident in _raid_seen:
+                continue
+            _raid_seen.add(ident)
         sword = "green" if icon == "1" else ("yellow" if icon == "2" else "red")
-        # The same target can sit on several managed lists (active tiered row plus an inactive
-        # probe copy) and every copy shows the same lastRaid. Record that raid once per target,
-        # otherwise one zero-haul raid counted twice and locked productive targets
-        # (live 17314 -64|69 / -77|52, totalBooty 62 / 100).
-        with store._connect() as conn:
-            dup = conn.execute(
-                """
-                SELECT 1 FROM raid_history
-                WHERE server = ? AND village_id = ? AND raided_at = ? AND haul_total = ? AND sword_color = ?
-                LIMIT 1
-                """,
-                (server, int(tvid), float(raid_ts), max(0, int(haul)), sword),
-            ).fetchone()
-        if dup:
-            store.mark_scout_report_processed(server, key, target_village_id=int(tvid), now=ts)
-            continue
         svid = sl.get("village_id")
         if svid is None and lid is not None:
             svid = v_by_lid.get(int(lid))
-        store.record_raid(
-            server,
-            int(tvid),
+        if store.record_raid_report(
+            server, int(tvid), rid,
             haul_total=max(0, int(haul)),
             carry_capacity=max(0, int(_extract_last_raid_booty_max(sl))),
             sword_color=sword,
@@ -736,9 +726,10 @@ def ingest_managed_slot_last_raids(
             source_village_id=int(svid) if svid is not None else None,
             sent_troops={k: int(v) for k, v in (sl.get("troops") or {}).items()} or None,
             raided_at=float(raid_ts),
-        )
-        store.mark_scout_report_processed(server, key, target_village_id=int(tvid), now=ts)
-        recorded += 1
+            legacy_key=key,
+            now=ts,
+        ):
+            recorded += 1
     return recorded
 
 
@@ -906,6 +897,9 @@ def _add_slot_to_managed_list_ui(
     """Add a single target row to a bot-managed auto-dead-* farm list via the game dialog."""
     if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
         raise ValueError(f"Refusing to add slot to non-managed farm list: {list_name!r}")
+    from travian.modules.target_admission import write_decision
+    if write_decision(page, x, y, operation="add", list_id=list_id, list_name=list_name).blocked:
+        return False
     from travian.modules.farm_list import _ensure_farm_list_expanded, _farm_list_wrapper
     from travian.modules.patrol import _click_locator, _set_input
 
@@ -1158,6 +1152,9 @@ def _update_slot_troops_ui(
     """Update a managed slot's unit/troop count via the unified fast DOM-first write layer."""
     if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
         raise ValueError(f"Refusing to update non-managed farm list: {list_name!r}")
+    from travian.modules.target_admission import write_decision
+    if write_decision(page, x, y, operation="keep" if active else "update", list_id=list_id, list_name=list_name).blocked:
+        return False
     from travian.modules.farm_list import _dismiss_context_menu  # noqa: F401
     from travian.modules.farm_list_ui import edit_slot_troops_ui
     from travian.modules.manual_farm_optimizer import (
@@ -1880,6 +1877,7 @@ def apply_tiered_sync_plan(
     started_at = time.monotonic()
     ordered_actions = list(sync_plan.actions) if preserve_order else prioritize_tiered_actions(list(sync_plan.actions))
     for act in ordered_actions:
+        _bs_checkpoint('dead_farm:for act in ordered_actions:')
         if act.action == "noop":
             continue
         if applied >= max_actions or (max_seconds > 0 and (time.monotonic() - started_at) >= max_seconds):
@@ -2025,6 +2023,10 @@ def apply_tiered_sync_plan(
         elif act.action == "move":
             to_lid = list_id_by_name.get(act.to_list)
             if to_lid is None:
+                continue
+            from travian.modules.target_admission import write_decision
+            if write_decision(page, act.x, act.y, operation="move", list_id=to_lid,
+                              list_name=act.to_list, target_id=act.village_id).blocked:
                 continue
             try:
                 from_still_present = False
@@ -2761,12 +2763,8 @@ def run_dead_farm_cycle(
             flush=True,
         )
 
-    # 0. Ingest any newly arrived scout reports (idempotent by report_id)
+    # Scouting and battle reports are collected independently by the periodic report_collector job.
     ingested_reports: list[dict[str, Any]] = []
-    if page is not None:
-        ingested_reports = fetch_and_ingest_scout_reports(
-            page, db, server, config=config, now=ts, limit=50
-        )
 
     # 0a-cata. Ingest catapult reports (and expire past-ETA missions) before observation
     # decisions run so completed demolitions (e.g. 36|78, 108|112) update wall/residence
@@ -2816,6 +2814,7 @@ def run_dead_farm_cycle(
     excluded_by_dedupe = 0
     origins = [(v.x, v.y) for v in villages_list] or [(0, 0)]
     seen_vids: set[int] = set()
+    _bs_checkpoint('dead_farm:For')
     for ox, oy in origins:
         cands = db.detect_dead_farms(
             server,
@@ -2847,6 +2846,7 @@ def run_dead_farm_cycle(
     # 2. Plan & optionally dispatch scouts ONLY from configured scout villages
     _scout_locked_pids: set[int] = set()
     _scout_locked_xy: set[tuple[int, int]] = set()
+    _bs_checkpoint('dead_farm:Try')
     try:
         from travian.modules.dead_farm_player_pause import (
             active_player_locks as _scout_locks,
@@ -2862,6 +2862,7 @@ def run_dead_farm_cycle(
     # Enroll red/yellow sword targets in existing manual non-oasis lists into dead_farm_targets
     # so they enter the defense-scout -> catapult -> reopen pipeline instead of staying disabled forever.
     manual_sword_coords: set[tuple[int, int]] = set()
+    _bs_checkpoint('dead_farm:Try')
     try:
         from travian.modules.dead_farm_map import DeadFarmCandidate as _ManualCand
         from travian.modules.dead_farm_planner import is_target_excluded as _manual_is_excl
@@ -2985,6 +2986,7 @@ def run_dead_farm_cycle(
     except Exception as _ms_exc:
         print(f"dead_farm: manual sword enrollment skipped {type(_ms_exc).__name__}: {_ms_exc}", flush=True)
 
+    _bs_checkpoint('dead_farm:Peter 2026-12-29 88-74 kemerova capital has no defense scout')
     # Peter 2026-12-29: 88|-74 (kemerova capital) has no defense scout. Queue one so wall/palace
     # can be checked before any demolition. Do not treat this as a raid allocation.
     try:
@@ -3034,6 +3036,7 @@ def run_dead_farm_cycle(
     # same scout queue; the decision after the reports is made here too. Observation rows are still
     # never raided by the observation list.
     observation_coords: set[tuple[int, int]] = set()
+    _bs_checkpoint('dead_farm:Try')
     try:
         from travian.modules.observation_scout import run_observation_scouts
         _obs = run_observation_scouts(
@@ -3100,6 +3103,7 @@ def run_dead_farm_cycle(
     # Rows moved into auto-dead-waiting by farm_disposition without a dead_farm_targets record are
     # enrolled when they are unlocked, non-ASI, non-excluded, and not actively growing population.
     waiting_coords: set[tuple[int, int]] = set()
+    _bs_checkpoint('dead_farm:Try')
     try:
         from travian.modules.dead_farm_map import DeadFarmCandidate as _WaitCand
         from travian.modules.dead_farm_planner import is_target_excluded as _wait_is_excl
@@ -3217,6 +3221,7 @@ def run_dead_farm_cycle(
     _cleaned_own = 0
     _cleaned_locked = 0
     _own_tags_upper = {str(tag).strip().upper() for tag in own_alliance_names if str(tag).strip()}
+    _bs_checkpoint('dead_farm:For')
     for _t in db.list_targets(server):
         _tst = str(_t.get("state") or "")
         _tvid = int(_t["village_id"])
@@ -3258,6 +3263,7 @@ def run_dead_farm_cycle(
                 updated_at=ts,
             )
             _cleaned_locked += 1
+    _bs_checkpoint('dead_farm:If')
     if _cleaned_own or _cleaned_locked:
         print(
             f"dead_farm: cleaned scout backlog own_alliance={_cleaned_own} locked_player={_cleaned_locked}",
@@ -3309,6 +3315,7 @@ def run_dead_farm_cycle(
         locked_player_ids=_scout_locked_pids,
         locked_coords=_scout_locked_xy,
     )
+    _bs_checkpoint('dead_farm:If')
     if _scout_locked_pids:
         print(
             f"dead_farm: scout plan excludes {len(_scout_locked_pids)} troop-locked players "
@@ -3317,7 +3324,9 @@ def run_dead_farm_cycle(
         )
     scout_dispatches: list[dict[str, Any]] = []
     _OUTGOING_SCOUT_CACHE.clear()
+    _bs_checkpoint('dead_farm:For')
     for act in scout_actions:
+        _bs_checkpoint('dead_farm:for act in scout_actions:')
         if villages_list:
             nearest_raider = min(
                 villages_list,
@@ -3497,6 +3506,7 @@ def run_dead_farm_cycle(
 
     # 2c. Ingest raid reports for active auto-dead-probe / tiered targets into raid_history
     all_targets = db.list_targets(server)
+    _bs_checkpoint('dead_farm:If')
     if page is not None and live_slots is not None:
         _vid_by_xy = {(int(t["x"]), int(t["y"])): int(t["village_id"]) for t in all_targets}
         _lname_by_lid = {
@@ -3531,41 +3541,6 @@ def run_dead_farm_cycle(
                 # report that must reach raid_history so the target gets locked out.
                 if lname.lower() not in {pending_list_name.lower(), failed_list_name.lower()}:
                     probe_entries.append((tvid, int(svid), lname))
-        # Live lastRaid of every managed slot, for all source villages (no target cap).
-        try:
-            _slot_recorded: set[int] = set()
-            slot_raids = ingest_managed_slot_last_raids(
-                db,
-                server,
-                live_farm_lists,
-                live_slots,
-                _vid_by_xy,
-                now=ts,
-                skip_list_names={pending_list_name, failed_list_name},
-                recorded_tvids=_slot_recorded,
-            )
-            if slot_raids:
-                print(f"dead_farm: ingested {slot_raids} managed slot lastRaid results into raid_history", flush=True)
-        except Exception as exc:
-            print(f"dead_farm: managed slot lastRaid ingest skipped {type(exc).__name__}: {exc}", flush=True)
-        if "_slot_recorded" not in locals():
-            _slot_recorded = set()
-        if probe_entries:
-            # Targets without any raid_history go first so the per-cycle overview cap
-            # (max_targets) cannot starve lists that come late in farm-list order.
-            with db._connect() as _hconn:
-                _with_hist = {
-                    int(r[0]) for r in _hconn.execute(
-                        "SELECT DISTINCT village_id FROM raid_history WHERE server = ?", (server,)
-                    )
-                }
-            # A target whose live lastRaid was just recorded already has its latest result; the
-            # overview (stamped with cycle time, not raid time) would only duplicate it.
-            probe_entries = [e for e in probe_entries if e[0] not in _slot_recorded]
-            probe_entries.sort(key=lambda e: (e[0] in _with_hist,))
-            raids_ingested = fetch_and_ingest_probe_raids(page, db, server, probe_entries, now=ts)
-            if raids_ingested:
-                print(f"dead_farm: ingested {raids_ingested} probe raid reports into raid_history", flush=True)
 
     # 2d. Red/yellow sword lockout. A raid that lost troops (yellow) or lost the fight (red) on an
     # auto-dead target means it is defended: the target leaves scouted_ready for good-until-rescout
@@ -3576,6 +3551,7 @@ def run_dead_farm_cycle(
     sword_locked: dict[int, str] = {}
     zero_haul_locked: set[int] = set()
     raid_summary: dict[int, dict] = {}
+    _bs_checkpoint('dead_farm:Try')
     try:
         from travian.modules.patrol import sword_color as _sword_color
 
@@ -3690,28 +3666,13 @@ def run_dead_farm_cycle(
                     next_scout_after=float(ts) + _sw_cd,
                     updated_at=ts,
                 )
-        # A target locked earlier for a red/yellow raid whose newest report (live lastRaid on any
-        # managed or manual list, else raid_history) is green is no longer sword-locked.
-        released = []
-        for t in all_targets:
-            tvid = int(t["village_id"])
-            if tvid in sword_locked:
-                continue
-            if not str(t.get("fail_reason") or "").startswith(("raid_red_sword", "raid_yellow_sword")):
-                continue
-            live_c = live_sword_by_tvid.get(tvid)
-            latest = (raid_summary.get(tvid) or {}).get("latest_sword")
-            if live_c == "green" or (live_c is None and latest == "green") or tvid in _obs_clean_released:
-                db.update_target(
-                    server,
-                    tvid,
-                    state="scouted_ready",
-                    fail_reason=None,
-                    has_defenders=0,
-                    next_scout_after=None if tvid in _obs_clean_released else t.get("next_scout_after"),
-                    updated_at=ts,
-                )
-                released.append(f"{t['x']}|{t['y']}")
+        # A green report releases a sword lock only when the central policy admits the target.
+        from travian.modules.target_admission import load_policy as _release_policy_load
+        _release_policy = _release_policy_load(db.db_path, server, config=config)
+        released = _release_policy.sword_releases(
+            db, server, all_targets, sword_locked, live_sword_by_tvid, raid_summary,
+            _obs_clean_released, ts,
+        )
         if released:
             all_targets = db.list_targets(server)
             print("dead_farm: sword lockout released (latest green) " + " ".join(released), flush=True)
@@ -3729,6 +3690,7 @@ def run_dead_farm_cycle(
     except Exception as exc:
         print(f"dead_farm: sword lockout skipped {type(exc).__name__}: {exc}", flush=True)
 
+    _bs_checkpoint('dead_farm:2e. Repeated zero-haul green raids the target is protected e')
     # 2e. Repeated zero-haul green raids: the target is protected (e.g. Gaul Cranny holds the
     # resources: live Jeanette -24|69 returned 0/3000 on 3 green raids with 9,200 scouted).
     # Probe sizing used the scout estimate, so such rows kept sending empty waves. After
@@ -4009,6 +3971,7 @@ def run_dead_farm_cycle(
     }
     fast_track_by_raider: dict[int, list[DeadFarmOption]] = {vid: [] for vid in per_village_plans}
     raider_objs_ft = [v for v in villages_list if v.village_id in per_village_plans]
+    _bs_checkpoint('dead_farm:If')
     if page is not None and not effective_dry_run and raider_objs_ft:
         from datetime import datetime as _dt
         from urllib.parse import urljoin as _urljoin
@@ -4045,6 +4008,7 @@ def run_dead_farm_cycle(
         )
         now_local = _dt.now()
         for t in ft_candidates[:10]:
+            _bs_checkpoint('dead_farm:for t in ft_candidates[:10]:')
             tx, ty = int(t["x"]), int(t["y"])
             tvid = int(t["village_id"])
             try:
@@ -4129,6 +4093,7 @@ def run_dead_farm_cycle(
     # Route scout-failed targets to their nearest enabled raiding village's auto-dead-failed list
     failed_by_raider: dict[int, set[int]] = {vid: set() for vid in per_village_plans}
     raider_objs = [v for v in villages_list if v.village_id in per_village_plans]
+    _bs_checkpoint('dead_farm:If')
     if raider_objs:
         from travian.modules.dead_farm_map import toroidal_distance
         for t in all_targets:
@@ -4144,6 +4109,7 @@ def run_dead_farm_cycle(
 
     # Map live in-game managed slots by (raider_village_id -> target_village_id -> slot info)
     live_slots_by_village: dict[int, dict[int, dict]] | None = None
+    _bs_checkpoint('dead_farm:If')
     if existing_slots_by_village is None and live_slots is not None:
         live_slots_by_village = {}
         vid_by_coord = {(int(t["x"]), int(t["y"])): int(t["village_id"]) for t in all_targets}
@@ -4197,6 +4163,7 @@ def run_dead_farm_cycle(
     # the oasis burst reserve, which on 08 left 21-50 t5 probe rows never fitting. Move such probes
     # (and 1h fast-track probes) onto a unit no active oasis row of that village uses.
     oasis_units_by_village: dict[int, set[str]] = {}
+    _bs_checkpoint('dead_farm:Try')
     try:
         from dataclasses import replace as _dc_replace
         from travian.modules.dead_farm_planner import switch_probes_off_oasis_units
@@ -4257,6 +4224,7 @@ def run_dead_farm_cycle(
     rebalanced_coords: set[tuple[int, int]] = set()
     rebalanced_from: dict[tuple[int, int], int] = {}
     rebalanced_to: dict[tuple[int, int], int] = {}
+    _bs_checkpoint('dead_farm:Try')
     try:
         import math as _rb_math
         from travian.modules.dead_farm_planner import rebalance_surplus_blocked_allocations
@@ -4368,6 +4336,7 @@ def run_dead_farm_cycle(
     except Exception as _exc:
         print(f"dead_farm: surplus rebalance skipped {type(_exc).__name__}: {_exc}", flush=True)
 
+    _bs_checkpoint('dead_farm:3b3. Wave sizing follows Peters rule troops are driven by BO')
     # 3b3. Wave sizing follows Peter's rule: troops are driven by BOTH the passive-defence
     # minimum (n_min from wall + residence/palace/command centre, for zero losses) AND the
     # lootable resources.
@@ -4474,12 +4443,15 @@ def run_dead_farm_cycle(
     # so moved targets and any pre-existing cross-village duplicates are cleanly deactivated
     # on non-owner villages (never left active on two villages at once).
     canonical_owner: dict[tuple[int, int], int] = {}
+    _bs_checkpoint('dead_farm:For')
     for _c, _dest in rebalanced_to.items():
         canonical_owner[_c] = int(_dest)
+    _bs_checkpoint('dead_farm:For')
     for _vid, _vp in per_village_plans.items():
         for _opt in list(_vp.tiered_allocations) + list(_vp.probe_allocations) + list(fast_track_by_raider.get(_vid, ())):
             _c = (int(_opt.target_x), int(_opt.target_y))
             canonical_owner.setdefault(_c, int(_vid))
+    _bs_checkpoint('dead_farm:If')
     if effective_slots_by_village:
         _active_owners_by_coord: dict[tuple[int, int], list[tuple[int, int]]] = {}
         _coord_by_tvid = {int(t["village_id"]): (int(t["x"]), int(t["y"])) for t in all_targets}
@@ -4502,6 +4474,7 @@ def run_dead_farm_cycle(
     }
     waiting_inactive_by_coord: dict[tuple[int, int], set[int]] = {}
     non_waiting_by_coord: dict[tuple[int, int], set[int]] = {}
+    _bs_checkpoint('dead_farm:For')
     for _svid, _smap in (effective_slots_by_village or {}).items():
         for _tvid, _meta in (_smap or {}).items():
             _c = _coord_by_tvid_sync.get(int(_tvid))
@@ -4515,6 +4488,7 @@ def run_dead_farm_cycle(
     transfer_from_waiting_by_vid: dict[int, set[tuple[int, int]]] = {}
 
     sync_plans: dict[int, TieredSyncPlan] = {}
+    _bs_checkpoint('dead_farm:For')
     for vid, vplan in per_village_plans.items():
         ft_opts = fast_track_by_raider.get(vid, [])
         combined_probes = list(vplan.probe_allocations) + ft_opts
@@ -4587,6 +4561,7 @@ def run_dead_farm_cycle(
             troop_hysteresis_ratio=0.25,
         )
 
+    _bs_checkpoint('dead_farm:3c. 先加但預設停用 qualified probetier rows that do not fit the vil')
     # 3c. 「先加但預設停用」: qualified probe/tier rows that do not fit the village surplus (home troops
     # minus the oasis burst reserve, as the send lane computes it) are still placed but kept inactive; rows that fit
     # are enabled, including waiting inactive qualified rows. failed/pending/own-alliance untouched.
@@ -4690,6 +4665,7 @@ def run_dead_farm_cycle(
     # out / red or yellow sword) locks ALL villages of its owner. Record incidents before the UI
     # sync so locked players' villages are never re-added or re-enabled in this cycle.
     player_locked_coords: set[tuple[int, int]] = set()
+    _bs_checkpoint('dead_farm:Try')
     try:
         from travian.modules.dead_farm_player_pause import (
             collect_troop_triggers,
@@ -4712,6 +4688,7 @@ def run_dead_farm_cycle(
     # troop-locked player across all non-oasis lists (auto-dead-* and manual), and send one
     # Telegram alert per incident.
     player_pause_summary: dict[str, Any] = {"skipped": True}
+    _bs_checkpoint('dead_farm:Try')
     try:
         from travian.modules.dead_farm_player_pause import run_player_troop_pause
 
@@ -4758,6 +4735,7 @@ def run_dead_farm_cycle(
     # 4b. Existing manual non-oasis farm-list optimization (ASI guard, sword lockout,
     # cross-list dedupe, zero-haul/cranny lockout, dynamic troop downsizing & gentle upsizing).
     manual_opt_summary: dict[str, Any] = {"skipped": True}
+    _bs_checkpoint('dead_farm:Try')
     try:
         if bool(get_param(config, "dead_farm.optimize_manual_lists")) and page is not None:
             from travian.modules.manual_farm_optimizer import (
@@ -4800,17 +4778,8 @@ def run_dead_farm_cycle(
             for _xy, _t in tgt_by_coord.items():
                 target_vid_by_coord.setdefault(_xy, int(_t["village_id"]))
 
-            # Ingest live manual slot lastRaid + zero-haul overviews into raid_history
-            m_ingested = ingest_manual_slot_raids(
-                page,
-                db,
-                server,
-                m_lists,
-                m_slots,
-                target_vid_by_coord=target_vid_by_coord,
-                now=ts,
-                fetch_zero_haul_overviews=not effective_dry_run,
-            )
+            # Manual-list reports are written by the independent report_collector job.
+            m_ingested = 0
             # Load raid metrics for all manual target village IDs
             m_tvids = set(target_vid_by_coord.values())
             for _sl in m_slots:
@@ -5063,6 +5032,7 @@ def run_dead_farm_cycle(
         print(f"dead_farm: manual_opt phase error {type(_mexc).__name__}: {_mexc}", flush=True)
 
 
+    _bs_checkpoint('dead_farm:If')
     if page is not None and not effective_dry_run and (
         int(player_pause_summary.get("paused") or 0) > 0
         or int(manual_opt_summary.get("deactivated") or 0) > 0
@@ -5083,6 +5053,7 @@ def run_dead_farm_cycle(
                 if _rl_try == 1:
                     print(f"dead_farm: post-safety reload skipped {type(_rl_exc).__name__}: {_rl_exc}", flush=True)
 
+    _bs_checkpoint('dead_farm:Step A fix reconcile targets deleted from the latest map.sql')
     # Step A fix: reconcile targets deleted from the latest map.sql before planning absent adds.
     try:
         _s_dates = db.snapshot_dates(server)
@@ -5113,6 +5084,7 @@ def run_dead_farm_cycle(
     except Exception as _pr_exc:
         print(f"dead_farm: missing-map prune skipped {type(_pr_exc).__name__}: {_pr_exc}", flush=True)
 
+    _bs_checkpoint('dead_farm:Scouted lootable targets that the allocator never placed sta')
     # Scouted lootable targets that the allocator never placed stay absent forever, because
     # sync only considers allocated or already-listed targets. Add those absent eligible
     # targets to the nearest raid village probe list before UI sync.
@@ -5147,9 +5119,8 @@ def run_dead_farm_cycle(
                 continue
             if _tvid in excluded_vids or _xy in player_locked_coords:
                 continue
-            _nat = int(_t.get("tribe_id") or 0) == 5 or str(_t.get("player_name") or "").lower() == "natars"
-            # exclude_natars stays on: Natars are not absent-add candidates.
-            if _nat:
+            from travian.modules.target_admission import candidate_decision
+            if candidate_decision(_t, "add").blocked:
                 continue
             if int(_t.get("inactive_days") or 0) < int(inactive_days):
                 continue
@@ -5269,6 +5240,7 @@ def run_dead_farm_cycle(
     except Exception as _abs_exc:
         print(f"dead_farm: absent lootable add planning skipped {type(_abs_exc).__name__}: {_abs_exc}", flush=True)
 
+    _bs_checkpoint('dead_farm:Planned absent adds were prepended to sync plans but never a')
     # Planned absent adds were prepended to sync plans but never attempted: no
     # "absent add" skip/defer/error line was written, and the targets stayed absent.
     # Apply those adds directly, and move demolished waiting rows such as 36|78 out.
@@ -5320,7 +5292,8 @@ def run_dead_farm_cycle(
                     continue
                 if str(_t.get("alliance_name") or "").strip().upper() == "ASI":
                     continue
-                if int(_t.get("tribe_id") or 0) == 5 or str(_t.get("player_name") or "").lower() == "natars":
+                from travian.modules.target_admission import candidate_decision
+                if candidate_decision(_t, "add").blocked:
                     continue
                 _best = None
                 for _v in _raiders_now:
@@ -5353,13 +5326,10 @@ def run_dead_farm_cycle(
                 print(f"dead_farm: direct absent adds added={_direct_added} failed={_direct_failed}", flush=True)
 
             _slw = (_waiting_rows.get((36, 78)) or [None])[0]
-            _nat_3678 = False
-            for _t in all_targets:
-                if int(_t.get("x") or 0) == 36 and int(_t.get("y") or 0) == 78:
-                    _nat_3678 = int(_t.get("tribe_id") or 0) == 5 or str(_t.get("player_name") or "").lower() == "natars"
-                    break
-            if _nat_3678:
-                print("dead_farm: 36|78 is Natars; exclude_natars keeps it out of active lists", flush=True)
+            from travian.modules.target_admission import write_decision
+            _move_3678 = write_decision(page, 36, 78, operation="move") if _slw is not None else None
+            if _move_3678 is not None and _move_3678.blocked:
+                print("dead_farm: 36|78 kept out of active lists by admission policy", flush=True)
             elif _slw is not None and not _slw.get("active") and int(_slw.get("running") or _slw.get("running_attacks") or 0) == 0:
                 _from_lid = int(_slw["list_id"])
                 _from_name = _lid_name.get(_from_lid, "auto-dead-waiting")
@@ -5381,6 +5351,7 @@ def run_dead_farm_cycle(
     # Pass 4a: execute all deactivate actions across all villages FIRST so moved/duplicate rows
     # are deactivated on the old village before being added on the new village.
     ui_sync_results: dict[int, dict[str, Any]] = {}
+    _bs_checkpoint('dead_farm:If')
     if page is not None and not effective_dry_run:
         from travian.modules.dead_farm_sync import TieredSyncPlan as _TieredSyncPlan
 
@@ -5567,6 +5538,7 @@ def run_dead_farm_cycle(
             if _old_wait_deleted:
                 print("dead_farm: removed transferred waiting rows " + " ".join(_old_wait_deleted[:30]), flush=True)
 
+    _bs_checkpoint('dead_farm:The sync above ran on the snapshot taken before the UI chang')
     # The sync above ran on the snapshot taken before the UI changes, so re-read the managed
     # lists afterwards and write the final in-game list/active state back to SQLite.
     if page is not None and not effective_dry_run:
@@ -5718,6 +5690,7 @@ def run_dead_farm_cycle(
             print(f"dead_farm: post-sync live reread failed: {type(exc).__name__}", flush=True)
 
 
+    _bs_checkpoint('dead_farm:Inactive auto-dead tierprobe rows whose latest report is gre')
     # Inactive auto-dead tier/probe rows whose latest report is green with loot, and whose
     # sync plan does not keep them off, must be switched on. The troop-update path can leave
     # them off (live auto-dead-1-10@02 XAGUSD -139|-61 stayed off after a completed sync).
@@ -5787,6 +5760,7 @@ def run_dead_farm_cycle(
     # 4d. Tightly-capped clutter cleanup LAST: drain legacy inactive rows from active auto-dead-*
     # lists and legacy auto-dead-failed/pending without ever blocking player_pause, manual_opt, or oasis sends.
     clutter_cleanup_summary: dict[str, Any] = {"deleted": 0, "by_list": {}, "errors": []}
+    _bs_checkpoint('dead_farm:If')
     if page is not None and not effective_dry_run:
         try:
             _cl_ctx = after if "after" in locals() and isinstance(after, dict) else load_live_dead_farm_context(page, config, db, server)
@@ -5809,6 +5783,7 @@ def run_dead_farm_cycle(
         except Exception as _cexc:
             print(f"dead_farm: clutter_cleanup skipped {type(_cexc).__name__}: {_cexc}", flush=True)
 
+    _bs_checkpoint('dead_farm:4d2. Standby invariant every row on auto-dead-waiting  pendi')
     # 4d2. Standby invariant: every row on auto-dead-waiting / pending / failed must be inactive.
     if page is not None and not effective_dry_run:
         try:
@@ -5826,6 +5801,7 @@ def run_dead_farm_cycle(
         except Exception as _sbexc:
             print(f"dead_farm: standby_inactive skipped {type(_sbexc).__name__}: {_sbexc}", flush=True)
 
+    _bs_checkpoint('dead_farm:4e. Ensure ALL farm lists oasis manual auto-dead- have onlyL')
     # 4e. Ensure ALL farm lists (oasis, manual, auto-dead-*) have onlyLosses ("只建立有損失的報告") enabled
     if page is not None and not effective_dry_run:
         try:
@@ -5841,6 +5817,7 @@ def run_dead_farm_cycle(
 
     # 5. Catapult demolition of Residence / Palace / Command Center
     catapult_dispatches: list[dict[str, Any]] = []
+    _bs_checkpoint('dead_farm:Try')
     try:
         cata_enabled = bool(get_param(config, "dead_farm.catapult_enabled"))
         if cata_enabled:
@@ -6233,6 +6210,7 @@ def run_dead_farm_cycle(
                     flush=True,
                 )
             for cplan in cata_plans:
+                _bs_checkpoint('dead_farm:for cplan in cata_plans:')
                 cres = send_catapult_attack(
                     page,
                     cplan,
@@ -6298,6 +6276,7 @@ def run_dead_farm_cycle(
         f"ui_timing=({__import__('travian.modules.farm_list_ui', fromlist=['format_ui_timing']).format_ui_timing()})",
         flush=True,
     )
+    _bs_checkpoint('dead_farm:If')
     if ui_errors:
         print(f"dead_farm: ui_errors sample={ui_errors[:3]}", flush=True)
 

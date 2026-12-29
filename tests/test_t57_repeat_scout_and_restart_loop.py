@@ -1,4 +1,5 @@
 from __future__ import annotations
+from tests.admission_helpers import with_natars_allowed
 
 import json
 import tempfile
@@ -150,6 +151,7 @@ class TestT57RepeatScoutAndRestartLoop(unittest.TestCase):
         self.assertAlmostEqual(float(t["next_scout_after"]), 3000.0 + 24 * 3600.0, places=1)
         self.assertEqual(plan_next_scouts(self.store, SERVER, now=3001.0), [])
 
+    @with_natars_allowed
     def test_observation_restarted_ignores_pre_restart_zero_haul_until_new_raids(self):
         vid = 6769
         restarted_at = 20000.0

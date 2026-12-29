@@ -1,4 +1,5 @@
 import json
+from tests.admission_helpers import with_natars_allowed
 import tempfile
 import unittest
 from pathlib import Path
@@ -79,6 +80,7 @@ class T76LootableCrannyAndUpsizeTests(unittest.TestCase):
         self._seed(102, 30, 42, **t_true)
         self.assertEqual(load_cranny_blocked_coords(self.db_path, SERVER), {(30, 42)})
 
+    @with_natars_allowed
     def test_cranny_hold_row_with_lootable_pos_is_released_to_standby(self) -> None:
         self._seed(
             201, 29, 42, state="scout_failed_inactive", wall_level=1, residence_level=0, has_defenders=0,

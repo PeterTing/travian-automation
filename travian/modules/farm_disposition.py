@@ -4,7 +4,7 @@ Rules for every farm list, oasis included:
 1. A row whose target became a living player (player locked in player_troop_lockouts),
    our own alliance (ASI) or, for oasis lists, an occupied oasis / village is deleted.
    Rows with waves in flight are switched off and deleted once running == 0.
-   KOALA (aid 29) and unlocked dead-farm candidates are never treated as living players.
+   KOALA (aid 29) may be raided but never catapulted; a locked KOALA player is locked like any other.
 2. Rows kept for observation (Natars closed for zero-haul / cranny) move to the
    observation list "觀察" of their own source village. The observation row is created
    (switched off) before the original row is deleted.
@@ -35,6 +35,10 @@ KOALA_ALLIANCE_NAME = "KOALA"
 
 REASON_LABELS = {
     "living_player_locked": "目標玩家已是活人（鎖定）→ 刪除",
+    "living_player_observation": "目標玩家已鎖定，保留至觀察列（不停用以外的村莊不搶）",
+    "natars_excluded": "exclude_natars 開啟，Natar 目標 → 刪除",
+    "excluded_alliance": "聯盟設定為排除 → 刪除",
+    "excluded_player": "玩家設定為排除 → 刪除",
     "own_alliance_asi": "目標已屬自己聯盟 ASI → 刪除",
     "oasis_occupied_or_village": "綠洲已被佔領或變成村莊 → 刪除",
     "zero_haul_observation": "零收成／待偵查，移至觀察列觀察",
@@ -131,12 +135,24 @@ def running_attacks(slot: dict) -> bool:
     return bool(slot.get("is_running"))
 
 
-def _is_koala(owner: dict | None) -> bool:
-    if not owner:
-        return False
-    if _int(owner.get("alliance_id")) == KOALA_ALLIANCE_ID:
-        return True
-    return str(owner.get("alliance_name") or "").strip().upper() == KOALA_ALLIANCE_NAME
+def admission_from_context(ctx: dict):
+    """The round's central admission policy (also builds one for callers passing a plain context)."""
+    from travian.modules.target_admission import TargetAdmissionPolicy
+    policy = ctx.get("admission")
+    if policy is not None:
+        return policy
+    from travian.store import load as _load
+    try:
+        _params = ((_load() or {}).get("params") or {}).get("dead_farm") or {}
+    except Exception:
+        _params = {}
+    return TargetAdmissionPolicy(
+        exclude_natars=bool(_params.get("exclude_natars", True)),
+        owners=ctx.get("owners") or {},
+        locked=set(ctx.get("locked") or ()),
+        own_alliances={int(a) for a in ctx.get("own_aids") or ()} | {19},
+        own_players={int(p) for p in ctx.get("own_pids") or ()},
+    )
 
 
 def _target_kind(slot: dict) -> str:
@@ -238,12 +254,11 @@ def load_context(db_path: Path | str, server: str, own_village_ids=()) -> dict[s
                     ctx["ever_hauled"].add(int(r[0]))
         except sqlite3.Error:
             pass
-    for vid, o in ctx["owners"].items():
-        if _is_koala(o):
-            if o.get("player_id") is not None:
-                ctx["koala_pids"].add(int(o["player_id"]))
-    ctx["koala_locked"] = ctx["locked"] & ctx["koala_pids"]
-    ctx["locked"] -= ctx["koala_pids"]
+    from travian.modules.target_admission import load_policy
+    policy = load_policy(db_path, server, own_village_ids=own_village_ids)
+    policy.own_alliances |= set(ctx["own_aids"])
+    policy.own_players |= set(ctx["own_pids"])
+    ctx["admission"] = policy
     ctx["_owner_is_blocked"] = owner_is_blocked
     return ctx
 
@@ -482,6 +497,7 @@ def classify_rows(
 
     decisions: list[dict] = []
     closed = (rules_state or {}).get("closed") or {}
+    admission = admission_from_context(ctx)
     for sl in slots or []:
         lid = _int(sl.get("list_id"))
         sid = sl.get("slot_id")
@@ -507,16 +523,10 @@ def classify_rows(
                                   "detail": f"target_type={sl.get('target_type')} {sl.get('target_name') or ''}".strip()})
                 continue
         else:
-            if owner and ctx["_owner_is_blocked"](
-                owner, own_alliance_ids=ctx["own_aids"], own_player_ids=ctx["own_pids"]
-            ):
-                decisions.append({**d, "disposition": "delete", "reason": "own_alliance_asi",
-                                  "detail": f"[{owner.get('alliance_name') or '-'}] {owner.get('player_name') or ''}"})
-                continue
-            pid = _int((owner or {}).get("player_id"))
-            if pid is not None and pid in ctx["locked"] and not _is_koala(owner) and kind != "natars":
-                decisions.append({**d, "disposition": "delete", "reason": "living_player_locked",
-                                  "detail": f"{owner.get('player_name') or ''} (pid={pid})"})
+            verdict = admission.slot(sl, "keep" if active else "open")
+            if verdict.blocked:
+                decisions.append({**d, "disposition": verdict.disposition, "reason": verdict.reason,
+                                  "detail": verdict.detail})
                 continue
 
         _xy = (int(sl["x"]), int(sl["y"]))
@@ -824,12 +834,20 @@ def resolve_lingering_inactive(
     """
     names = {int(fl["id"]): str(fl.get("name") or "").strip() for fl in lists or [] if fl.get("id") is not None}
     out = []
+    admission = admission_from_context(ctx)
     for d in decisions:
         name = str(d.get("list_name") or "").strip()
         low = name.lower()
         lid = int(d["list_id"])
         holding = is_holding_list(name) or low.startswith("auto-dead-") and any(m in low for m in ("waiting", "pending", "failed"))
         oasis = (kinds or {}).get(str(lid)) == "oasis" or any(tok in low for tok in ("oasis", "wood-crop", "brick-iron", "brick-icon", "綠洲"))
+        if not oasis and not d.get("active") and d.get("reason") in LINGER_REASONS:
+            verdict = admission.decide(d.get("x"), d.get("y"), d.get("target_id"),
+                                       name=(d.get("slot") or {}).get("target_name") or "", operation="open")
+            if verdict.blocked:
+                out.append({**d, "disposition": verdict.disposition, "reason": verdict.reason,
+                            "detail": verdict.detail})
+                continue
         if (
             d.get("active")
             or holding
@@ -971,7 +989,10 @@ def _add_row(page, list_id: int, x: int, y: int, troops: dict) -> bool:
     from travian.automations.dead_farm import _dismiss_open_dialogs
     from travian.modules.farm_list import _ensure_farm_list_expanded, _farm_list_wrapper, deactivate_slot
     from travian.modules.patrol import _click_locator, _set_input
+    from travian.modules.target_admission import write_decision
 
+    if write_decision(page, x, y, operation="add", list_id=list_id).blocked:
+        return False
     _dismiss_open_dialogs(page)
     _ensure_farm_list_expanded(page, int(list_id))
     wrapper = _farm_list_wrapper(page, int(list_id))
@@ -1523,25 +1544,24 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
         except Exception as exc:
             summary["errors"].append(f"standby:{_label(d)}:{type(exc).__name__}")
 
-    # 3b. disabled rows lingering in active non-oasis lists: reopen proven full-bag rows,
-    # move the rest to auto-dead-waiting of the same source village.
+    # 3b. All reopens are executed by the check-lane planner under the central admission policy.
     reopens = [d for d in decisions if d["disposition"] == "reopen"]
     if reopens and mutated:
         cur_lists, cur_slots = _read_lists(page)
-    for d in reopens:
-        if actions >= max_actions:
-            break
-        cur = find_slot(cur_slots, d["list_id"], d["slot_id"])
-        if cur is None or cur.get("active"):
-            continue
-        from travian.modules.farm_list import activate_slot
-        if activate_slot(page, int(d["list_id"]), d["slot_id"]):
-            summary.setdefault("activated", []).append(f"{_label(d)} reason=full_bag_reopen")
-            actions += 1
+    if reopens:
+        from travian.modules.farm_list import planner_reopen_rows
+        remember_lists = cur_lists if (reopens and "cur_lists" in locals()) else lists
+        from travian.modules.target_admission import remember as _remember
+        _remember(remember_lists, cur_slots if "cur_slots" in locals() else slots)
+        opened, errs = planner_reopen_rows(
+            page, reopens, cur_slots if "cur_slots" in locals() else slots,
+            admission_from_context(ctx), max_actions=max(0, max_actions - actions),
+        )
+        if opened:
+            summary.setdefault("activated", []).extend(opened)
+            actions += len(opened)
             mutated = True
-            print(f"farm disposition reopened {_label(d)} reason=full_bag_reopen {d.get('detail') or ''}", flush=True)
-        else:
-            summary["errors"].append(f"reopen:{_label(d)}")
+        summary["errors"].extend(errs)
 
     linger = [d for d in decisions if d["disposition"] == "move_waiting"]
     if linger and mutated:

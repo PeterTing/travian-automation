@@ -218,13 +218,27 @@ def latest_report_owners(db_path: Path | str, server: str) -> dict[int, dict[str
     out: dict[int, dict[str, Any]] = {}
     try:
         with _conn(db_path) as conn:
+            s = server.rstrip("/")
+            # Loose index scan: one indexed lookup per village instead of sorting every report.
             for r in conn.execute(
-                "SELECT * FROM farm_report_owners WHERE server = ? AND defender_kind IN ('player', 'natars') "
-                "ORDER BY raid_at ASC",
-                (server.rstrip("/"),),
+                """
+                WITH RECURSIVE v(vid) AS (
+                    SELECT MIN(village_id) FROM farm_report_owners WHERE server = :s AND village_id IS NOT NULL
+                    UNION ALL
+                    SELECT (SELECT MIN(village_id) FROM farm_report_owners
+                            WHERE server = :s AND village_id > v.vid)
+                    FROM v WHERE v.vid IS NOT NULL
+                )
+                SELECT f.* FROM farm_report_owners f WHERE f.rowid IN (
+                    SELECT (SELECT r.rowid FROM farm_report_owners r
+                            WHERE r.server = :s AND r.village_id = v.vid
+                              AND r.defender_kind IN ('player', 'natars')
+                            ORDER BY r.raid_at DESC, r.rowid DESC LIMIT 1)
+                    FROM v WHERE v.vid IS NOT NULL
+                ) ORDER BY f.raid_at ASC
+                """,
+                {"s": s},
             ):
-                if r["village_id"] is None:
-                    continue
                 out[int(r["village_id"])] = dict(r)
     except Exception:
         return {}
@@ -302,28 +316,15 @@ def owner_is_blocked(
     """Own alliance (ASI) / own player / configured excluded alliance or player."""
     if not owner:
         return False
-    aid = owner.get("alliance_id")
-    pid = owner.get("player_id")
-    aname = str(owner.get("alliance_name") or "").strip().upper()
-    pname = str(owner.get("player_name") or "").strip().lower()
-    own_aids = {int(a) for a in own_alliance_ids if a is not None}
-    if aid is not None and int(aid) in own_aids:
-        return True
-    if aname == "ASI":
-        return True
-    if pid is not None and int(pid) in {int(p) for p in own_player_ids if p is not None}:
-        return True
-    ex_a = {str(a).strip().upper() for a in excluded_alliances or () if str(a).strip()}
-    ex_p = {str(p).strip().lower() for p in excluded_players or () if str(p).strip()}
-    if aname and aname in ex_a:
-        return True
-    if aid is not None and str(aid) in ex_a:
-        return True
-    if pname and pname in ex_p:
-        return True
-    if pid is not None and str(pid) in ex_p:
-        return True
-    return False
+    from travian.modules.target_admission import TargetAdmissionPolicy
+    policy = TargetAdmissionPolicy(
+        own_alliances={int(a) for a in own_alliance_ids if a is not None},
+        own_players={int(p) for p in own_player_ids if p is not None},
+        excluded_alliances={str(a).strip().upper() for a in excluded_alliances or () if str(a).strip()},
+        excluded_players={str(p).strip().upper() for p in excluded_players or () if str(p).strip()},
+        exclude_natars=False,
+    )
+    return policy.decide(owner=owner).blocked
 
 
 def _slot_running(slot: dict) -> bool:
@@ -355,6 +356,19 @@ def enforce_blocked_owner_rows(
     Oasis lists are never touched.
     """
     summary: dict[str, Any] = {"blocked": [], "deactivated": 0, "deleted": 0, "waiting_inflight": 0, "errors": []}
+    from travian.modules.target_admission import TargetAdmissionPolicy, current
+    live = current() if not dry_run else None
+    # Use the central policy when this guard runs against the bot's live database.
+    policy = TargetAdmissionPolicy(
+        owners=dict(owners or {}),
+        locked=set(live.locked) if live is not None else set(),
+        own_alliances={int(a) for a in own_alliance_ids if a is not None},
+        own_players={int(p) for p in own_player_ids if p is not None},
+        excluded_alliances={str(a).strip().upper() for a in excluded_alliances or () if str(a).strip()},
+        excluded_players={str(p).strip().upper() for p in excluded_players or () if str(p).strip()},
+        exclude_natars=live.exclude_natars if live is not None else False,
+        observe_players=set(live.observe_players) if live is not None else set(),
+    )
     todo = []
     for sl in slots or []:
         try:
@@ -364,13 +378,10 @@ def enforce_blocked_owner_rows(
         if lid not in non_oasis_list_ids or sl.get("target_id") is None or sl.get("slot_id") is None:
             continue
         owner = owners.get(int(sl["target_id"]))
-        if not owner_is_blocked(
-            owner,
-            own_alliance_ids=own_alliance_ids,
-            own_player_ids=own_player_ids,
-            excluded_alliances=excluded_alliances,
-            excluded_players=excluded_players,
-        ):
+        if not owner:
+            continue
+        decision = policy.decide(owner=owner, operation="keep")
+        if not decision.blocked or decision.disposition != "delete":
             continue
         todo.append((sl, owner))
     if not todo:
