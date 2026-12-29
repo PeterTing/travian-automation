@@ -1113,6 +1113,7 @@ def click_start_all_farm_lists_ui(
                 btn.evaluate("el => el.click()")
         deadline = time.monotonic() + max(5.0, float(timeout_ms) / 1000.0)
         saw_cancel = False
+        retried = [False]
         while time.monotonic() < deadline:
             page.wait_for_timeout(250)
             cancel_cnt = 0
@@ -1129,7 +1130,26 @@ def click_start_all_farm_lists_ui(
                 break
             if per_list and idle_ms >= float(idle_done_ms):
                 break
-            if not saw_cancel and not per_list and (time.monotonic() - started_at) >= 5.0:
+            # Do not give up after 5s. After hold toggles the list UI can stay busy,
+            # and the first /farm-list/send response may arrive later than that.
+            # A missed click is retried once only while the start button is still idle.
+            if not saw_cancel and not per_list and (time.monotonic() - started_at) >= 8.0 and not retried[0]:
+                retried[0] = True
+                try:
+                    still = page.locator("button.startAllFarmLists").count()
+                    cancel_now = page.locator("button.cancelStartAllFarmLists").count()
+                except Exception:
+                    still, cancel_now = 0, 0
+                if still > 0 and cancel_now == 0:
+                    try:
+                        btn.click(timeout=4_000, force=True)
+                    except Exception:
+                        try:
+                            btn.evaluate("el => el.click()")
+                        except Exception:
+                            pass
+                continue
+            if not saw_cancel and not per_list and (time.monotonic() - started_at) >= 25.0:
                 break
         # Dismiss any error summary modal that Start All may pop up when some lists had no troops.
         dismiss_open_dialogs(page)
