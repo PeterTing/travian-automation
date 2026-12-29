@@ -1830,6 +1830,10 @@ def plan_village(
                 skipped_unsendable.append(slot)
             if is_safe:
                 safe_deferred.append((slot, plan))
+            elif row_key(slot) in alternatives:
+                # Clearing candidates are allocated nearest first. A row whose raid
+                # units do not fit can still be cleared and reopened with spare units.
+                deferred.extend(apply_alternatives([(slot, plan)]))
             else:
                 deferred.append((slot, plan))
         if not safe_done:

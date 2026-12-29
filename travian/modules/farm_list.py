@@ -1905,6 +1905,40 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             )
         return plan
 
+    def write_oasis_conversion(slot, new) -> bool:
+        # All oasis composition changes go through the existing troop write gateway.
+        from travian.modules import troop_gateway
+        from travian.modules.manual_farm_optimizer import _edit_manual_slot_troops_ui
+
+        lane.yield_to_send()
+        unit = next(iter(new))
+        before = dict(slot.get("troops") or {})
+        started = time.monotonic()
+        paused = _paused_total()
+        try:
+            with troop_gateway.write_reason("oasis_reopen_use_available_unit"):
+                troop_gateway._local.replacement = None
+                ok, why = _edit_manual_slot_troops_ui(
+                    page, int(slot["list_id"]), slot["slot_id"],
+                    unit=unit, troops=int(new[unit]), troops_map=dict(new),
+                )
+            replacement = troop_gateway.last_replacement(slot["list_id"], slot["slot_id"])
+            if replacement is not None:
+                slot["slot_id"] = replacement
+        except Exception as error:
+            ok, why = False, type(error).__name__
+        print(
+            f"farm ledger write reason=oasis_reopen_use_available_unit list={slot['list_id']} "
+            f"{slot['x']}|{slot['y']} before={before} troops={new} ok={ok}"
+            f"{'' if ok else ' why=' + str(why)}",
+            flush=True,
+        )
+        if job != "clear":
+            conversion_seconds[0] += _active_elapsed(started, paused)
+        if ok:
+            slot["troops"] = dict(new)
+        return bool(ok)
+
     def prepare_oasis_openings(village_key: str, plan: dict | None) -> None:
         # Allocate remaining troops to verified safe oases after startup.
         # Startup planning only decides which rows must close; candidate reads wait
@@ -1937,13 +1971,18 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         lane.yield_to_send()
         oasis_cache.prefetch(candidates)
         safe = set()
+        needs_clearing = set()
         for slot in candidates:
             data = oasis_cache.peek(int(slot["x"]), int(slot["y"]))
-            if data and data.get("status") == "ok" and not any(
-                int(v or 0) > 0 for v in (data.get("animals") or {}).values()
-            ):
-                safe.add(row_key(slot))
-        if not safe:
+            if data and data.get("status") == "ok":
+                if any(int(v or 0) > 0 for v in (data.get("animals") or {}).values()):
+                    needs_clearing.add(row_key(slot))
+                else:
+                    safe.add(row_key(slot))
+        can_clear = bool(patrol_state.get("enabled")) and tribe in CLEAR_UNIT
+        if not can_clear:
+            needs_clearing.clear()
+        if not safe and not needs_clearing:
             return
 
         budget = plan.get("oasis_budget") or {}
@@ -1951,7 +1990,9 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         alternatives = {}
         for slot in candidates:
             k = row_key(slot)
-            if k not in safe or slot.get("slot_id") is None:
+            if k not in safe and k not in needs_clearing:
+                continue
+            if slot.get("slot_id") is None:
                 continue
             options = alternative_oasis_troops(slot, tribe, rows, budget)
             options = [
@@ -1971,23 +2012,23 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             return
 
         proposed = dict(refined.get("rewrites") or {})
+        # Rows needing clearing are converted by the separate clearing job, just before
+        # their wave is sent, so they do not delay reopening already safe rows.
+        deferred_rewrites = {k: dict(v) for k, v in proposed.items() if k in needs_clearing}
+        immediate = {k: dict(v) for k, v in proposed.items() if k not in deferred_rewrites}
         failed = set()
         wrote = False
-        started = time.monotonic()
-        paused = _paused_total()
-        attempts = 0
-        if proposed:
-            from travian.modules.manual_farm_optimizer import _edit_manual_slot_troops_ui
+        if immediate:
+            from travian.modules import target_admission
+
             open_farm_lists(page)
             for slot in refined["open"]:
                 k = row_key(slot)
-                if k not in proposed:
+                if k not in immediate:
                     continue
-                new = proposed[k]
-                if conversion_seconds[0] + _active_elapsed(started, paused) >= 120.0:
+                if conversion_seconds[0] >= 120.0:
                     failed.add(k)
                     continue
-                from travian.modules import target_admission
                 fl = info.get(str(slot["list_id"])) or {}
                 decision = target_admission.write_decision(
                     page, slot["x"], slot["y"], operation="open",
@@ -1996,40 +2037,23 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 if decision.blocked:
                     failed.add(k)
                     continue
-                lane.yield_to_send()
-                attempts += 1
-                unit = next(iter(new))
-                before = dict(slot.get("troops") or {})
-                try:
-                    with troop_gateway.write_reason("oasis_reopen_use_available_unit"):
-                        troop_gateway._local.replacement = None
-                        ok, why = _edit_manual_slot_troops_ui(
-                            page, int(slot["list_id"]), slot["slot_id"],
-                            unit=unit, troops=int(new[unit]), troops_map=dict(new),
-                        )
-                    replacement = troop_gateway.last_replacement(slot["list_id"], slot["slot_id"])
-                    if replacement is not None:
-                        slot["slot_id"] = replacement
-                except Exception as error:
-                    ok, why = False, type(error).__name__
-                print(
-                    f"farm ledger write reason=oasis_reopen_use_available_unit list={slot['list_id']} "
-                    f"{slot['x']}|{slot['y']} before={before} troops={new} ok={ok}"
-                    f"{'' if ok else ' why=' + str(why)}",
-                    flush=True,
-                )
-                if ok:
-                    slot["troops"] = dict(new)
+                if write_oasis_conversion(slot, immediate[k]):
                     wrote = True
                 else:
                     failed.add(k)
             if wrote:
                 open_farm_lists(page, fresh=True)
-            conversion_seconds[0] += _active_elapsed(started, paused)
 
+        refined["deferred_rewrites"] = {
+            k: {
+                "before": troop_ledger.clean((next(slot for slot in rows if row_key(slot) == k)).get("troops")),
+                "troops": dict(v),
+            }
+            for k, v in deferred_rewrites.items()
+        }
         refined["open"] = [slot for slot in refined["open"] if row_key(slot) not in failed]
         refined["keep"] = [slot for slot in refined["keep"] if row_key(slot) not in failed]
-        refined["rewrites"] = {k: v for k, v in proposed.items() if k not in failed}
+        refined["rewrites"] = {k: v for k, v in immediate.items() if k not in failed}
         plans[village_key] = refined
         state.setdefault("open_pending", {})[village_key] = len(refined["open"])
 
@@ -2718,16 +2742,38 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 "substitute": k in substitute_ids,
                 "was_active": bool(active or old.get("was_active")),
             }
+            conversion = ((plan or {}).get("deferred_rewrites") or {}).get(k)
+            if conversion is None and plan is None:
+                conversion = old.get("conversion")
+            if conversion and not item.get("active"):
+                queue[k]["conversion"] = {
+                    "before": dict(conversion["before"]),
+                    "troops": dict(conversion["troops"]),
+                }
             batch = _rule_batches.get(_execution_id())
             if batch is not None and batch["state"] is state:
                 batch["dirty"] = True
+
+        retained_clear: set[str] = set()
+
+        def retain_clear(k: str, why: str) -> None:
+            if phase != "clear":
+                return
+            q = (state.get("clear_queue") or {}).get(k)
+            if isinstance(q, dict):
+                q["deferred_reason"] = why
+                retained_clear.add(k)
+
+        def finish_clear(k: str) -> None:
+            if k not in retained_clear:
+                state.setdefault("clear_queue", {}).pop(k, None)
 
         def candidates():
             index = 0
             previous = None
             while index < len(to_clear):
                 if previous is not None and phase == "clear":
-                    state.setdefault("clear_queue", {}).pop(previous, None)
+                    finish_clear(previous)
                     previous = None
                 item = to_clear[index]
                 if phase == "clear" and clear_budget_exhausted():
@@ -2757,7 +2803,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                         q["attempted_at"] = time.time()
                 yield item
             if previous is not None and phase == "clear":
-                state.setdefault("clear_queue", {}).pop(previous, None)
+                finish_clear(previous)
 
         for slot in candidates():
             _bs.checkpoint(f"farm_list:oasis:{list_id}:{slot.get('x')}|{slot.get('y')}")
@@ -2772,10 +2818,89 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 )
                 if admission.blocked:
                     continue
+                q = (state.get("clear_queue") or {}).get(key) or {}
+                conversion = q.get("conversion") if not slot.get("active") else None
+                if conversion:
+                    from travian.modules.farm_rules import PLAN_GAP_SECONDS, row_plan_need, steady_troop_need, REOPEN_HEADROOM
+
+                    current_troops = troop_ledger.clean(slot.get("troops"))
+                    target = dict(conversion["troops"])
+                    if current_troops == target:
+                        q.pop("conversion", None)
+                    elif current_troops != troop_ledger.clean(conversion.get("before")):
+                        # The row was changed by someone else after planning; plan it again.
+                        print(f"farm clear conversion dropped {farm_list.get('name')} {slot['x']}|{slot['y']} reason=row_changed", flush=True)
+                        continue
+                    else:
+                        budget = (plan or {}).get("oasis_budget") or {}
+                        base = [
+                            item for other_id in page_order
+                            if kinds.get(other_id) == "oasis"
+                            and str((info.get(other_id) or {}).get("village_id") or "") == village_key
+                            for item in by_list.get(other_id, [])
+                            if item.get("active") or (isinstance((state.get("follow_after") or {}).get(row_key(item)), dict) and (state.get("follow_after") or {})[row_key(item)].get("reactivate"))
+                        ]
+                        base_keys = {row_key(item) for item in base}
+                        for item in opened:
+                            if row_key(item) not in base_keys:
+                                base.append(item)
+                                base_keys.add(row_key(item))
+                        options = [target]
+                        if tribe in CLEAR_UNIT:
+                            from travian.modules.farm_rules import alternative_oasis_troops
+                            village_all = [
+                                item for other_id in page_order
+                                if kinds.get(other_id) == "oasis"
+                                and str((info.get(other_id) or {}).get("village_id") or "") == village_key
+                                for item in by_list.get(other_id, [])
+                            ]
+                            options += [
+                                opt for opt in alternative_oasis_troops(slot, tribe, village_all, budget)
+                                if opt != target
+                            ]
+                        chosen = None
+                        for opt in [current_troops] + options:
+                            items = []
+                            readable = True
+                            for item in base + [dict(slot, troops=opt)]:
+                                pn = row_plan_need(item, tribe, PLAN_GAP_SECONDS, world_speed, speed_factor, speed_level)
+                                if pn is None:
+                                    readable = False
+                                    break
+                                items.append((item, pn))
+                            needed = steady_troop_need(items) if readable else {}
+                            if readable and budget and all(
+                                n <= int(budget.get(u, 0)) * (1.0 - REOPEN_HEADROOM) for u, n in needed.items()
+                            ):
+                                chosen = dict(opt)
+                                break
+                        if chosen is None:
+                            retain_clear(key, "conversion_budget")
+                            print(
+                                f"farm clear deferred {farm_list.get('name')} {slot['x']}|{slot['y']} conversion_budget",
+                                flush=True,
+                            )
+                            continue
+                        if chosen != current_troops:
+                            left_page = True
+                            open_farm_lists(page)
+                            if not write_oasis_conversion(slot, chosen):
+                                failures = int(q.get("conversion_failures") or 0) + 1
+                                q["conversion_failures"] = failures
+                                if failures < 3:
+                                    retain_clear(key, "conversion_failed")
+                                continue
+                        q.pop("conversion", None)
+                        _save_rules(state)
             # Out of the send lane from the clearing wave until its own single send is stamped.
             hold([key])
             _now_clear = time.time()
             if phase == "open":
+                # A row whose raid troops still need conversion is handled only by the
+                # clearing job, which converts it through the write gateway first.
+                if not slot.get("active") and key in ((plan or {}).get("deferred_rewrites") or {}):
+                    enqueue_clear(slot)
+                    continue
                 _wave = outbound_clearing_wave(state, key, _now_clear)
                 if _wave is not None or key in unrecorded_clear_attempts:
                     enqueue_clear(slot)
@@ -3114,6 +3239,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 )
                 if slot.get("active"):
                     blocked_open.append((slot, "in_transit"))
+                else:
+                    retain_clear(key, "in_transit")
                 continue
             if reason == "over_cap":
                 animals_text = format_animals_zh(decision.get("animals"))
@@ -3293,6 +3420,10 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         for fl in lists:
             lid = str(fl["id"])
             rows = [slot for slot in by_list.get(lid, []) if row_key(slot) in queue]
+            rows.sort(key=lambda slot: (
+                float((queue.get(row_key(slot)) or {}).get("attempted_at") or 0) > 0,
+                troop_ledger.distance_of(slot), row_key(slot),
+            ))
             if rows:
                 groups.append((min(troop_ledger.distance_of(slot) for slot in rows), fl, rows))
         groups.sort(key=lambda g: g[0])
