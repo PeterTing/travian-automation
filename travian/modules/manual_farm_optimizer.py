@@ -1601,6 +1601,38 @@ def build_manual_optimization_plan(
                     if int(cnt) > afford:
                         over = True
                 if not over:
+                    # Demolished targets with lootable resources should carry that loot,
+                    # capped by affordable troops. Do not leave repeated full bags small.
+                    _tgt = (target_by_coord or {}).get((int(sl["x"]), int(sl["y"]))) or {}
+                    _wall = int(_tgt.get("wall_level") or 0)
+                    _resb = max(int(_tgt.get("residence_level") or 0), int(_tgt.get("palace_level") or 0), int(_tgt.get("command_center_level") or 0))
+                    if _wall <= 0 and _resb <= 0 and len(umap) == 1:
+                        from travian.modules.observation_scout import _resources as _cap_res, lootable_above_cranny as _cap_loot
+                        _loot = _cap_loot(_cap_res(_tgt)) if _tgt else None
+                        _u = next(iter(umap))
+                        _st = get_unit_stats(tribe, _u) if tribe else None
+                        _carry = int((_st or {}).get("carry") or 0)
+                        _afford = int(budget.get(_u, 0) or 0)
+                        if _loot and _loot > 0 and _carry > 0 and _afford > 0:
+                            _need = max(1, (int(_loot) + _carry - 1) // _carry)
+                            _need = min(_need, _afford)
+                            if _need > int(umap[_u]):
+                                extra.append(ManualSlotAction(
+                                    action="update_troops",
+                                    list_id=lid,
+                                    list_name=str(fl.get("name") or "").strip(),
+                                    village_id=svid,
+                                    slot_id=sl["slot_id"],
+                                    x=int(sl["x"]),
+                                    y=int(sl["y"]),
+                                    unit=_u,
+                                    from_troops=int(umap[_u]),
+                                    to_troops=_need,
+                                    reason="upsize_lootable_carry",
+                                    detail=f"lootable={_loot} carry={_carry} affordable={_afford}",
+                                    from_troops_map={_u: int(umap[_u])},
+                                    to_troops_map={_u: _need},
+                                ))
                     continue
                 # Prefer the affordable raiding unit that can carry the most.
                 best_u = None

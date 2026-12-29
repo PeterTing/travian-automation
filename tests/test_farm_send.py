@@ -598,7 +598,7 @@ class TestOasisPrioritySendProtection(unittest.TestCase):
             {"list_id": "10", "slots": rows_by_list["10"], "deadline": now},
         ]
         ordered = prioritize_send_batches(batches, lists, rows_by_list, state, now)
-        self.assertEqual([b["list_id"] for b in ordered], ["10", "30", "40"])
+        self.assertEqual([b["list_id"] for b in ordered], ["10", "20", "30", "40"])
 
         # At equal deadline, normal still breaks ties ahead of auto-dead.
         tied = prioritize_send_batches(
@@ -640,7 +640,7 @@ class TestOasisPrioritySendProtection(unittest.TestCase):
         )
         self.assertEqual([b["list_id"] for b in ordered_other], ["30"])
 
-        # If oasis-1 is in backoff (recently refused), same-village auto-dead (20) is STILL deferred.
+        # If oasis-1 is in backoff, same-village auto-dead may still send from surplus.
         ordered_backoff = prioritize_send_batches(
             [{"list_id": "20", "slots": rows_by_list["20"], "deadline": now}],
             lists,
@@ -649,7 +649,7 @@ class TestOasisPrioritySendProtection(unittest.TestCase):
             now,
             backoff={"10": now + 60.0},
         )
-        self.assertEqual(ordered_backoff, [])
+        self.assertEqual([b["list_id"] for b in ordered_backoff], ["20"])
 
 
 class TestAutoDeadSurplusOnOasisVillage(unittest.TestCase):

@@ -605,11 +605,12 @@ def prioritize_send_batches(
         open_rows = live_rows(rows)
         if not open_rows:
             continue
+        # Oasis backoff/retry means that oasis cannot send right now. Do not park
+        # same-village auto-dead lists for that wait; the surplus gate still keeps
+        # the oasis reserve. Guarding here starved 08 #2236/#2238 and 09-3C #2274.
         if lid in backoff_map and backoff_map[lid] > now:
-            guarded_villages.add(int(vid))
             continue
         if any(retry_map.get(row_key(sl), 0) > now for sl in open_rows):
-            guarded_villages.add(int(vid))
             continue
         # Oasis rows due soon are protected by the surplus check (home minus oasis burst reserve),
         # not by deferring auto-dead-* entirely: oasis rows are staggered across the whole cycle,
@@ -631,9 +632,10 @@ def prioritize_send_batches(
         kind = _list_kind_for_priority(fl, rows)
         if kind == "auto_dead":
             vid = fl.get("village_id")
+            # A due oasis batch is ordered first below. Dropping same-village
+            # auto-dead from the round, together with preemption, left those lists
+            # unsent for ~50 minutes while home troops were plentiful.
             if vid is not None and int(vid) in guarded_villages:
-                continue
-            if vid is not None and int(vid) in due_oasis_villages:
                 continue
             if vid is not None and int(vid) in oasis_villages:
                 batch = dict(batch, surplus_village=int(vid))
@@ -1141,7 +1143,22 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                 backoff=lane.backoff,
                 row_retry=lane.row_retry,
             )
-            if next_oasis is not None and check_now >= next_oasis - OASIS_PREEMPT_LEAD_SECONDS:
+            _starved = False
+            try:
+                _dl = float(batch.get("deadline") or check_now)
+                _starved = (check_now - _dl) >= 20 * 60
+            except (TypeError, ValueError):
+                _starved = False
+            # Preempt only for an oasis that is actually about to send. An oasis
+            # already overdue but not sent this round is waiting/backoff, and must
+            # not block non-oasis lists. A non-oasis list overdue by 20+ minutes
+            # is starved and gets this turn after oasis priority has already run.
+            if (
+                next_oasis is not None
+                and next_oasis >= check_now - 1.0
+                and check_now >= next_oasis - OASIS_PREEMPT_LEAD_SECONDS
+                and not _starved
+            ):
                 preempt_wake = next_oasis
                 print(
                     f"send preempted before {name} list={list_id} kind={batch_kind} "

@@ -110,7 +110,7 @@ class RunningSlotPreservationTests(unittest.TestCase):
         self.assertEqual(deleted, [])
         self.assertEqual(summary["deferred_running"], 2)
         self.assertEqual(deactivated, [(100, "s_del"), (100, "s_mov")])
-        self.assertEqual(added, [(101, 3, 4)])
+        self.assertEqual(added, [])
 
 
 class MoraleAndPalaceDefenseTests(unittest.TestCase):

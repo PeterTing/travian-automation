@@ -2008,6 +2008,18 @@ def apply_tiered_sync_plan(
                     else:
                         summary["errors"].append(f"move_update:{act.to_list}:{act.x}|{act.y}:ui_returned_false")
                     continue
+                if from_still_present:
+                    # Source row is still on the old list (in-flight waves or failed delete).
+                    # Adding the destination now creates a duplicate that keeps running.
+                    if store is not None and server and act.from_list:
+                        store.update_target(server, act.village_id, farm_list_name=act.from_list, slot_active=0)
+                    summary["skipped_dedupe"] = int(summary.get("skipped_dedupe", 0)) + 1
+                    print(
+                        f"dead_farm: deferred move {act.from_list}->{act.to_list} "
+                        f"{act.x}|{act.y} (source still present; no duplicate add)",
+                        flush=True,
+                    )
+                    continue
                 if not act.active:
                     # Never create a duplicate row on a standby/inactive list while the source slot
                     # still exists (in-flight waves or failed delete) or another list already owns coord.
@@ -3332,7 +3344,7 @@ def run_dead_farm_cycle(
             not last.get("sent")
             and not last.get("skipped")
             and not effective_dry_run
-            and str(last.get("error") or "") == "confirm button missing"
+            and str(last.get("error") or "") in ("confirm button missing", "confirm click failed")
         ):
             # The confirm page can be misread while the wave actually left. Trust the rally point
             # overview: if a scout to this target is now outgoing, the send succeeded.
@@ -3411,6 +3423,15 @@ def run_dead_farm_cycle(
                     f"mode={act.mode} error={err}{note}",
                     flush=True,
                 )
+                if fails < SCOUT_SEND_FAIL_BACKOFF_AFTER:
+                    try:
+                        db.update_target(
+                            server,
+                            int(act.village_id),
+                            next_scout_after=None,
+                        )
+                    except Exception as exc:
+                        print(f"dead_farm: failed clearing scout retry vid={act.village_id}: {exc}", flush=True)
         elif last.get("sent"):
             _SCOUT_SEND_FAILURES.pop((str(server), int(act.village_id)), None)
 
@@ -5051,6 +5072,71 @@ def run_dead_farm_cycle(
             _added_absent.append(f"{_xy[0]}|{_xy[1]}->{_src.name}")
         if _added_absent:
             print(f"dead_farm: absent lootable adds planned={_added_absent}", flush=True)
+        # Demolished lootable rows parked inactive on waiting (live 36|78) must be
+        # moved back to the probe list and opened. They are present, so absent-add skips them.
+        _reopened_waiting = []
+        _waiting_names = {str(pending_list_name).strip().lower(), "auto-dead-waiting", "auto-dead-pending"}
+        _slot_by_xy = {}
+        for _sl in live_slots or []:
+            if _sl.get("x") is None or _sl.get("y") is None:
+                continue
+            _slot_by_xy.setdefault((int(_sl["x"]), int(_sl["y"])), []).append(_sl)
+        _list_name_by_id = {
+            int(fl["id"]): str(fl.get("name") or "").strip()
+            for fl in (live_farm_lists or [])
+            if fl.get("id") is not None
+        }
+        _list_vid_by_id = {
+            int(fl["id"]): int(fl["village_id"])
+            for fl in (live_farm_lists or [])
+            if fl.get("id") is not None and fl.get("village_id") is not None
+        }
+        for _t in all_targets:
+            if str(_t.get("state") or "") != "scouted_ready":
+                continue
+            if _t.get("has_defenders") not in (0, False):
+                continue
+            if _abs_loot(_t) <= 0:
+                continue
+            if int(_t.get("wall_level") or 0) > 0 or int(_t.get("residence_level") or 0) > 0 or int(_t.get("palace_level") or 0) > 0:
+                continue
+            _xy = (int(_t["x"]), int(_t["y"]))
+            _rows = _slot_by_xy.get(_xy) or []
+            if len(_rows) != 1:
+                continue
+            _sl = _rows[0]
+            _lid = _sl.get("list_id")
+            if _lid is None:
+                continue
+            _lname = str(_sl.get("list_name") or _list_name_by_id.get(int(_lid), "")).strip()
+            if _lname.lower() not in _waiting_names or bool(_sl.get("active")):
+                continue
+            _owner = _sl.get("village_id")
+            if _owner is None:
+                _owner = _list_vid_by_id.get(int(_lid))
+            if _owner is None or int(_owner) not in sync_plans:
+                continue
+            _plan = sync_plans[int(_owner)]
+            _act = _AbsAct(
+                action="move",
+                village_id=int(_t["village_id"]),
+                x=_xy[0],
+                y=_xy[1],
+                from_list=_lname,
+                to_list=probe_list_name,
+                unit="t1",
+                troops=2,
+                active=True,
+                efficiency_ratio=None,
+                reason="reopen_demolished_waiting",
+            )
+            sync_plans[int(_owner)] = _AbsPlan(
+                lists_to_create=list(_plan.lists_to_create),
+                actions=[_act] + list(_plan.actions),
+            )
+            _reopened_waiting.append(f"{_xy[0]}|{_xy[1]}")
+        if _reopened_waiting:
+            print("dead_farm: reopen demolished waiting " + ",".join(_reopened_waiting), flush=True)
     except Exception as _abs_exc:
         print(f"dead_farm: absent lootable add planning skipped {type(_abs_exc).__name__}: {_abs_exc}", flush=True)
 

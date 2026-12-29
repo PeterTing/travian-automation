@@ -380,6 +380,34 @@ def build_tiered_sync_plan(
             continue
 
         # 5. Candidate / scouting / scouted_ready without allocation -> pending list (active=False)
+        # A row already raiding must not be parked in waiting just because defense intel
+        # was requeued (scout_def_queued). That closed active rows such as -86|-18.
+        if (
+            state in (STATE_SCOUT_DEF_QUEUED, STATE_SCOUT_RES_QUEUED)
+            and cur_list
+            and str(cur_list).strip().lower() not in {
+                str(pending_list_name).strip().lower(),
+                str(failed_list_name).strip().lower(),
+                "auto-dead-waiting",
+                "auto-dead-pending",
+                "auto-dead-failed",
+            }
+            and cur_active
+        ):
+            actions.append(TieredSlotAction(
+                action="noop",
+                village_id=vid,
+                x=x,
+                y=y,
+                from_list=cur_list,
+                to_list=cur_list,
+                unit=cur_unit,
+                troops=cur_troops,
+                active=True,
+                efficiency_ratio=None,
+                reason="keep_active_while_intel_refresh",
+            ))
+            continue
         if state in (STATE_CANDIDATE, STATE_SCOUT_DEF_QUEUED, STATE_SCOUT_RES_QUEUED, STATE_SCOUTED_READY, STATE_ACTIVE):
             needed_lists.add(pending_list_name)
             if cur_list == pending_list_name and not cur_active:
