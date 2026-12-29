@@ -1806,6 +1806,8 @@ def apply_tiered_sync_plan(
                     if cur_t_pending == int(act.troops or 0) and not unit_changed_pending and not wants_active_pending:
                         continue
             summary["deferred_budget"] = int(summary.get("deferred_budget", 0)) + 1
+            if str(getattr(act, "reason", "") or "") == "absent_lootable_add":
+                print(f"dead_farm: absent add deferred {act.x}|{act.y} list={act.to_list}", flush=True)
             continue
         if not is_managed_dead_farm_list(act.to_list, prefix=list_prefix):
             summary["skipped_non_managed"] += 1
@@ -1818,9 +1820,13 @@ def apply_tiered_sync_plan(
         if act.action == "add":
             if coord in existing_coords:
                 summary["skipped_dedupe"] += 1
+                if str(getattr(act, "reason", "") or "") == "absent_lootable_add":
+                    print(f"dead_farm: absent add skipped dedupe {act.x}|{act.y} list={act.to_list}", flush=True)
                 continue
             lid = list_id_by_name.get(act.to_list)
             if lid is None:
+                if str(getattr(act, "reason", "") or "") == "absent_lootable_add":
+                    print(f"dead_farm: absent add skipped missing list {act.x}|{act.y} list={act.to_list} village={village_id}", flush=True)
                 continue
             try:
                 ok = _add_slot_to_managed_list_ui(
