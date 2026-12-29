@@ -1098,8 +1098,18 @@ def click_start_all_farm_lists_ui(
             attached = False
 
     try:
-        btn.scroll_into_view_if_needed(timeout=2_000)
-        btn.click(timeout=5_000)
+        try:
+            btn.scroll_into_view_if_needed(timeout=2_000)
+        except Exception:
+            pass
+        try:
+            btn.click(timeout=8_000)
+        except Exception:
+            # Overlay, animation, or a briefly disabled button: click through the DOM.
+            try:
+                btn.click(timeout=4_000, force=True)
+            except Exception:
+                btn.evaluate("el => el.click()")
         deadline = time.monotonic() + max(5.0, float(timeout_ms) / 1000.0)
         saw_cancel = False
         while time.monotonic() < deadline:

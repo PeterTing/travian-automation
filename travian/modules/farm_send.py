@@ -316,6 +316,8 @@ def save_send_state(
             if mine is not None and key in grace and grace[key].get("pending"):
                 grace[key] = mine
         current["grace"] = grace
+        if "start_all_holds" in state:
+            current["start_all_holds"] = dict(state.get("start_all_holds") or {})
         if refused:
             marks = dict(current.get("refused_rows") or {})
             marks.update(state.get("refused_rows") or {})
@@ -787,6 +789,96 @@ def _earliest_oasis_due(
 
 
 
+
+def sync_start_all_holds(
+    page,
+    lists: dict,
+    all_slots: list,
+    rows_by_list: dict,
+    state: dict,
+    *,
+    send_blocked: set[str],
+    disabled_lids: set[str],
+    surplus_held: set[str],
+    limit: int = 30,
+) -> dict:
+    """Make "active" mean "should be sent" so Start All can be pressed.
+
+    Rows that must not go out (grace, held, standby, disabled village, surplus
+    reserve, waiting demolition) are switched off and remembered. When the hold
+    ends, only those remembered rows are switched back on.
+    """
+    from travian.modules import farm_list as farm
+
+    holds = dict(state.get("start_all_holds") or {})
+    must_off = set(send_blocked) | set(surplus_held)
+    changed = {"off": 0, "on": 0, "failed": 0}
+    budget = limit
+
+    def _toggle(slot, lid, turn_on: bool) -> bool:
+        sid = slot.get("slot_id")
+        if sid is None or not str(lid).isdigit():
+            return False
+        try:
+            if turn_on:
+                return bool(farm.activate_slot(page, int(lid), sid))
+            return bool(farm.deactivate_slot(page, int(lid), sid))
+        except Exception as exc:
+            print(f"send start_all hold toggle failed {lid} {slot.get('x')}|{slot.get('y')} {type(exc).__name__}", flush=True)
+            return False
+
+    # Standby / holding lists and disabled-village lists: active rows must be off.
+    for slot in all_slots or ():
+        if budget <= 0:
+            break
+        if not isinstance(slot, dict) or not slot.get("active"):
+            continue
+        lid = str(slot.get("list_id"))
+        if lid in lists and lid not in disabled_lids:
+            continue
+        if _toggle(slot, lid, False):
+            slot["active"] = False
+            changed["off"] += 1
+        else:
+            changed["failed"] += 1
+        budget -= 1
+
+    for lid, rows in (rows_by_list or {}).items():
+        for slot in rows or ():
+            if budget <= 0:
+                break
+            if not isinstance(slot, dict):
+                continue
+            key = row_key(slot)
+            blocked = key in must_off or str(lid) in disabled_lids
+            if slot.get("active") and blocked:
+                if _toggle(slot, lid, False):
+                    slot["active"] = False
+                    holds[key] = {"list_id": str(lid), "slot_id": slot.get("slot_id")}
+                    changed["off"] += 1
+                else:
+                    changed["failed"] += 1
+                budget -= 1
+            elif (not slot.get("active")) and key in holds and not blocked:
+                if _toggle(slot, lid, True):
+                    slot["active"] = True
+                    holds.pop(key, None)
+                    changed["on"] += 1
+                else:
+                    changed["failed"] += 1
+                budget -= 1
+            elif slot.get("active") and key in holds and not blocked:
+                holds.pop(key, None)
+
+    state["start_all_holds"] = holds
+    if changed["off"] or changed["on"] or changed["failed"]:
+        print(
+            f"send start_all holds off={changed['off']} on={changed['on']} failed={changed['failed']} remembered={len(holds)}",
+            flush=True,
+        )
+    return changed
+
+
 def can_use_start_all(
     lists: dict[str, dict],
     all_slots: list[dict],
@@ -853,20 +945,8 @@ def can_use_start_all(
     if blocked_hits:
         sample = ",".join(blocked_hits[:3])
         return False, f"blocked_active={len(blocked_hits)}({sample})"
-    if ages:
-        ages_sorted = sorted(ages)
-        min_age = ages_sorted[0]
-        spread = ages_sorted[-1] - min_age
-        if spread <= 60.0:
-            if min_age < float(SEND_EARLIEST_SECONDS):
-                return False, f"too_fresh_min_age={int(min_age)}s<req={int(SEND_EARLIEST_SECONDS)}s"
-        else:
-            # Out-of-phase transition from per-list sends: fire one Start-All pulse once
-            # at least half of active rows are >= 540s old so all lists lock onto one cadence.
-            median_age = ages_sorted[len(ages_sorted) // 2]
-            if median_age < 540.0:
-                return False, f"stagger_median_age={int(median_age)}s<req=540s"
-
+    # Age / stagger must not veto Start All. The game skips rows whose troops are
+    # still away and only dispatches rows that can actually leave.
     return True, "ok"
 
 
@@ -1039,7 +1119,7 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
         )
         _ordered, _moves = is_oasis_ordered_first(lists, rows_by_list, classify_fn=_list_kind_for_priority)
         _last_reord = float(getattr(lane, "last_reorder_at", 0.0) or 0.0)
-        if not _ordered and _moves and not any(m.get("reason") == "missing_sort_index" for m in _moves) and (clock() - _last_reord) >= 600.0:
+        if not _ordered and _moves and not any(m.get("reason") == "missing_sort_index" for m in _moves):
             lane.last_reorder_at = clock()
             _reord = ensure_oasis_lists_first_ui(
                 page, lists, rows_by_list, classify_fn=_list_kind_for_priority,
@@ -1056,6 +1136,16 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                     }
                 except Exception:
                     pass
+        sync_start_all_holds(
+            page,
+            lists,
+            all_slots,
+            rows_by_list,
+            state,
+            send_blocked=send_blocked,
+            disabled_lids=disabled_lids,
+            surplus_held=surplus_held_keys,
+        )
         _sa_ok, _sa_why = can_use_start_all(
             lists,
             all_slots,

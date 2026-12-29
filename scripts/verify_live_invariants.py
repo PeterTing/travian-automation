@@ -11,6 +11,7 @@ Never prints cookies, tokens, Telegram chat IDs, emails, or IPs.
 """
 
 from __future__ import annotations
+from pathlib import Path
 
 import argparse
 import glob
@@ -626,6 +627,40 @@ def verify_invariants(
         "passed": len(rep_scouts) == 0,
         "count": len(rep_scouts),
         "violations": rep_scouts[:15],
+    }
+
+    # 13. Start All success rate over the current process log.
+    sa_ok = sa_skip = sa_fail = 0
+    sa_reasons: dict[str, int] = {}
+    try:
+        log_text = Path(log_path).read_text(errors="replace") if log_path else ""
+    except Exception:
+        log_text = ""
+    # Count only the latest bot process so an old failure streak does not hide a fix.
+    marker = log_text.rfind("logged in")
+    window = log_text[marker:] if marker >= 0 else log_text
+    for line in window.splitlines():
+        if "send start_all lists=" in line:
+            sa_ok += 1
+        elif "send start_all skipped" in line:
+            sa_skip += 1
+            why = line.split("skipped (", 1)[-1].split(")", 1)[0].split("=", 1)[0].split(":", 1)[0]
+            sa_reasons[why] = sa_reasons.get(why, 0) + 1
+        elif "send start_all failed" in line:
+            sa_fail += 1
+            why = line.split("failed (", 1)[-1].split(")", 1)[0].split(":", 1)[0]
+            sa_reasons[why] = sa_reasons.get(why, 0) + 1
+    sa_attempts = sa_ok + sa_skip + sa_fail
+    sa_rate = (sa_ok / sa_attempts) if sa_attempts else 0.0
+    results["13_start_all_success_rate"] = {
+        "passed": sa_ok > 0 and sa_rate >= 0.5,
+        "success": sa_ok,
+        "skipped": sa_skip,
+        "failed": sa_fail,
+        "attempts": sa_attempts,
+        "success_rate": round(sa_rate, 3),
+        "reasons": sa_reasons,
+        "violations": [] if (sa_ok > 0 and sa_rate >= 0.5) else [sa_reasons or {"no_start_all_attempt": sa_attempts}],
     }
 
     db.close()
