@@ -2,7 +2,7 @@
 
 Single source of truth per village:
 - total: /village/statistics/troops (all owned troops: home + away + in transit)
-- home:  farm list page viewData ownerVillage.troops.ownTroopsAtTown.units
+- home:  rally point /building?id=16&tt=1&filter=3 own troops in the village
          (own troops currently in the village, excluding reinforcements)
 """
 
@@ -292,73 +292,136 @@ def fetch_troop_snapshot(
     *,
     home_override: dict[int, dict[str, int]] | None = None,
     timeout_ms: int = 15_000,
+    rally_villages=None,
 ) -> TroopSnapshot:
-    """Build a single TroopSnapshot (statistics totals + viewData ownTroopsAtTown)."""
+    """Build a single TroopSnapshot: statistics totals + rally-point filter=3 own troops home."""
     totals, tribes = fetch_statistics_troops(page, timeout_ms=timeout_ms)
     home = dict(home_override) if home_override is not None else read_viewdata_home_troops(page)
-    return TroopSnapshot(
+    if rally_villages is not None and totals:
+        home = fetch_rally_home(page, rally_villages, timeout_ms=timeout_ms)
+    snap = TroopSnapshot(
         total=totals,
         home=home,
         tribes=tribes,
         fetched_at=time.time(),
     )
-
-
-def non_oasis_tied_troops(
-    farm_lists: list[dict[str, Any]],
-    slots: list[dict[str, Any]],
-    *,
-    kinds: dict[str, str] | None = None,
-) -> dict[int, dict[str, int]]:
-    """Compute per-village troops currently tied to active non-oasis farm-list rows.
-
-    For each active non-oasis slot with running waves > 0, accumulates troops[u] * running.
-    """
-    lid_to_vid: dict[str, int] = {}
-    lid_is_oasis: dict[str, bool] = {}
-    for fl in farm_lists or []:
-        lid = fl.get("id")
-        if lid is None:
-            continue
-        lid_s = str(lid)
-        if fl.get("village_id") is not None:
-            try:
-                lid_to_vid[lid_s] = int(fl["village_id"])
-            except (TypeError, ValueError):
-                pass
-        if kinds is not None and lid_s in kinds:
-            lid_is_oasis[lid_s] = (kinds[lid_s] == "oasis")
-        else:
-            name = str(fl.get("name") or "").strip().lower()
-            lid_is_oasis[lid_s] = any(
-                tok in name for tok in ("oasis", "wood-crop", "iron-brick", "brick-iron", "brick-icon", "綠洲", "绿洲")
-            )
-
-    tied: dict[int, dict[str, int]] = {}
-    for sl in slots or []:
-        if not sl.get("active"):
-            continue
-        lid_s = str(sl.get("list_id") or "")
-        if lid_is_oasis.get(lid_s, False):
-            continue
-        vid = sl.get("village_id")
-        if vid is None:
-            vid = lid_to_vid.get(lid_s)
-        if vid is None:
-            continue
+    if snap.total:
+        from travian.modules import troop_ledger
         try:
-            vid_int = int(vid)
-        except (TypeError, ValueError):
-            continue
-        running = int(sl.get("running") or sl.get("running_attacks") or 0)
-        if running <= 0:
-            continue
-        troops = sl.get("troops") or {}
-        if not isinstance(troops, dict):
-            continue
-        vmap = tied.setdefault(vid_int, {})
-        for u, c in troops.items():
-            ci = int(c or 0)
-            if ci > 0:
-                vmap[str(u)] = vmap.get(str(u), 0) + ci * running
-    return tied
+            troop_ledger.save_snapshot(snap)
+        except Exception as exc:
+            print(f"troop_snapshot: persist failed {type(exc).__name__}: {exc}", flush=True)
+    return snap
+
+
+class _RallyHomeParser(HTMLParser):
+    """Read only the village's own troops stationed in the village itself (filter=3)."""
+
+    def __init__(self, village_id: int):
+        super().__init__(convert_charrefs=True)
+        self.village_id = int(village_id)
+        self.active = False
+        self.seen = False
+        self.found = False
+        self.headline = False
+        self.head = ""
+        self.columns: list[str] = []
+        self.column: str | None = None
+        self.count_cell = False
+        self.count_text = ""
+        self.counts: list[int] = []
+        self.result: dict[str, int] = {}
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        cls = (a.get("class") or "").split()
+        if tag == "table" and "troop_details" in cls:
+            self.active = True
+            self.seen = True
+            self.head = ""
+            self.columns = []
+            self.counts = []
+            self.here = str(a.get("data-did")) == str(self.village_id) and str(a.get("data-ort")) == str(self.village_id)
+        elif self.active:
+            if tag == "td" and "troopHeadline" in cls:
+                self.headline = True
+            elif tag == "td" and "uniticon" in cls:
+                self.column = next((c for c in cls if re.fullmatch(r"t\d+", c)), "")
+                self.columns.append(self.column)
+            elif tag == "td" and "unit" in cls:
+                self.count_cell = True
+                self.count_text = ""
+
+    def handle_endtag(self, tag):
+        if not self.active:
+            return
+        if tag == "td":
+            self.headline = False
+            if self.count_cell:
+                digits = re.sub(r"[^0-9]", "", self.count_text)
+                self.counts.append(int(digits or 0))
+                self.count_cell = False
+        elif tag == "table":
+            own = self.head.strip().lower() in ("自軍", "自军", "own troops", "eigene truppen", "самотній")
+            if self.here and own and len(self.columns) == len(self.counts):
+                self.found = True
+                for u, n in zip(self.columns, self.counts):
+                    if u and u != "t11" and n > 0:
+                        self.result[u] = self.result.get(u, 0) + n
+            self.active = False
+
+    def handle_data(self, data):
+        if self.active:
+            if self.headline:
+                self.head += data
+            if self.count_cell:
+                self.count_text += data
+
+
+def parse_rally_home_html(html: str, village_id: int) -> dict[str, int] | None:
+    parser = _RallyHomeParser(village_id)
+    parser.feed(html or "")
+    if parser.found:
+        return parser.result
+    # A rally-point page for this village with no own-troops table means none are home.
+    m = re.search(r'class="listEntry village active"[^>]*data-did="(\d+)"', html or "")
+    if m and int(m.group(1)) == int(village_id) and "rallyPointOverviewContainer" in html:
+        if not any(True for _ in re.finditer(r">\s*(自軍|自军|Own troops)\s*<", html)):
+            return {}
+    return None
+
+
+def fetch_rally_home(page, village_ids, *, timeout_ms: int = 15_000) -> dict[int, dict[str, int]]:
+    """Read own troops at home from each village's rally point, filter=3."""
+    out: dict[int, dict[str, int]] = {}
+    base = getattr(page, "url", "") or ""
+    if not isinstance(base, str) or not base.startswith("http"):
+        return out
+    original = None
+    try:
+        original = page.evaluate("""() => {
+            const v=document.querySelector('.listEntry.village.active');
+            return v ? v.getAttribute('data-did') : null;
+        }""")
+    except Exception:
+        original = None
+    try:
+        for vid in sorted({int(v) for v in village_ids}):
+            try:
+                url = urljoin(base, f"/building?id=16&tt=1&filter=3&newdid={vid}")
+                resp = page.request.get(url, timeout=timeout_ms)
+                parsed = parse_rally_home_html(resp.text(), vid) if resp and getattr(resp, "ok", False) else None
+                if parsed is None:
+                    print(f"troop_snapshot: rally home unread village={vid}", flush=True)
+                else:
+                    out[vid] = parsed
+            except Exception as exc:
+                print(f"troop_snapshot: rally home error village={vid} {type(exc).__name__}", flush=True)
+    finally:
+        # Restore the session's previous village without changing the displayed page.
+        if original and str(original).isdigit() and out:
+            try:
+                page.request.get(urljoin(base, f"/building?id=16&tt=1&filter=3&newdid={int(original)}"), timeout=timeout_ms)
+            except Exception:
+                pass
+    return out

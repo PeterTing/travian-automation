@@ -91,6 +91,9 @@ class TestT70OasisBadSwordClose(unittest.TestCase):
             patch.object(fl, "deactivate_slot", lambda page, lid, sid: deactivated.append((lid, sid)) or "closed"),
             patch.object(fs, "send_rows", lambda page, lid, sids, **kw: sent.append((str(lid), sorted(sids))) or {"ok": True, "raids_sent": len(sids), "arrivals": []}),
         ):
+            # The check-lane planner closes the red oasis before the next Start all.
+            self.assertIn("1931:75:67", rules.oasis_bad_sword_keys({"1931": rows}, {"1931": lists[0]}, {}, NOW))
+            rows[0]["active"] = False
             fs.send_round(Page(), lane, notify=alerts.append, clock=lambda: NOW)
 
         # Phase 2 single-owner: send lane never closes rows; check-lane planner owns all closes.

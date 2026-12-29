@@ -191,6 +191,12 @@ class _EditPage:
 
 
 class EditClickDomFirstTests(unittest.TestCase):
+    def setUp(self):
+        # These tests exercise the underlying menu driver; gateway tests cover validation.
+        p = patch("travian.modules.troop_gateway.execute", side_effect=lambda page, list_id, **kw: kw["write"](kw["target"]))
+        p.start()
+        self.addCleanup(p.stop)
+
     def _run(self, page):
         from travian.modules import farm_list as fl
         from travian.automations import dead_farm as _dfa

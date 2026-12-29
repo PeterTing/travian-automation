@@ -18,6 +18,7 @@ Rules for every farm list, oasis included:
    - zero_haul_observation: a row on an observation list
 """
 from __future__ import annotations
+from travian.modules.troop_gateway import multi_add_gateway as _multi_add_troop_gateway
 
 import json
 import sqlite3
@@ -987,6 +988,7 @@ def _create_cranny_list(page, village_id: int) -> bool:
 
 
 @_scheduled_ui_operation
+@_multi_add_troop_gateway
 def _add_row(page, list_id: int, x: int, y: int, troops: dict) -> bool:
     """Add (x|y) to a list. The new row is switched off right away (Travian adds rows active)."""
     from travian.automations.dead_farm import _dismiss_open_dialogs
@@ -1017,11 +1019,14 @@ def _add_row(page, list_id: int, x: int, y: int, troops: dict) -> bool:
     _set_input(y_inp.first, str(int(y)))
     units = {k: int(v) for k, v in (troops or {}).items() if _int(v, 0)}
     if not units:
-        units = {"t1": 1}
+        page.keyboard.press("Escape")
+        return False
     for key, count in units.items():
         inp = dlg.locator(f'input[name="{key}"]')
-        if inp.count() > 0:
-            _set_input(inp.first, str(max(1, int(count))))
+        if inp.count() == 0:
+            page.keyboard.press("Escape")
+            return False
+        _set_input(inp.first, str(int(count)))
     if not _click_locator(save_btn.first):
         page.keyboard.press("Escape")
         return False
@@ -1348,7 +1353,7 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
             present = [s for s in cur_slots if _int(s.get("list_id")) == cranny_id
                        and _int(s.get("x")) == d["x"] and _int(s.get("y")) == d["y"]]
             if not present:
-                if not _add_row(page, cranny_id, d["x"], d["y"], {"t1": 1}):
+                if not _add_row(page, cranny_id, d["x"], d["y"], dict((d.get("slot") or {}).get("troops") or {})):
                     summary["errors"].append(f"add_cranny:{_label(d)}")
                     continue
                 actions += 1

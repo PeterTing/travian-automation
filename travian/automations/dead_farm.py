@@ -34,6 +34,7 @@ from travian.modules.dead_farm_scout import (
 )
 from travian.modules.dead_farm_sync import TieredSyncPlan, build_tiered_sync_plan, efficiency_bucket_names
 from travian.modules.runtime_config import get_param
+from travian.modules import troop_gateway as _troop_gateway
 from travian.store import update
 
 name = "dead_farm"
@@ -884,6 +885,7 @@ def ensure_managed_lists_only_losses(
 
 
 @_scheduled_ui_operation
+@_troop_gateway.single_unit_gateway("add")
 def _add_slot_to_managed_list_ui(
     page,
     list_id: int,
@@ -932,10 +934,12 @@ def _add_slot_to_managed_list_ui(
         list_sel.first.select_option(str(int(list_id)))
     _set_input(x_inp.first, str(int(x)))
     _set_input(y_inp.first, str(int(y)))
-    unit_key = str(unit or "t1")
+    unit_key = str(unit)
     unit_inp = dlg.locator(f'input[name="{unit_key}"]')
-    if unit_inp.count() > 0:
-        _set_input(unit_inp.first, str(max(1, int(troops or 1))))
+    if unit_inp.count() == 0:
+        page.keyboard.press("Escape")
+        return False
+    _set_input(unit_inp.first, str(int(troops)))
     _diag = None
     try:
         from travian.automations.add_target_diag import AddTargetDiag
@@ -1138,6 +1142,7 @@ def _read_slot_troops_from_dom(page, list_id: int, slot_id) -> dict[str, int] | 
 
 
 @_scheduled_ui_operation
+@_troop_gateway.single_unit_gateway("edit")
 def _update_slot_troops_ui(
     page,
     list_id: int,
@@ -1167,7 +1172,7 @@ def _update_slot_troops_ui(
         _slot_menu_dom_click,
     )
 
-    unit_key = str(unit or "t1")
+    unit_key = str(unit)
     want = max(1, int(troops or 1))
     # Unified write helper checks visible dialog (getClientRects), clicks
     # button[type="submit"]:not(.delete), and verifies via _read_slot_troops_from_dom
@@ -1207,6 +1212,7 @@ def _update_slot_troops_ui(
     return ok
 
 
+@_troop_gateway.single_unit_gateway("edit")
 def _replace_slot_via_delete_ui(
     page,
     list_id: int,
@@ -2422,9 +2428,19 @@ def load_live_dead_farm_context(
     cata_cfg = str(get_param(config, "dead_farm.catapult_villages") or "")
     needed_tokens.extend(parse_csv_tokens(cata_cfg))
 
-    # Single unified troop snapshot: /village/statistics/troops (total) + viewData ownTroopsAtTown (home).
+    # Single unified troop snapshot: statistics totals + rally-point filter=3 own troops home.
     from travian.modules.troop_snapshot import fetch_troop_snapshot
-    troop_snap = fetch_troop_snapshot(page)
+    from travian.modules.farm_rules import load_disabled_village_tokens, village_is_disabled
+    from travian.modules import troop_ledger as _troop_ledger
+    _disabled_tokens = load_disabled_village_tokens()
+    with _troop_ledger.connect() as _lc:
+        _known_sources = {int(r[0]) for r in _lc.execute("SELECT DISTINCT village_id FROM farm_list_sources")}
+    _rally_ids = [
+        int(v.village_id) for v in stub_villages
+        if not village_is_disabled(v.village_id, v.name, _disabled_tokens)
+        and (not _known_sources or int(v.village_id) in _known_sources)
+    ]
+    troop_snap = fetch_troop_snapshot(page, rally_villages=_rally_ids)
 
     villages_out: list[VillageSupply] = []
     for stub in stub_villages:
@@ -4934,11 +4950,30 @@ def run_dead_farm_cycle(
                 _rost = getattr(_ov, "roster_troops", None) or {}
                 if _rost and int(_ov.village_id) not in m_owned:
                     m_owned[int(_ov.village_id)] = {str(u): max(0, int(c or 0)) for u, c in _rost.items()}
+            from travian.modules import troop_ledger as _manual_ledger
+            m_tribes = dict(v_tribes or {})
+            with _manual_ledger.connect() as _mc:
+                _manual_vids = [int(r[0]) for r in _mc.execute("SELECT village_id FROM village_snapshots")]
+            for _mv in _manual_vids:
+                _ms = _manual_ledger.village_supply(_mv)
+                if not _ms or time.time() - float(_ms.get("fetched_at") or 0) > 1800:
+                    continue
+                _ma = _ms.get("allocation") or {}
+                _mb = _ma.get("non_oasis_budget")
+                _total = _manual_ledger.clean(_ms.get("total"))
+                if _total:
+                    m_owned[_mv] = {
+                        u: min(n, int(_mb.get(u, n))) if isinstance(_mb, dict) else n
+                        for u, n in _total.items()
+                    }
+                    m_owned[_mv] = {u: n for u, n in m_owned[_mv].items() if n > 0}
+                if _ms.get("tribe"):
+                    m_tribes[_mv] = int(_ms["tribe"])
             m_plan = build_manual_optimization_plan(
                 m_lists,
                 m_slots,
                 village_owned_troops=m_owned,
-                village_tribes=v_tribes,
+                village_tribes=m_tribes,
                 village_pops=v_pops,
                 village_coords=v_coords,
                 village_surplus_budgets=m_surplus_budgets,
@@ -5146,9 +5181,13 @@ def run_dead_farm_cycle(
                 if int(_c or 0) > 0 and str(_u) in ("t1", "t2", "t3", "t4", "t5", "t6"):
                     _unit = str(_u)
                     break
-            if _unit is None:
-                _unit = "t1"
             _vid = int(_src.village_id)
+            if _unit is None:
+                from travian.modules import troop_gateway, troop_ledger
+                _chosen = troop_gateway.normalize({}, troop_ledger.village_supply(_vid), single=True)
+                _unit = next(iter(_chosen), None)
+            if _unit is None:
+                continue
             _plan = sync_plans.get(_vid)
             if _plan is None:
                 continue
@@ -5220,6 +5259,11 @@ def run_dead_farm_cycle(
                 _owner = _list_vid_by_id.get(int(_lid))
             if _owner is None or int(_owner) not in sync_plans:
                 continue
+            from travian.modules import troop_gateway as _rg, troop_ledger as _rl
+            _reopen_troops = _rg.normalize(_sl.get("troops") or {}, _rl.village_supply(int(_owner)), single=True)
+            if not _reopen_troops:
+                continue
+            _reopen_unit = next(iter(_reopen_troops))
             _plan = sync_plans[int(_owner)]
             _act = _AbsAct(
                 action="move",
@@ -5228,8 +5272,8 @@ def run_dead_farm_cycle(
                 y=_xy[1],
                 from_list=_lname,
                 to_list=probe_list_name,
-                unit="t1",
-                troops=2,
+                unit=_reopen_unit,
+                troops=sum(_reopen_troops.values()) if len(_reopen_troops) == 1 else 2,
                 active=True,
                 efficiency_ratio=None,
                 reason="reopen_demolished_waiting",
@@ -5313,11 +5357,18 @@ def run_dead_farm_cycle(
                 _lid = _probe_lid.get(int(_src.village_id))
                 if _lid is None:
                     continue
-                _unit = "t1"
+                _unit = None
                 for _u, _c in sorted((_src.roster_troops or _src.available_troops or {}).items(), key=lambda kv: -int(kv[1] or 0)):
                     if int(_c or 0) > 0 and str(_u) in ("t1", "t2", "t3", "t4", "t5", "t6"):
                         _unit = str(_u)
                         break
+                if _unit is None:
+                    from travian.modules import troop_gateway, troop_ledger
+                    _chosen = troop_gateway.normalize(
+                        {}, troop_ledger.village_supply(int(_src.village_id)), single=True)
+                    _unit = next(iter(_chosen), None)
+                if _unit is None:
+                    continue
                 ok = _add_slot_to_managed_list_ui(
                     page, _lid, _probe, x=_xy[0], y=_xy[1], unit=_unit, troops=2, active=True,
                 )
@@ -5339,12 +5390,18 @@ def run_dead_farm_cycle(
                 _from_name = _lid_name.get(_from_lid, "auto-dead-waiting")
                 _owner = _slw.get("village_id") or _lid_vid.get(_from_lid)
                 _to_lid = _probe_lid.get(int(_owner)) if _owner is not None else None
-                if _to_lid and _slw.get("slot_id") is not None:
+                from travian.modules import troop_gateway as _wg, troop_ledger as _wl
+                _move_troops = {}
+                if _to_lid and _owner is not None:
+                    _move_supply = _wl.village_supply(int(_owner))
+                    _move_troops = _wg.normalize(_slw.get("troops") or {}, _move_supply, _probe, single=True)
+                if _to_lid and _slw.get("slot_id") is not None and _move_troops:
+                    _move_unit = next(iter(_move_troops))
                     _del = _delete_slot_from_managed_list_ui(page, _from_lid, _slw["slot_id"], _from_name)
                     _add = False
                     if _del:
                         _add = _add_slot_to_managed_list_ui(
-                            page, _to_lid, _probe, x=36, y=78, unit="t1", troops=2, active=True,
+                            page, _to_lid, _probe, x=36, y=78, unit=_move_unit, troops=int(_move_troops[_move_unit]), active=True,
                         )
                     print(f"dead_farm: move 36|78 waiting -> {_probe} deleted={_del} added={_add}", flush=True)
         except Exception as _dir_exc:
@@ -5906,11 +5963,14 @@ def run_dead_farm_cycle(
             for _sl in (live_slots or []):
                 if _sl.get("list_id") is not None:
                     _rows_by_lid_cata.setdefault(int(_sl["list_id"]), []).append(_sl)
-            from travian.modules.troop_snapshot import non_oasis_tied_troops as _cata_non_oasis_tied
+            from travian.modules.troop_ledger import inflight as _cata_inflight
             from travian.modules.farm_rules import clear_demand as _cata_clear_demand, CLEAR_DEMAND_BUFFER as _CATA_BUF
 
             _cata_snap = (live or {}).get("troop_snapshot") if isinstance(live, dict) else None
-            _cata_non_oasis_comm = _cata_non_oasis_tied(live_farm_lists or [], live_slots or [])
+            _cata_non_oasis_comm = {
+                int(_vid): dict(_bags.get("non") or {})
+                for _vid, _bags in _cata_inflight().items()
+            }
             cata_village_supplies: list[VillageSupply] = []
             escort_reserves: dict[tuple[int, str], int] = {}
             escort_affordable_by_vid: dict[int, dict[str, int]] = {}

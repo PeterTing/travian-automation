@@ -38,7 +38,7 @@ class TestT61DisabledVillages(unittest.TestCase):
         import travian.store as store_mod
 
         now = 1_798_160_000.0
-        lists = [LISTS[0], LISTS[3]]
+        lists = [dict(LISTS[0], sort_index=0), dict(LISTS[3], sort_index=1)]
         rows = [
             {"list_id": 14, "slot_id": "1778", "x": -114, "y": 100, "active": True, "order": 1,
              "target_name": "", "troops": {"t5": 2}, "is_oasis": True},
@@ -81,6 +81,14 @@ class TestT61DisabledVillages(unittest.TestCase):
                 patch.object(dead_farm_map, "DEFAULT_DB_PATH", "/nonexistent/t61.sqlite3"):
             lane = farm_send.SendLane(clock=lambda: now)
             farm_send.send_round(_Page(), lane, notify=lambda t: None, clock=lambda: now, rng=_Rng())
+            # Start all would include every active row, so it must not be pressed.
+            self.assertEqual(sent, [])
+            for row in rows:
+                if row["list_id"] == 14:
+                    row["active"] = False
+            lists[0]["sort_index"] = 0
+            lists[1]["sort_index"] = 1
+            farm_send.send_round(_Page(), lane, notify=lambda t: None, clock=lambda: now + 60, rng=_Rng())
             self.assertEqual([s[0] for s in sent], ["483"])
             sent.clear()
             lane2 = farm_send.SendLane(clock=lambda: now)

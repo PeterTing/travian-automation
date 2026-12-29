@@ -332,7 +332,7 @@ class T83DeadFarmSingleAuthorityTests(unittest.TestCase):
         page = _FakePage()
         reloads = []
         with patch.object(fl, "_dismiss_context_menu", lambda p: None),              patch.object(fl, "_ensure_farm_list_expanded", lambda p, lid: True),              patch.object(fl, "open_farm_lists", lambda p, fresh=False: reloads.append(fresh)):
-            ok, why = flui.edit_slot_troops_ui(
+            ok, why = flui._edit_slot_troops_ui_raw(
                 page, 2238, 999, target_map={"t1": 25}, verify_dom=True
             )
         self.assertTrue(ok, why)

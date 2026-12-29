@@ -370,26 +370,30 @@ class SendRound(unittest.TestCase):
         saved = MEMORY["automations"]["farm_list"]["rules"]
         self.assertEqual(saved["row_sent"][rules.row_key(self.rows[0])], NOW)
         self.assertEqual(saved["row_target"][rules.row_key(self.rows[0])], NOW + 620)
-        self.assertEqual(wake, NOW + 60)
+        self.assertEqual(wake, NOW + 600)
+        self.calls.clear()
+        lane_module.send_round(self.page(), SendLane(clock=lambda: NOW), clock=lambda: NOW + 599, rng=FixedRng(0.5))
+        self.assertEqual(self.calls, [])
 
-    def test_held_rows_wait_and_the_rest_is_not_the_whole_list(self):
+    def test_deactivated_rows_are_not_sent_by_start_all(self):
+        self.rows[1]["active"] = False
         lane = SendLane(clock=lambda: NOW)
         lane.block([rules.row_key(self.rows[1])])
         lane_module.send_round(self.page(), lane, clock=lambda: NOW, rng=FixedRng(0.5))
-        self.assertIn(("1", ["s1-1"], False), self.calls)
+        self.assertEqual(self.calls, [("1", ["s1-1"], True), ("2", ["s2-1"], True)])
 
-    def test_a_refused_list_waits_before_the_next_try(self):
+    def test_failed_start_all_retries_on_the_same_clock(self):
         lane = SendLane(clock=lambda: NOW)
         lane_module.send_rows = lambda *a, **k: {"ok": False, "reason": "TimeoutError"}
         wake = lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
-        self.assertEqual(set(lane.backoff), {"1", "2"})
-        self.assertEqual(wake, NOW + 60)  # nothing else due: the usual one-minute look
+        self.assertEqual(lane.backoff, {})
+        self.assertEqual(wake, NOW + 60)
         tried = []
         lane_module.send_rows = lambda page, list_id, *a, **k: tried.append(list_id) or {"ok": False, "reason": "x"}
         lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW + 30, rng=FixedRng(0.0))
         self.assertEqual(tried, [])
         lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW + 91, rng=FixedRng(0.0))
-        self.assertEqual(sorted(tried), ["1", "2"])
+        self.assertEqual(sorted(str(x) for x in tried), ["1", "2"])
 
     def test_refused_rows_wait_alone_and_never_sink_their_list(self):
         lane = SendLane(clock=lambda: NOW)
@@ -401,17 +405,19 @@ class SendRound(unittest.TestCase):
             return {"ok": True, "raids_sent": len(slot_ids) - len(arrivals), "arrivals": arrivals}
 
         lane_module.send_rows = partly
-        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
+        wake = lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
         self.assertIn(refused, lane.row_retry)
-        self.assertEqual(lane.row_retry[refused], NOW + 5)
         saved = MEMORY["automations"]["farm_list"]["rules"]["row_sent"]
         self.assertNotIn(refused, saved)
-        # Soon after: the refused row is tried again on its own, well before 11 minutes.
+        self.assertEqual(saved[rules.row_key(self.rows[0])], NOW)
         self.calls = []
-        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW + 4, rng=FixedRng(0.0))
+        lane_module.send_rows = self.fake_send
+        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: wake - 1, rng=FixedRng(0.0))
         self.assertEqual(self.calls, [])
-        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW + 6, rng=FixedRng(0.0))
-        self.assertIn(("1", ["s1-2"]), self.calls)
+        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: wake, rng=FixedRng(0.0))
+        self.assertIn(("1", ["s1-1", "s1-2"], True), self.calls)
+        saved = MEMORY["automations"]["farm_list"]["rules"]["row_sent"]
+        self.assertEqual(saved[refused], wake)
 
     def test_a_whole_refusal_holds_only_those_rows(self):
         lane = SendLane(clock=lambda: NOW)
@@ -429,31 +435,27 @@ class SendRound(unittest.TestCase):
             raise TimeoutError("timed out")
 
         lane_module.send_rows = timeout
-        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
-        self.assertEqual(lane.backoff, {"1": NOW + 3, "2": NOW + 3})
+        wake = lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
+        self.assertEqual(wake, NOW + 60)
+        self.assertEqual(lane.backoff, {})
+        self.assertFalse(MEMORY["automations"]["farm_list"]["rules"].get("row_sent", {}).get(rules.row_key(self.rows[0])) == NOW)
+        lane_module.send_rows = self.fake_send
+        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: wake, rng=FixedRng(0.0))
+        self.assertEqual(len(self.calls), 2)
 
-    def test_whole_refusal_for_lack_of_troops_reports_each_row_once_in_one_message(self):
+    def test_refused_rows_stay_active_without_closing_or_false_dispatch(self):
         lane = SendLane(clock=lambda: NOW)
         lane_module.send_rows = lambda page, list_id, slot_ids, **k: (
             {"ok": False, "raids_sent": 0, "arrivals": [], "reason": "村莊裡沒有足夠的軍隊。"} if str(list_id) == "1"
             else {"ok": True, "raids_sent": 1, "arrivals": []})
-        messages = []
-        lane_module.send_round(self.page(), lane, notify=messages.append, clock=lambda: NOW, rng=FixedRng(0.0))
-        self.assertEqual(len(messages), 1)
-        lines = [line for line in messages[0].splitlines() if "兵不夠，這列被跳過" in line]
-        self.assertEqual(len(lines), 2)  # both rows of list 1, listed in the one message
-        self.assertIn("(1|0)", messages[0])
-        self.assertIn("(2|0)", messages[0])
-        # Within 30 minutes the same rows are not reported again.
-        lane.row_retry = {}
-        again = []
-        lane_module.send_round(self.page(), lane, notify=again.append, clock=lambda: NOW + 120, rng=FixedRng(0.0))
-        self.assertEqual(again, [])
-        # After the cooldown they are reported again.
-        lane.row_retry = {}
-        later = []
-        lane_module.send_round(self.page(), lane, notify=later.append, clock=lambda: NOW + 1801, rng=FixedRng(0.0))
-        self.assertEqual(sum("兵不夠，這列被跳過" in line for line in later[0].splitlines()), 2)
+        from unittest.mock import patch
+        with patch.object(farm, "deactivate_slot") as close:
+            lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
+        close.assert_not_called()
+        saved = MEMORY["automations"]["farm_list"]["rules"]["row_sent"]
+        self.assertNotEqual(saved.get(rules.row_key(self.rows[0])), NOW)
+        self.assertNotEqual(saved.get(rules.row_key(self.rows[1])), NOW)
+        self.assertEqual(saved.get(rules.row_key(self.rows[2])), NOW)
 
     def test_late_rows_are_reported(self):
         lane = SendLane(clock=lambda: NOW)
@@ -462,26 +464,28 @@ class SendRound(unittest.TestCase):
         lane_module.send_rows = lambda *a, **k: {"ok": False, "reason": "timeout"}
         texts = []
         lane_module.send_round(self.page(), lane, notify=texts.append, clock=lambda: NOW, rng=FixedRng(0.5))
-        self.assertTrue(texts and "超過 11 分鐘未發" in texts[0] and "送出失敗" in texts[0])
+        self.assertTrue(texts and "11 分 40 秒未發" in texts[0], texts)
 
 
 
 class RefusedAndTimeout(SendRound):
     def test_refused_oasis_rows_are_handed_to_the_troop_plan(self):
         lane = SendLane(clock=lambda: NOW)
+        farm.list_farm_lists = lambda page: [
+            {"id": 1, "name": "oasis-1", "village_id": 500, "sort_index": 0},
+            {"id": 2, "name": "oasis-2", "village_id": 500, "sort_index": 1},
+        ]
 
         def partly(page, list_id, slot_ids, **kwargs):
             arrivals = [{"slot_id": "s1-2", "failed": True}] if "s1-2" in slot_ids else []
             return {"ok": True, "raids_sent": len(slot_ids) - len(arrivals), "arrivals": arrivals}
 
         lane_module.send_rows = partly
-        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
+        wake = lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
         saved = MEMORY["automations"]["farm_list"]["rules"]
-        marks = saved.get("refused_rows") or {}
-        self.assertIn("list:1", marks)
-        self.assertTrue(marks["list:1"].get("partial"))
-        self.assertEqual(marks["list:1"].get("need"), {"t4": 1})
-        self.assertNotIn(rules.row_key(self.rows[1]), marks)
+        self.assertEqual(saved["start_all_refused"]["500"]["units"], ["t4"])
+        self.assertEqual(wake, NOW + 300)
+        self.assertFalse(saved.get("refused_rows"))
 
     def test_refused_rows_of_a_non_oasis_list_are_not_handed_to_the_plan(self):
         for item in self.rows:
@@ -499,25 +503,28 @@ class RefusedAndTimeout(SendRound):
         self.assertNotIn(rules.row_key(self.rows[1]), saved.get("refused_rows") or {})
 
     def test_a_timeout_plus_its_retry_still_fits_before_11_minutes(self):
+        from travian import schedule
         seen = []
 
         def timeout(page, list_id, slot_ids, *, allow_whole_list=False, timeout_ms=20_000):
-            seen.append(timeout_ms)
+            seen.append(list_id)
             raise TimeoutError("timed out")
 
         lane = SendLane(clock=lambda: NOW)
         lane_module.send_rows = timeout
-        lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(1.0))
-        self.assertTrue(seen and all(ms == lane_module.SEND_REQUEST_TIMEOUT_MS for ms in seen))
-        worst = rules.SEND_HARD_SECONDS + lane_module.SEND_REQUEST_TIMEOUT_MS / 1000 + lane_module.TIMEOUT_RETRY_SECONDS[1]
-        self.assertLess(worst, rules.ROW_LIMIT_SECONDS)
-        # A refused row tried again soon also stays inside 11 minutes.
-        self.assertLess(rules.SEND_HARD_SECONDS + lane_module.ROW_REFUSED_RETRY_SECONDS[1], rules.ROW_LIMIT_SECONDS + 20)
+        wake = lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(1.0))
+        self.assertTrue(seen)
+        self.assertEqual(wake, NOW + schedule.START_ALL_RETRY_SECONDS)
+        self.assertLess(schedule.START_ALL_RETRY_SECONDS, schedule.START_ALL_SHORT_INTERVAL_SECONDS)
 
 
 class WholeRefusalAndStartup(SendRound):
     def test_a_whole_refusal_records_the_shortfall_not_every_row(self):
         lane = SendLane(clock=lambda: NOW)
+        farm.list_farm_lists = lambda page: [
+            {"id": 1, "name": "oasis-1", "village_id": 500, "sort_index": 0},
+            {"id": 2, "name": "oasis-2", "village_id": 500, "sort_index": 1},
+        ]
 
         def refuse(page, list_id, slot_ids, **kwargs):
             if str(list_id) == "1":
@@ -526,10 +533,9 @@ class WholeRefusalAndStartup(SendRound):
 
         lane_module.send_rows = refuse
         lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
-        marks = MEMORY["automations"]["farm_list"]["rules"].get("refused_rows") or {}
-        self.assertIn("list:1", marks)
-        self.assertIsInstance(marks["list:1"].get("need"), dict)
-        self.assertFalse(any(rules.row_key(item) in marks for item in self.rows))
+        saved = MEMORY["automations"]["farm_list"]["rules"]
+        self.assertEqual(saved["start_all_refused"]["500"]["units"], ["t4"])
+        self.assertFalse(saved.get("refused_rows"))
 
     def test_the_send_lane_waits_only_for_the_plans(self):
         import threading

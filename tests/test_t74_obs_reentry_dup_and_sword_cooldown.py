@@ -173,7 +173,8 @@ class T74ObservationReentryDupAndSwordCooldownTests(unittest.TestCase):
              patch("travian.modules.patrol._set_input"), \
              patch("travian.modules.farm_disposition._read_lists", return_value=always_active), \
              patch("travian.modules.farm_list.deactivate_slot", side_effect=lambda *a: (deact_calls.append(a), False)[1]):
-            ok = fd._add_row(_Page(), 708, -80, 73, {"t5": 2})
+            import inspect
+            ok = inspect.unwrap(fd._add_row)(_Page(), 708, -80, 73, {"t5": 2})
         self.assertFalse(ok)
         self.assertEqual(len(deact_calls), 2)
 

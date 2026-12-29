@@ -153,7 +153,7 @@ class EgyptianReuseAndStaleFollowTests(RoundCase):
         }
         module.start_due_farm_lists(FakePage(), last_sent={}, patrol=self.patrol, rules=state, now=now, startup=False, lane=self.lane)
         self.assertEqual(self.calls["open"], [self.slots[1]["slot_id"]])
-        self.assertEqual(self.calls["single"], [(2, [self.slots[1]["slot_id"]], False)])
+        self.assertEqual(self.calls["single"], [])
         self.assertEqual(self.saved_state["follow_after"], {})
 
 
@@ -291,7 +291,7 @@ class SendDueFollowChecksOasisTests(RoundCase):
         state = self._ready_state()
         module.start_due_farm_lists(self._goto_page(), last_sent={}, patrol=self.patrol, rules=state, now=time.time(), startup=False, lane=self.lane)
         self.assertEqual(self.calls["open"], [self.slots[1]["slot_id"]])
-        self.assertEqual(self.calls["single"], [(2, [self.slots[1]["slot_id"]], False)])
+        self.assertEqual(self.calls["single"], [])
         self.assertEqual(self.saved_state["follow_after"], {})
 
     def test_occupied_oasis_aborts_followup_and_marks_ownership(self):
@@ -355,7 +355,7 @@ class PreSendFragileOasisGuardTests(unittest.TestCase):
         return self.deactivate_result
 
     def _mark_send(self, lid, sids, kw):
-        self.sent_calls.append((lid, list(sids), bool(kw.get("allow_whole_list"))))
+        self.sent_calls.append((str(lid), list(sids), bool(kw.get("allow_whole_list"))))
         return {"ok": True, "raids_sent": len(sids), "arrivals": []}
 
     def _mark_read(self, x, y):

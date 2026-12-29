@@ -172,101 +172,8 @@ def _select_only(page, list_id: int, wanted: list[str]) -> dict:
 
 
 def send_rows(page, list_id, slot_ids, *, allow_whole_list: bool = False, timeout_ms: int = 20_000) -> dict:
-    """Send only these rows of one list.
-
-    Ticks exactly these rows, presses the list's start button and lets the request
-    out only when it names this list and these rows (or the whole list, when
-    allow_whole_list says that is the same thing). The ticks are put back after.
-    """
-    from travian.modules import farm_list as farm
-
-    global _SHAPE_LOGGED
-    wanted = sorted({str(item) for item in slot_ids})
-    if not wanted:
-        return {"ok": False, "reason": "no rows"}
-    if not farm._ensure_farm_list_expanded(page, int(list_id)):
-        return {"ok": False, "reason": "list not expanded"}
-    picked = _select_only(page, int(list_id), wanted)
-    try:
-        if picked.get("missing"):
-            return {"ok": False, "reason": f"row missing {picked['missing'][:3]}"}
-        if sorted(picked.get("checked") or []) != wanted:
-            return {"ok": False, "reason": "row ticks did not take"}
-        button = farm._farm_list_wrapper(page, int(list_id)).locator(".farmListHeader button.startFarmList")
-        if button.count() == 0:
-            return {"ok": False, "reason": "start button missing"}
-        try:
-            def _btn_disabled() -> bool:
-                return bool(
-                    farm._is_disabled(button.first)
-                    or (hasattr(button.first, "is_disabled") and button.first.is_disabled())
-                )
-
-            if _btn_disabled():
-                for _ in range(12):
-                    if hasattr(page, "wait_for_timeout"):
-                        page.wait_for_timeout(150)
-                    if not _btn_disabled():
-                        break
-            if _btn_disabled():
-                return {"ok": False, "reason": "start button disabled"}
-        except Exception:
-            pass
-        verdict: dict = {}
-
-        def guard(route, request) -> None:
-            try:
-                body = request.post_data_json
-            except Exception:
-                body = None
-            result = check_send_body(body, list_id, wanted, allow_whole_list=allow_whole_list)
-            result["shape"] = body_shape(body)
-            verdict.update(result)
-            if result["ok"]:
-                route.continue_()
-            else:
-                route.abort()
-
-        page.route(SEND_API, guard)
-        try:
-            try:
-                button.first.scroll_into_view_if_needed(timeout=2_000)
-            except Exception:
-                pass
-            click_timeout_ms = min(1_500, max(500, int(timeout_ms) // 3))
-            with page.expect_request(SEND_API, timeout=timeout_ms) as asked:
-                try:
-                    button.first.click(timeout=click_timeout_ms, force=True)
-                except Exception:
-                    button.first.evaluate("node => node.click()")
-            request = asked.value
-            for _ in range(30):
-                if verdict:
-                    break
-                page.wait_for_timeout(100)
-            if not _SHAPE_LOGGED:
-                _SHAPE_LOGGED = True
-                print(f"farm send body {verdict.get('shape')} verdict={verdict.get('ok')} why={verdict.get('why')}", flush=True)
-            if not verdict.get("ok"):
-                return {"ok": False, "reason": f"guard: {verdict.get('why') or 'no verdict'}", "whole": bool(verdict.get("whole"))}
-            response = request.response()
-            if response is None:
-                return {"ok": False, "reason": "no response"}
-            sent = farm._raids_from_send(response.json())
-        finally:
-            try:
-                page.unroute(SEND_API, guard)
-            except Exception:
-                pass
-        sent["ok"] = sent.get("raids_sent", 0) > 0
-        sent["rows"] = wanted
-        sent["whole"] = bool(verdict.get("whole"))
-        return sent
-    finally:
-        try:
-            _select_only(page, int(list_id), list(picked.get("before") or []))
-        except Exception:
-            pass
+    """Retired: routine farm-list sends use only the scheduled Start all."""
+    return {"ok": False, "reason": "per-list sending retired; use Start all"}
 
 
 def arrivals_by_key(rows: list, arrivals: list) -> tuple[dict, set]:
@@ -595,50 +502,6 @@ def _earliest_oasis_due(
 
 
 
-def start_all_rhythm_allows(
-    lists: dict,
-    rows_by_list: dict,
-    state: dict,
-    now: float,
-    last_press_at: float | None,
-) -> tuple[bool, str]:
-    """Press Start all when the oasis cycle is due, or when enough rows are home.
-
-    Do not use the old minimum-age veto that skipped Start all forever.
-    A press about every 70 seconds re-asks rows whose troops are still out,
-    and the game answers 村莊裡沒有足夠的軍隊.
-    """
-    cycle = 9 * 60
-    if last_press_at is None:
-        return True, "first_press"
-    since = now - float(last_press_at)
-    if since >= cycle:
-        return True, f"oasis_cycle_due:{int(since)}s"
-    active = 0
-    idle = 0
-    oasis_due = 0
-    row_sent = state.get("row_sent") or {}
-    for lid, rows in (rows_by_list or {}).items():
-        kind = classify_list(rows_by_list.get(str(lid), []) or [])[0]
-        for slot in rows or ():
-            if not slot.get("active"):
-                continue
-            active += 1
-            running = int(slot.get("runningAttacks") or slot.get("running") or 0)
-            if slot.get("isRunning"):
-                running = max(running, 1)
-            if running <= 0:
-                idle += 1
-            if kind == "oasis":
-                sent = row_sent.get(row_key(slot))
-                if sent is None or now - float(sent) >= cycle:
-                    oasis_due += 1
-    need_idle = max(10, int(active * 0.15))
-    if idle >= need_idle:
-        return True, f"troops_home:{idle}/{active}"
-    return False, f"rhythm_wait since={int(since)}s idle={idle}/{active} oasis_due={oasis_due}"
-
-
 def can_use_start_all(
     lists: dict[str, dict],
     all_slots: list[dict],
@@ -712,8 +575,59 @@ def can_use_start_all(
     return True, "ok"
 
 
+def _dispatch_entries(fl: dict, rows: list, done: set, sent_at: float, arrivals: dict,
+                      state: dict, auto: dict) -> list[dict]:
+    from travian.modules import farm_list as farm
+    from travian.modules.farm_rules import round_trip_seconds, speed_inputs, unix_time
+
+    vid = fl.get("village_id")
+    if vid is None:
+        return []
+    patrol = ((auto.get("patrol") or {}).get("villages") or {})
+    tribe = (patrol.get(str(vid)) or {}).get("tribe")
+    if not tribe:
+        try:
+            from travian.modules.troop_ledger import village_supply
+            tribe = (village_supply(int(vid)) or {}).get("tribe")
+        except Exception:
+            tribe = None
+    art, ts = speed_inputs(state, str(vid), sent_at)
+    kind = "oasis" if _list_kind_for_priority(fl, rows) == "oasis" else "non"
+    out = []
+    for sl in rows:
+        key = row_key(sl)
+        if key not in done:
+            continue
+        troops = {str(u): int(n) for u, n in (sl.get("troops") or {}).items() if int(n or 0) > 0}
+        trip = round_trip_seconds(sl.get("distance"), tribe, troops, farm._world_speed(), art, ts)
+        arrival = unix_time(arrivals.get(key)) if arrivals.get(key) is not None else None
+        if arrival is not None and arrival > sent_at:
+            trip = 2 * (arrival - sent_at)
+        out.append({
+            "village_id": int(vid), "list_id": int(fl["id"]), "slot_id": sl.get("slot_id"),
+            "row_key": key, "kind": kind, "troops": troops, "sent_at": sent_at,
+            "return_at": sent_at + (float(trip) if trip else 3600.0),
+        })
+    return out
+
+
 def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=random) -> float:
     """One pass of the send lane. Returns when it must wake next (unix time)."""
+    from travian import schedule
+    acquired = schedule._START_ALL_LOCK.acquire(blocking=False)
+    if not acquired:
+        return clock() + 10
+    try:
+        due, nxt = schedule.start_all_due(clock())
+        if not due:
+            return nxt
+        return _send_round_due(page, lane, notify=notify, clock=clock, rng=rng)
+    finally:
+        schedule._START_ALL_LOCK.release()
+
+
+def _send_round_due(page, lane: SendLane, *, notify=print, clock=time.time, rng=random) -> float:
+    from travian import schedule
     from travian.modules import farm_list as farm
     from travian.modules.patrol import red_sword_slots
     from travian.store import load
@@ -806,54 +720,14 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     lane.row_retry = {key: until for key, until in lane.row_retry.items() if until > now}
     lane.low_troop_villages = {vid: until for vid, until in getattr(lane, "low_troop_villages", {}).items() if until > now}
 
-    def sendable_rows() -> dict:
-        return {
-            key: [slot for slot in rows if row_key(slot) not in lane.row_retry]
-            for key, rows in rows_by_list.items()
-            if key not in lane.backoff
-        }
-
-    sendable = sendable_rows()
-    raw_due = schedule_sends(sendable, state, clock(), blocked=send_blocked)
-    due_batches = prioritize_send_batches(
-        raw_due,
-        lists,
-        rows_by_list,
-        state,
-        clock(),
-        blocked=send_blocked,
-        backoff=lane.backoff,
-        row_retry=lane.row_retry,
-    )
-    # Track non-oasis rows intentionally held back for oasis protection (deferred by
-    # guarded/due oasis or filtered out by oasis surplus reserve) so they don't spam
-    # repetitive 11-minute overdue Telegram alerts.
-    kept_keys = {row_key(sl) for b in due_batches for sl in b["slots"]}
-    surplus_held_keys: set[str] = set()
-    for b in raw_due:
-        b_lid = str(b["list_id"])
-        b_fl = lists.get(b_lid) or {"id": b_lid}
-        if _list_kind_for_priority(b_fl, rows_by_list.get(b_lid, [])) != "oasis":
-            for sl in b["slots"]:
-                k = row_key(sl)
-                if k not in kept_keys:
-                    surplus_held_keys.add(k)
-    surplus_home: dict[int, dict] = {}
-    surplus_tribe: dict[int, int | None] = {}
-    patrol_villages = ((auto.get("patrol") or {}).get("villages") or {})
-    cfg_world_speed = float(((load().get("params") or {}).get("dead_farm") or {}).get("world_speed") or 1.0)
-    kept_list_ids = {str(b["list_id"]) for b in due_batches}
-    deferred_lists = [
-        f"{(lists.get(str(b['list_id'])) or {}).get('name') or b['list_id']}#{b['list_id']}"
-        for b in raw_due
-        if str(b["list_id"]) not in kept_list_ids
+    # The clock, not individual row timers, decides when Start all runs.
+    due_batches = [
+        {"list_id": lid, "slots": [sl for sl in rows if sl.get("active")]}
+        for lid, rows in rows_by_list.items()
+        if any(sl.get("active") for sl in rows)
     ]
-    if deferred_lists:
-        print(f"send deferred lists={deferred_lists} (same-village oasis due/backoff)", flush=True)
-    preempt_wake: float | None = None
-    # Fast Start-All path: when all safety invariants hold (oasis lists ordered first per village,
-    # 0 active slots on disabled/holding lists, 0 blocked active rows, all active rows >= 10m since
-    # last send), click Travian's native button.startAllFarmLists once instead of slow per-list clicks.
+    surplus_held_keys: set[str] = set()
+    surplus_home: dict[int, dict] = {}
     _has_start_all_btn = False
     if due_batches and hasattr(page, "on") and hasattr(page, "locator"):
         try:
@@ -900,337 +774,158 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
             disabled_lids=disabled_lids,
         )
         if _sa_ok:
-            _rhythm_ok, _rhythm_why = start_all_rhythm_allows(
-                lists,
-                rows_by_list,
-                state,
-                clock(),
-                getattr(lane, "last_start_all_at", None),
-            )
-            if not _rhythm_ok:
-                _sa_ok = False
-                _sa_why = _rhythm_why
-        if _sa_ok:
+            _pressed_at = clock()
+            # Persist before clicking so a restart during the click cannot immediately press again.
+            schedule.schedule_start_all(_pressed_at, success=False)
             lane.begin_send()
             try:
-                _sa_res = click_start_all_farm_lists_ui(page)
-            finally:
-                lane.end_send()
-            _sa_at = clock()
-            _sa_per = _sa_res.get("per_list") or {}
-            if _sa_res.get("ok") and _sa_per:
-                _sa_refused_total = 0
-                for _slid, _slres in _sa_per.items():
-                    _srows = [s for s in (rows_by_list.get(str(_slid)) or []) if s.get("active")]
-                    if not _srows:
-                        continue
-                    _sfl = lists.get(str(_slid)) or {"id": _slid}
-                    if not isinstance(_slres, dict):
-                        continue
-                    _arr = _slres.get("arrivals")
-                    _stimes, _sref = arrivals_by_key(_srows, _arr)
-                    _sdone = [row_key(s) for s in _srows if row_key(s) not in _sref]
-                    _sa_refused_total += len(_sref)
-                    for _rk in _sref:
-                        lane.row_retry[_rk] = _sa_at + rng.uniform(*ROW_REFUSED_RETRY_SECONDS)
-                    # Start all refusals are usually troops still out, not a lasting shortage.
-                    # Do not record them as refused_rows: that made startup close oasis tails.
-                    record_sent(state, _sdone, _sa_at, rng)
-                    stamp_grace_sends(state, _sdone, _sa_at, _stimes)
-                    stamped.update(_sdone)
-                    _svid = _sfl.get("village_id")
-                    if _svid is not None:
-                        lane.surplus_cache.pop(int(_svid), None)
-                        surplus_home.pop(int(_svid), None)
-                save_send_state(state, notes, stamped, refused_saved)
-                refused_saved = False
-                _why_counts: dict[str, int] = {}
-                for _slres in _sa_per.values():
-                    for _part in (_slres or {}).get("error_samples") or []:
-                        _part = str(_part).strip()
-                        if _part:
-                            _why_counts[_part] = _why_counts.get(_part, 0) + 1
-                _why_txt = ", ".join(f"{k}={v}" for k, v in sorted(_why_counts.items(), key=lambda kv: -kv[1])[:6]) or "none"
-                _ref_bits = []
-                for _slid, _slres in _sa_per.items():
-                    if not isinstance(_slres, dict):
-                        continue
-                    _srows = [s for s in (rows_by_list.get(str(_slid)) or []) if s.get("active")]
-                    _stimes, _sref = arrivals_by_key(_srows, _slres.get("arrivals"))
-                    _sfl = lists.get(str(_slid)) or {}
-                    _svid = _sfl.get("village_id")
-                    _home = None
-                    if _svid is not None:
-                        _cached = lane.surplus_cache.get(int(_svid))
-                        if _cached is not None and len(_cached) > 1:
-                            _home = _cached[1]
-                    for _sl in _srows:
-                        if row_key(_sl) not in _sref:
+                try:
+                    _sa_res = click_start_all_farm_lists_ui(page)
+                except Exception as error:
+                    _sa_res = {"ok": False, "reason": f"click_error:{type(error).__name__}", "per_list": {}}
+                _sa_at = clock()
+                sent_dispatches = []
+                _sa_per = _sa_res.get("per_list") or {}
+                if _sa_per:
+                    _sa_refused_total = 0
+                    _unconfirmed = 0
+                    _oasis_idle_refused = 0
+                    _refused_units: dict[str, dict] = {}
+                    for _slid, _slres in _sa_per.items():
+                        _srows = [s for s in (rows_by_list.get(str(_slid)) or []) if s.get("active")]
+                        if not _srows:
                             continue
-                        _running = int(_sl.get("runningAttacks") or _sl.get("running") or 0)
-                        if _sl.get("isRunning"):
-                            _running = max(_running, 1)
-                        _ref_bits.append(
-                            f"{_sl.get('x')}|{_sl.get('y')} list={_slid} transit={1 if _running else 0} home={_home or {}}"
+                        _sfl = lists.get(str(_slid)) or {"id": _slid}
+                        if not isinstance(_slres, dict):
+                            continue
+                        _arr = _slres.get("arrivals")
+                        _stimes, _sref = arrivals_by_key(_srows, _arr)
+                        # Only rows the game confirmed are actual dispatches. A missing row was not sent.
+                        if isinstance(_arr, dict):
+                            _sdone = [
+                                row_key(s) for s in _srows
+                                if str(s.get("slot_id")) in _arr and row_key(s) not in _sref
+                            ]
+                        else:
+                            _reported = set()
+                            for _item in _arr or []:
+                                if isinstance(_item, dict) and not _item.get("failed"):
+                                    for s in _srows:
+                                        if (_item.get("slot_id") is not None and str(_item.get("slot_id")) == str(s.get("slot_id"))) or (
+                                            _item.get("slot_id") is None and _item.get("x") == s.get("x") and _item.get("y") == s.get("y")
+                                        ):
+                                            _reported.add(row_key(s))
+                            _sdone = [row_key(s) for s in _srows if row_key(s) in _reported and row_key(s) not in _sref]
+                        _unconfirmed += len(_srows) - len(_sdone) - len(_sref)
+                        sent_dispatches.extend(
+                            _dispatch_entries(_sfl, _srows, set(_sdone), _sa_at, _stimes, state, auto)
                         )
+                        _sa_refused_total += len(_sref)
+                        _detail_done = ",".join(f"{s.get('x')}|{s.get('y')}" for s in _srows if row_key(s) in set(_sdone))
+                        _detail_miss = ",".join(f"{s.get('x')}|{s.get('y')}" for s in _srows if row_key(s) not in set(_sdone))
+                        print(
+                            f"send start_all detail list={_slid} sent={len(_sdone)}/{len(_srows)} "
+                            f"sent_rows={_detail_done} unsent_rows={_detail_miss}",
+                            flush=True,
+                        )
+                        if _list_kind_for_priority(_sfl, _srows) == "oasis":
+                            for _sl in _srows:
+                                if row_key(_sl) in set(_sdone):
+                                    continue
+                                _run = int(_sl.get("runningAttacks") or _sl.get("running") or 0)
+                                if _run <= 0:
+                                    _oasis_idle_refused += 1
+                                if _sfl.get("village_id") is not None:
+                                    _bag = _refused_units.setdefault(str(_sfl["village_id"]), {"at": _sa_at, "units": []})
+                                    for _u, _n in (_sl.get("troops") or {}).items():
+                                        if int(_n or 0) > 0 and str(_u) not in _bag["units"]:
+                                            _bag["units"].append(str(_u))
+                        for _rk in _sref:
+                            lane.row_retry[_rk] = _sa_at + rng.uniform(*ROW_REFUSED_RETRY_SECONDS)
+                        # Start all refusals are usually troops still out, not a lasting shortage.
+                        # Do not record them as refused_rows: that made startup close oasis tails.
+                        record_sent(state, _sdone, _sa_at, rng)
+                        stamp_grace_sends(state, _sdone, _sa_at, _stimes)
+                        stamped.update(_sdone)
+                        _svid = _sfl.get("village_id")
+                        if _svid is not None:
+                            lane.surplus_cache.pop(int(_svid), None)
+                            surplus_home.pop(int(_svid), None)
+                    try:
+                        from travian.store import update as _update_refused
+
+                        def _save_refused(data):
+                            data["automations"]["farm_list"].setdefault("rules", {})["start_all_refused"] = _refused_units
+
+                        _update_refused(_save_refused)
+                    except Exception as error:
+                        print(f"send refused ledger failed: {type(error).__name__}: {error}", flush=True)
+                    try:
+                        from travian.modules.troop_ledger import record_dispatches
+                        record_dispatches(sent_dispatches, _sa_at)
+                    except Exception as error:
+                        print(f"send dispatch ledger failed: {type(error).__name__}: {error}", flush=True)
+                    save_send_state(state, notes, stamped, refused_saved)
+                    refused_saved = False
+                    _why_counts: dict[str, int] = {}
+                    for _slres in _sa_per.values():
+                        for _part in (_slres or {}).get("error_samples") or []:
+                            _part = str(_part).strip()
+                            if _part:
+                                _why_counts[_part] = _why_counts.get(_part, 0) + 1
+                    _why_txt = ", ".join(f"{k}={v}" for k, v in sorted(_why_counts.items(), key=lambda kv: -kv[1])[:6]) or "none"
+                    _ref_bits = []
+                    for _slid, _slres in _sa_per.items():
+                        if not isinstance(_slres, dict):
+                            continue
+                        _srows = [s for s in (rows_by_list.get(str(_slid)) or []) if s.get("active")]
+                        _stimes, _sref = arrivals_by_key(_srows, _slres.get("arrivals"))
+                        _sfl = lists.get(str(_slid)) or {}
+                        _svid = _sfl.get("village_id")
+                        _home = None
+                        if _svid is not None:
+                            _cached = lane.surplus_cache.get(int(_svid))
+                            if _cached is not None and len(_cached) > 1:
+                                _home = _cached[1]
+                        for _sl in _srows:
+                            if row_key(_sl) not in _sref:
+                                continue
+                            _running = int(_sl.get("runningAttacks") or _sl.get("running") or 0)
+                            if _sl.get("isRunning"):
+                                _running = max(_running, 1)
+                            _ref_bits.append(
+                                f"{_sl.get('x')}|{_sl.get('y')} list={_slid} transit={1 if _running else 0} home={_home or {}}"
+                            )
+                            if len(_ref_bits) >= 12:
+                                break
                         if len(_ref_bits) >= 12:
                             break
-                    if len(_ref_bits) >= 12:
-                        break
-                if _ref_bits:
-                    print("send start_all refused rows " + "; ".join(_ref_bits), flush=True)
-                print(
-                    f"send start_all lists={_sa_res.get('lists_sent', len(_sa_per))} "
-                    f"raids={_sa_res.get('total_raids', 0)} refused={_sa_refused_total} "
-                    f"elapsed={_sa_res.get('elapsed_s', 0)}s reasons={_why_txt}",
-                    flush=True,
-                )
-                lane.last_start_all_at = _sa_at
-                due_batches = []
-            else:
-                print(
-                    f"send start_all failed ({_sa_res.get('reason')}); fallback per-list",
-                    flush=True,
-                )
-        else:
-            print(f"send start_all skipped ({_sa_why}); fallback per-list", flush=True)
-    for idx, batch in enumerate(due_batches):
-        list_id = batch["list_id"]
-        farm_list = lists.get(list_id) or {"id": list_id}
-        name = farm_list.get("name") or list_id
-        rows = batch["slots"]
-        batch_kind = _list_kind_for_priority(farm_list, rows_by_list.get(list_id, []))
-        if batch_kind != "oasis":
-            check_now = clock()
-            next_oasis = _earliest_oasis_due(
-                lists,
-                rows_by_list,
-                state,
-                check_now,
-                blocked=send_blocked,
-                backoff=lane.backoff,
-                row_retry=lane.row_retry,
-            )
-            _starved = False
-            try:
-                _dl = float(batch.get("deadline") or check_now)
-                _starved = (check_now - _dl) >= 20 * 60
-            except (TypeError, ValueError):
-                _starved = False
-            # Preempt only for an oasis that is actually about to send. An oasis
-            # already overdue but not sent this round is waiting/backoff, and must
-            # not block non-oasis lists. A non-oasis list overdue by 20+ minutes
-            # is starved and gets this turn after oasis priority has already run.
-            if (
-                next_oasis is not None
-                and next_oasis >= check_now - 1.0
-                and check_now >= next_oasis - OASIS_PREEMPT_LEAD_SECONDS
-                and not _starved
-            ):
-                preempt_wake = next_oasis
-                print(
-                    f"send preempted before {name} list={list_id} kind={batch_kind} "
-                    f"oasis_due_in={next_oasis - check_now:.1f}s remaining={len(due_batches) - idx}",
-                    flush=True,
-                )
-                break
-        if batch.get("surplus_village") is None and batch_kind != "oasis":
-            _bvid = farm_list.get("village_id")
-            if _bvid is not None and int(_bvid) in lane.low_troop_villages:
-                batch = dict(batch, surplus_village=int(_bvid))
-        if batch.get("surplus_village") is not None:
-            svid = int(batch["surplus_village"])
-            if svid not in surplus_home:
-                cached = lane.surplus_cache.get(svid)
-                if cached is not None and (clock() - cached[0]) < SURPLUS_HOME_CACHE_SECONDS:
-                    surplus_home[svid] = dict(cached[1])
-                    surplus_tribe[svid] = cached[2]
-                else:
-                    try:
-                        from travian.modules.patrol import _home_troops, learn_village
-                        lane.yield_to_send() if hasattr(lane, "yield_to_send") else None
-                        learned = learn_village(page, svid) or {}
-                        surplus_home[svid] = (_home_troops(page) or {}) if learned.get("player") else {}
-                        surplus_tribe[svid] = learned.get("tribe")
-                        lane.surplus_cache[svid] = (clock(), dict(surplus_home[svid]), surplus_tribe[svid])
-                    except Exception as error:
-                        surplus_home[svid] = {}
-                        surplus_tribe[svid] = None
-                        print(f"send {name} surplus read failed {type(error).__name__}", flush=True)
-                    farm.open_farm_lists(page, fresh=True)
-            oasis_rows = [
-                slot
-                for lid, fl in lists.items()
-                if fl.get("village_id") is not None and int(fl["village_id"]) == svid
-                and _list_kind_for_priority(fl, rows_by_list.get(lid, [])) == "oasis"
-                for slot in rows_by_list.get(lid, [])
-            ]
-            from travian.modules.farm_rules import speed_inputs as _speed_inputs
-            v_total = (state.get("plan_total") or {}).get(str(svid))
-            v_tribe = surplus_tribe.get(svid)
-            if v_tribe is None:
-                v_tribe = (patrol_villages.get(str(svid)) or {}).get("tribe")
-            v_art, v_ts = _speed_inputs(state, str(svid), now)
-            v_pending = int((state.get("open_pending") or {}).get(str(svid)) or 0)
-            # Ordinary manual lists only yield to the next oasis batch (home minus burst).
-            # The steady-demand cap on total owned can be 0 permanently on villages whose
-            # oasis steady need exceeds owned t5/t6 (live 09-3C fat rows=0/1 since 12-20).
-            reserve_steady = _list_kind_for_priority(farm_list, rows_by_list.get(list_id, [])) != "normal"
-            fit = surplus_rows_for_auto_dead(
-                rows,
-                surplus_home[svid],
-                oasis_rows,
-                tribe=v_tribe,
-                total_owned=v_total,
-                world_speed=cfg_world_speed,
-                artifact=v_art,
-                ts_level=v_ts,
-                open_pending=v_pending,
-                reserve_steady=reserve_steady,
-            )
-            if len(fit) < len(rows):
-                fit_keys = {row_key(sl) for sl in fit}
-                for sl in rows:
-                    k = row_key(sl)
-                    if k not in fit_keys:
-                        surplus_held_keys.add(k)
-                print(
-                    f"send {name} surplus village={svid} rows={len(fit)}/{len(rows)} home={surplus_home[svid]}",
-                    flush=True,
-                )
-            if len(fit) < len(rows) and _list_kind_for_priority(
-                farm_list, rows_by_list.get(list_id, [])
-            ) != "oasis":
-                # Rows held by the surplus reserve stay due; pause this non-oasis list so it is
-                # re-checked every few minutes instead of every round.
-                lane.backoff[str(list_id)] = clock() + rng.uniform(*SURPLUS_HOLD_BACKOFF_SECONDS)
-            if not fit:
-                continue
-            rows = fit
-            batch = dict(batch, slots=fit)
-        # Fragile oasis guards now run on the check-lane planner; send lane never toggles rows.
-            send_blocked |= hold_extra
-            if not rows:
-                continue
-            batch = dict(batch, slots=rows)
-        # The whole list is only the same thing when every open row is in this batch, held rows included.
-        every_open = live_rows(rows_by_list.get(list_id, []))
-        whole_ok = {row_key(slot) for slot in rows} == {row_key(slot) for slot in every_open}
-        if lane.whole_list_only and not whole_ok:
-            if len(live_rows(every_open, send_blocked)) < len(every_open):
-                continue  # A held row would go along; the hold is short, try next round.
-            rows, whole_ok = every_open, True
-        is_oasis_batch = batch_kind == "oasis"
-        req_timeout_ms = SEND_REQUEST_TIMEOUT_MS if is_oasis_batch else NON_OASIS_SEND_REQUEST_TIMEOUT_MS
-        lane.begin_send()
-        try:
-            try:
-                result = send_rows(
-                    page, list_id, [slot["slot_id"] for slot in rows], allow_whole_list=whole_ok,
-                    timeout_ms=req_timeout_ms,
-                )
-            except Exception as error:
-                result = {"ok": False, "reason": type(error).__name__, "not_sent": True}
-            sent_at = clock()
-            if not result.get("ok"):
-                reason_str = str(result.get("reason") or "")
-                if "arrivals" in result:
-                    # The game answered and refused the whole request: these rows wait, the rest of the list does not.
-                    if not is_oasis_batch and "足夠" in reason_str:
-                        _rvid = farm_list.get("village_id")
-                        if _rvid is not None:
-                            lane.low_troop_villages[int(_rvid)] = sent_at + LOW_TROOP_VILLAGE_TTL_SECONDS
-                        refuse_wait = SURPLUS_HOLD_BACKOFF_SECONDS
-                    else:
-                        refuse_wait = RETRY_SECONDS
-                    for slot in rows:
-                        lane.row_retry[row_key(slot)] = sent_at + rng.uniform(*refuse_wait)
-                    if classify_list(rows_by_list.get(list_id, []))[0] == "oasis" and "足夠" in reason_str:
-                        # A whole refusal does not say which rows are too many: note what this batch needed, and
-                        # the troop plan closes from the tail as many rows as the shortfall takes.
-                        need: dict = {}
-                        for slot in rows:
-                            for unit, value in (slot.get("troops") or {}).items():
-                                need[unit] = need.get(unit, 0) + int(value or 0)
-                        state.setdefault("refused_rows", {})[f"list:{list_id}"] = {"at": sent_at, "need": need, "rows": len(rows)}
-                        refused_saved = True
-                else:
-                    if result.get("not_sent"):
-                        wait = TIMEOUT_RETRY_SECONDS if is_oasis_batch else NON_OASIS_TIMEOUT_RETRY_SECONDS
-                    else:
-                        wait = RETRY_SECONDS
-                    lane.backoff[list_id] = sent_at + rng.uniform(*wait)
-                if result.get("whole") and not lane.whole_list_only:
-                    lane.whole_list_only = True
-                    alerts.always(
-                        "skipped",
-                        "開始鍵只會整張送：之後整張一起送（同一張的列一起計時），清兵後的單列送出改等例行送單",
+                    if _ref_bits:
+                        print("send start_all refused rows " + "; ".join(_ref_bits), flush=True)
+                    print(
+                        f"send start_all lists={_sa_res.get('lists_sent', len(_sa_per))} "
+                        f"raids={_sa_res.get('total_raids', 0)} refused={_sa_refused_total} "
+                        f"elapsed={_sa_res.get('elapsed_s', 0)}s reasons={_why_txt}",
+                        flush=True,
                     )
-                if "arrivals" in result and "足夠" in str(result.get("reason") or ""):
-                    # The game refused the whole request for lack of troops: every row in it was skipped.
-                    # One line per row, each row at most once per 30 minutes, all in this round's one message.
-                    for slot in rows:
-                        alerts.every("skipped", row_key(slot), f"{farm._describe(farm_list, slot)}：兵不夠，這列被跳過")
-                else:
-                    alerts.every("skipped", f"{list_id}:send", f"{name}：送出失敗（{result.get('reason')}）")
-                if refused_saved:
-                    save_send_state(state, notes, stamped, True)
-                    refused_saved = False
-                _fvid = farm_list.get("village_id")
-                if _fvid is not None and ("足夠" in reason_str or "disabled" in reason_str):
-                    lane.surplus_cache.pop(int(_fvid), None)
-                    surplus_home.pop(int(_fvid), None)
-                print(f"send {name} failed {result.get('reason')} list={list_id} village={farm_list.get('village_id')}", flush=True)
-                continue
-            times, refused = arrivals_by_key(rows, result.get("arrivals"))
-            done = [row_key(slot) for slot in rows if row_key(slot) not in refused]
-            for key in refused:
-                # No troops for this row now; try it again on its own clock, like the next list click would.
-                lane.row_retry[key] = sent_at + rng.uniform(*ROW_REFUSED_RETRY_SECONDS)
-            if refused and classify_list(rows_by_list.get(list_id, []))[0] == "oasis":
-                # Rows refused one by one: note what the refused rows needed. The troop plan then closes from
-                # the tail of the village's oasis rows until that shortfall is covered, as for a whole refusal.
-                need: dict = {}
-                for slot in rows:
-                    if row_key(slot) in refused:
-                        for unit, value in (slot.get("troops") or {}).items():
-                            need[unit] = need.get(unit, 0) + int(value or 0)
-                state.setdefault("refused_rows", {})[f"list:{list_id}"] = {
-                    "at": sent_at, "need": need, "rows": len(refused), "partial": True,
-                }
-                refused_saved = True
-            record_sent(state, done, sent_at, rng)
-            stamp_grace_sends(state, done, sent_at, times)
-            stamped.update(done)
-            _svid = farm_list.get("village_id")
-            if _svid is not None:
-                _svid_i = int(_svid)
-                if is_oasis_batch:
-                    lane.surplus_cache.pop(_svid_i, None)
-                    surplus_home.pop(_svid_i, None)
-                elif _svid_i in surplus_home and done:
-                    done_set = set(done)
-                    hmap = surplus_home[_svid_i]
-                    for sl in rows:
-                        if row_key(sl) not in done_set:
-                            continue
-                        for unit, cnt in (sl.get("troops") or {}).items():
-                            if int(cnt or 0) > 0 and unit in hmap:
-                                hmap[unit] = max(0, int(hmap.get(unit, 0)) - int(cnt))
-                    cached_prev = lane.surplus_cache.get(_svid_i)
-                    c_ts = cached_prev[0] if cached_prev is not None else sent_at
-                    lane.surplus_cache[_svid_i] = (c_ts, dict(hmap), surplus_tribe.get(_svid_i))
-            for slot in rows:
-                if row_key(slot) in refused:
-                    alerts.every("row_failed", row_key(slot), f"{farm._describe(farm_list, slot)}：遊戲沒有發出")
-            # Persist send clocks before releasing yield_to_send() so village_plan never pairs
-            # post-send home troops with pre-send row_sends.
-            save_send_state(state, notes, stamped, refused_saved)
-            refused_saved = False
-        finally:
-            lane.end_send()
-        print(f"send {name} rows={len(done)}/{len(rows)} raids={result.get('raids_sent', 0)}", flush=True)
-        page.wait_for_timeout(rng.randint(300, 900))
+                    lane.last_start_all_at = _sa_at
+                    if _unconfirmed:
+                        print(f"send start_all unconfirmed rows={_unconfirmed}; next tick uses Start all", flush=True)
+                    if _sa_res.get("ok"):
+                        _next = schedule.schedule_start_all(_pressed_at, success=True, partial=bool(_sa_refused_total or _unconfirmed),
+                                                    oasis_refused=_oasis_idle_refused > 0)
+            finally:
+                lane.end_send()
+            if not _sa_res.get("ok") or not _sa_per:
+                _next = schedule.schedule_start_all(clock(), success=False)
+                print(f"send start_all failed ({_sa_res.get('reason')}); retry Start all at next tick", flush=True)
+        else:
+            _next = schedule.schedule_start_all(clock(), success=False)
+            print(f"send start_all skipped ({_sa_why}); retry Start all at next tick", flush=True)
+    else:
+        _next = schedule.schedule_start_all(clock(), success=False)
+        _why = "no active rows" if not due_batches else "no_start_all_button"
+        print(f"send start_all skipped ({_why}); retry Start all at next tick", flush=True)
     blocked = lane.blocked() | hold_extra
     active_now = {row_key(slot) for rows in rows_by_list.values() for slot in live_rows(rows, blocked)}
     check_at = clock()
@@ -1249,14 +944,9 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
     text = alerts.render()
     if text:
         notify(text)
-    if preempt_wake is not None:
-        lane.unblock(waiting_follow)
-        return float(preempt_wake)
-    wake = next_send_at(sendable_rows(), state, clock(), blocked=blocked)
-    waiting = [until for key, until in lane.backoff.items() if live_rows(rows_by_list.get(key, []))]
-    waiting += list(lane.row_retry.values())
     lane.unblock(waiting_follow)
-    return min([wake] + waiting)
+    print(f"send start_all next tick in {max(0, int(_next - clock()))}s", flush=True)
+    return float(_next)
 
 
 def drive(lane: SendLane, stopped, round_fn, *, clock=time.time, sleep=None, enabled=lambda: True, on_error=None) -> None:

@@ -813,6 +813,9 @@ def activate_slot(page, list_id: int, slot_id) -> bool:
     from travian.modules import target_admission
     if not target_admission.slot_write_allowed(page, list_id, slot_id, "open"):
         return False
+    from travian.modules.troop_gateway import activation_allowed
+    if not activation_allowed(page, int(list_id), slot_id):
+        return False
     if not _ensure_farm_list_expanded(page, int(list_id)):
         return False
     row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
@@ -1091,75 +1094,9 @@ def _start_count(button) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _click_and_count_raids(page, button, *, response_timeout: int = 20_000) -> dict:
-    """Click Start. The pointer path misses when the list sits outside the visible window, so the button sends itself."""
-    _save_click_view(page, "before")
-    try:
-        button.scroll_into_view_if_needed(timeout=3_000)
-    except Exception:
-        pass
-    click_timeout = 2_000 if response_timeout < 10_000 else 4_000
-    try:
-        with page.expect_response("**/api/v1/farm-list/send", timeout=response_timeout) as sent:
-            try:
-                button.click(timeout=click_timeout)
-            except Exception:
-                button.evaluate("node => node.click()")
-        _save_click_view(page, "after")
-        return _raids_from_send(sent.value.json())
-    except Exception:
-        _save_click_view(page, "timeout")
-        raise
-
-
 def start_farm_list(page, *, list_id: int | None = None, name: str | None = None, index: int = 0) -> dict:
-    """Start one farm list by id, name, or position. The first list is the default."""
-    lists = list_farm_lists(page)
-    if list_id is not None:
-        chosen = next((item for item in lists if item["id"] == list_id), None)
-    elif name is not None:
-        chosen = next((item for item in lists if item["name"] == name), None)
-    elif 0 <= index < len(lists):
-        chosen = lists[index]
-    else:
-        chosen = None
-    if chosen is None:
-        return {"started": False, "raids_sent": 0, "reason": "no farm list"}
-
-    pruned = deactivate_unsafe_active_targets(page, list_id=chosen["id"])
-    if pruned.get("reason"):
-        return {
-            "started": False,
-            "raids_sent": 0,
-            "reason": pruned["reason"],
-            "deactivated": pruned.get("deactivated", 0),
-            "farm_list": chosen,
-        }
-
-    wrapper = page.locator(f'.farmListWrapper:has([data-list="{chosen["id"]}"])')
-    button = wrapper.locator(".farmListHeader button.startFarmList")
-    if button.count() == 0:
-        return {
-            "started": False,
-            "raids_sent": 0,
-            "reason": "start button missing",
-            "deactivated": pruned["deactivated"],
-            "farm_list": chosen,
-        }
-    if _is_disabled(button):
-        return {
-            "started": False,
-            "raids_sent": 0,
-            "reason": "disabled",
-            "deactivated": pruned["deactivated"],
-            "farm_list": chosen,
-        }
-
-    _pause(page, 1, 2)
-    result = _click_and_count_raids(page, button)
-    result["farm_list"] = chosen
-    result["deactivated"] = pruned["deactivated"]
-    return result
+    """Retired: routine farm-list sends use only the scheduled Start all."""
+    return {"started": False, "raids_sent": 0, "reason": "per-list sending retired; use Start all"}
 
 
 def _save_patrol(patrol: dict) -> None:
@@ -1252,6 +1189,8 @@ def _save_rules(state: dict) -> None:
                 merged_closed[key] = theirs
         out["closed"] = merged_closed
         out.pop("start_all_holds", None)
+        if "start_all_refused" in current:
+            out["start_all_refused"] = current["start_all_refused"]
         auto["rules"] = out
 
     update(mutate)
@@ -1553,10 +1492,19 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     else:
         stats_admission_closed = 0
 
-    # Single unified troop snapshot per round: /village/statistics/troops (total) + viewData ownTroopsAtTown (home).
-    from travian.modules.troop_snapshot import fetch_troop_snapshot, non_oasis_tied_troops
-    troop_snap = fetch_troop_snapshot(page)
-    non_oasis_reserved_map = non_oasis_tied_troops(lists, slots, kinds=kinds)
+    # Single unified troop snapshot per round: /village/statistics/troops (total)
+    # + rally-point filter=3 (own troops at home).
+    from travian.modules.troop_snapshot import fetch_troop_snapshot
+    from travian.modules import troop_ledger
+    _snapshot_disabled = disabled_farm_list_ids(lists)
+    _snapshot_villages = sorted({
+        int(fl["village_id"]) for fl in lists
+        if fl.get("village_id") is not None and str(fl["id"]) not in _snapshot_disabled
+        and by_list.get(str(fl["id"]))
+    })
+    troop_snap = fetch_troop_snapshot(page, rally_villages=_snapshot_villages)
+    troop_ledger.save_snapshot(troop_snap)
+    troop_ledger.remember_sources(lists)
     if troop_snap.total:
         for _svid, _stot in troop_snap.total.items():
             if _stot:
@@ -1779,7 +1727,13 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             lane.yield_to_send()
             _refresh_clocks_from_store(state)
             plan_now = time.time() if live_clock else now
-        non_oasis_res = non_oasis_reserved_map.get(int(village_id))
+        led = ledgers.get(int(village_id))
+        non_oasis_res = None
+        if led is not None and led.total:
+            non_oasis_res = {
+                u: max(0, int(n) - int(led.oasis_budget.get(u, 0)))
+                for u, n in snap_total.items()
+            }
         plan = plan_village(
             rows,
             tribe,
@@ -2059,33 +2013,17 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 close_row(farm_list, slot, "sword", "sword", slot_color(slot))
 
     def follow_single(farm_list, slot, tribe) -> None:
-        """Send this one reopened row by itself. Never the whole list."""
+        """Release a reopened row to the next scheduled Start all; never send it by itself."""
         key = row_key(slot)
         village_key = str(farm_list.get("village_id") or "")
         factor, level = speed_inputs(state, village_key, now)
         leg = one_way_seconds(
             slot.get("distance"), slowest_speed(tribe, slot.get("troops") or {}), world_speed, factor, level
         )
-        lane.yield_to_send()
-        try:
-            result = send_rows(page, int(slot["list_id"]), [slot["slot_id"]], allow_whole_list=False)
-        except Exception as error:
-            result = {"ok": False, "reason": type(error).__name__}
-        sent_at = time.time()
-        times, refused = arrivals_by_key([slot], result.get("arrivals"))
-        if result.get("ok") and key not in refused:
-            record_sent(state, [key], sent_at)
-            arrive = times.get(key) or (sent_at + leg if leg else None)
-            start_grace(state, slot, sent_at, arrive, tribe, world_speed)
-            stats["single"] += 1
-            print(f"farm single {farm_list.get('name')} {slot['x']}|{slot['y']} sent", flush=True)
-        else:
-            reason = "遊戲沒有發出" if key in refused else str(result.get("reason") or "failed")
-            open_grace(state, slot, sent_at, leg)
-            alerts.every("skipped", f"{key}:single", f"{_describe(farm_list, slot)}：清兵後單列送出沒成功（{reason}），改等例行送單")
-            print(f"farm single {farm_list.get('name')} {slot['x']}|{slot['y']} failed {reason}", flush=True)
-        # Saved before the row leaves the hold, so the send lane sees its clock.
+        if not (state["grace"].get(key) or {}).get("pending"):
+            open_grace(state, slot, time.time(), leg)
         _save_rules(state)
+        print(f"farm follow queued for start_all {farm_list.get('name')} {slot['x']}|{slot['y']}", flush=True)
 
     def oasis_rows(farm_list, rows, *, closes_only: bool = False) -> None:
         """Apply the oasis rules to one list."""
@@ -2816,6 +2754,206 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 )
                 continue
             follow_single(farm_list, slot, tribe)
+
+    def apply_troop_ledger() -> None:
+        """Repair unsendable rows and apply the village ledger before the send lane starts."""
+        from travian.modules.farm_rules import PLAN_GAP_SECONDS, row_plan_need
+        nonlocal ledgers
+        from travian.modules import troop_gateway
+        from travian.modules.manual_farm_optimizer import _edit_manual_slot_troops_ui
+
+        if not troop_snap.total:
+            ledgers = {}
+            return
+        disabled = disabled_farm_list_ids(lists)
+
+        def build():
+            return troop_ledger.build_ledgers(
+                troop_snap, lists, slots, kinds, state,
+                now=time.time() if live_clock else now,
+                world_speed=world_speed,
+                patrol_villages=(patrol_state.get("villages") or {}),
+            )
+
+        ledgers = build()
+        troop_ledger.save_allocations(ledgers)
+
+        changed = 0
+        closed = 0
+        open_farm_lists(page)
+
+        def write(sl, new, reason):
+            nonlocal changed
+            lane.yield_to_send()
+            unit = next(iter(new))
+            with troop_gateway.write_reason(reason):
+                ok, why = _edit_manual_slot_troops_ui(
+                    page, int(sl["list_id"]), sl["slot_id"],
+                    unit=unit, troops=int(new[unit]), troops_map=dict(new),
+                )
+            if ok:
+                sl["troops"] = dict(new)
+                changed += 1
+            print(
+                f"farm ledger write reason={reason} list={sl['list_id']} {sl.get('x')}|{sl.get('y')} "
+                f"troops={new} ok={ok}{'' if ok else ' why=' + str(why)}",
+                flush=True,
+            )
+            return ok
+
+        # Invalid active rows first; inactive rows are repaired when the planner activates them.
+        invalid = []
+        for sl in slots:
+            lid = str(sl.get("list_id"))
+            fl = info.get(lid) or {}
+            if not sl.get("active") or lid in disabled or fl.get("village_id") is None:
+                continue
+            if kinds.get(lid) == "holding":
+                continue
+            supply = troop_ledger.village_supply(int(fl["village_id"]))
+            if not supply:
+                continue
+            # Home snapshot is not a transient reason to close a row. Only source ownership
+            # and the village's stable allocation determine whether the configured row is valid.
+            total = troop_ledger.clean(supply["total"])
+            troops = troop_ledger.clean(sl.get("troops"))
+            if not troops or any(total.get(u, 0) < n for u, n in troops.items()):
+                invalid.append((sl, fl, supply))
+
+        for sl, fl, supply in invalid:
+            lid = str(sl["list_id"])
+            current = troop_ledger.clean(sl.get("troops"))
+            preferred = {}
+            if kinds.get(lid) == "oasis":
+                for other in slots:
+                    ofl = info.get(str(other.get("list_id"))) or {}
+                    if kinds.get(str(other.get("list_id"))) == "oasis" and ofl.get("village_id") == fl.get("village_id"):
+                        for u, n in troop_ledger.clean(other.get("troops")).items():
+                            preferred[u] = preferred.get(u, 0) + 1
+            caps = {u: n for u, n in troop_gateway.limits(supply, str(fl.get("name") or "")).items() if n > 0}
+            if kinds.get(lid) == "oasis":
+                fixed = troop_ledger.replacement_troops(current, caps, supply.get("home"), supply.get("tribe"), preferred)
+            else:
+                fixed = troop_gateway.normalize(current, supply, str(fl.get("name") or ""))
+            ok = bool(fixed) and write(sl, fixed, "repair_unsendable_row")
+            if not ok:
+                if close_row(fl, sl, "troops_unavailable", None):
+                    sl["active"] = False
+                    closed += 1
+
+        ledgers = build()
+        troop_ledger.save_allocations(ledgers)
+
+        # Apply far-row reductions farthest first. Bound one round; remaining rows are planned next round.
+        trim_queue = []
+        for led in ledgers.values():
+            for sl, new in led.trimmed:
+                trim_queue.append((troop_ledger.distance_of(sl), sl, new))
+        trim_queue.sort(key=lambda item: -item[0] if item[0] != float("inf") else float("-inf"))
+        trim_started = time.time()
+        trimmed_count = 0
+        for _, sl, new in trim_queue:
+            if time.time() - trim_started > 120:
+                break
+            if write(sl, new, "ledger_trim_far_non_oasis"):
+                trimmed_count += 1
+
+        # Active oasis rows that repeatedly cannot leave: use one available unit from
+        # the same village instead of requiring several units simultaneously.
+        switched = 0
+        now_switch = time.time() if live_clock else now
+        for vid, led in ledgers.items():
+            if not led.total:
+                continue
+            supply = troop_ledger.village_supply(vid)
+            if not supply:
+                continue
+            tribe = troop_snap.tribe_for(vid)
+            candidates = []
+            for sl in slots:
+                lid = str(sl.get("list_id"))
+                fl = info.get(lid) or {}
+                if lid in disabled or kinds.get(lid) != "oasis" or str(fl.get("village_id")) != str(vid):
+                    continue
+                if not sl.get("active"):
+                    continue
+                k = row_key(sl)
+                if k in (state.get("follow_after") or {}) or outbound_clearing_wave(state, k, now_switch):
+                    continue
+                last = float((state.get("row_sent") or {}).get(k) or 0)
+                if last and now_switch - last < 20 * 60:
+                    continue
+                if not last:
+                    continue
+                troops = troop_ledger.clean(sl.get("troops"))
+                if len(troops) < 1:
+                    continue
+                if all(int(led.home.get(u, 0)) >= n for u, n in troops.items()):
+                    continue
+                candidates.append(sl)
+            if not candidates:
+                continue
+            # Rank alternatives by troops home now and by remaining oasis allocation.
+            for sl in candidates[:12]:
+                troops = troop_ledger.clean(sl.get("troops"))
+                from travian.modules.dead_farm_combat import get_unit_stats
+                def attack(u):
+                    try:
+                        return float(((get_unit_stats(int(tribe), u) if tribe else None) or {}).get("attack") or 0)
+                    except Exception:
+                        return 0.0
+                needed_attack = sum(attack(u) * n for u, n in troops.items())
+                options = []
+                for u, home_n in led.home.items():
+                    if not troop_ledger.raiding_unit(tribe, u) or int(home_n) <= 0:
+                        continue
+                    a = attack(u)
+                    if a <= 0:
+                        continue
+                    import math
+                    size = max(1, int(math.ceil(needed_attack / a))) if needed_attack else 1
+                    p = row_plan_need(dict(sl, troops={u: size}), tribe, PLAN_GAP_SECONDS, world_speed,
+                                      *speed_inputs(state, str(vid), now_switch))
+                    steady = int((p or {}).get("need", {}).get(u, 0))
+                    if int(home_n) >= size and steady <= int(led.oasis_budget.get(u, 0)):
+                        options.append((int(home_n), int(led.oasis_budget.get(u, 0)), u, size))
+                if not options:
+                    break
+                _, _, u, size = max(options)
+                new = {u: size}
+                if new != troops and write(sl, new, "oasis_starved_use_available_unit"):
+                    switched += 1
+                    led.home[u] = max(0, int(led.home.get(u, 0)) - size)
+
+        if changed:
+            ledgers = build()
+        if trimmed_count or changed:
+            # Preserve caps for rows whose write was deferred, while keeping successful caps.
+            troop_ledger.save_allocations(ledgers)
+            open_farm_lists(page, fresh=True)
+            _save_rules(state)
+        for vid, led in sorted(ledgers.items()):
+            if led.total and (led.oasis_need or led.non_oasis_need):
+                print(
+                    f"farm ledger village={vid} total={led.total} home={led.home} "
+                    f"oasis_budget={led.oasis_budget} non_oasis_budget={led.non_oasis_budget} "
+                    f"oasis_need={led.oasis_need} non_oasis_need={led.non_oasis_need} "
+                    f"inflight={led.inflight} trimmed={len(led.trimmed)} pressured={led.pressured}",
+                    flush=True,
+                )
+        print(
+            f"farm ledger applied changed={changed} trimmed={trimmed_count}/{len(trim_queue)} "
+            f"oasis_switched={switched} closed_unsendable={closed}",
+            flush=True,
+        )
+
+    ledgers: dict = {}
+    try:
+        apply_troop_ledger()
+    except Exception as error:
+        import traceback
+        print(f"farm ledger failed: {type(error).__name__}: {error}", flush=True)
+        traceback.print_exc()
 
     if startup:
         # Plan every village first and hold its excess rows, then the send lane starts; the closes follow.

@@ -9,7 +9,6 @@ from travian.modules.farm_rules import plan_village
 from travian.modules.manual_farm_optimizer import build_manual_optimization_plan
 from travian.modules.troop_snapshot import (
     TroopSnapshot,
-    non_oasis_tied_troops,
     parse_statistics_troops_html,
     parse_viewdata_home_troops,
 )
@@ -87,18 +86,20 @@ class TroopSnapshotPhase1Tests(unittest.TestCase):
         snap = TroopSnapshot(total={17314: {"t1": 27876, "t4": 10831}}, home=homes, tribes={17314: 7})
         self.assertEqual(snap.away_for(17314), {"t1": 27823, "t4": 10767})
 
-    def test_non_oasis_tied_troops(self):
-        fls = [
-            {"id": 483, "name": "oasis-1", "village_id": 17314},
-            {"id": 900, "name": "auto-dead-1-10", "village_id": 17314},
-        ]
-        slots = [
-            {"list_id": 483, "active": True, "running": 5, "troops": {"t4": 1, "t5": 1}},
-            {"list_id": 900, "active": True, "running": 10, "troops": {"t1": 20, "t4": 5}},
-            {"list_id": 900, "active": False, "running": 3, "troops": {"t1": 99}},
-        ]
-        tied = non_oasis_tied_troops(fls, slots, kinds={"483": "oasis", "900": "other"})
-        self.assertEqual(tied, {17314: {"t1": 200, "t4": 50}})
+    def test_inflight_uses_actual_dispatched_troop_counts(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from travian.modules import troop_ledger as ledger
+        with tempfile.TemporaryDirectory() as d, patch.object(ledger, "DB_PATH", Path(d) / "l.sqlite3"):
+            ledger.record_dispatches([
+                {"village_id": 991731, "list_id": 900, "kind": "non", "troops": {"t1": 20, "t4": 5}, "sent_at": 100, "return_at": 300},
+                {"village_id": 991731, "list_id": 900, "kind": "non", "troops": {"t1": 10}, "sent_at": 150, "return_at": 400},
+                {"village_id": 991731, "list_id": 483, "kind": "oasis", "troops": {"t4": 1}, "sent_at": 100, "return_at": 180},
+            ], now=150)
+            self.assertEqual(ledger.inflight(160), {991731: {"non": {"t1": 30, "t4": 5}, "oasis": {"t4": 1}}})
+            self.assertEqual(ledger.inflight(350), {991731: {"non": {"t1": 10}}})
+            self.assertEqual(ledger.inflight(401), {})
 
     def test_plan_village_uses_total_owned_minus_non_oasis(self):
         # 08-like scenario: home is tiny (t4=5), stats total is large (t4=10831),

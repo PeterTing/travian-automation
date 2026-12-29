@@ -107,7 +107,8 @@ class TeutonBrickIronFollowWaitTests(RoundCase):
         module.read_oasis_animals = lambda page, x, y: {"status": "ok", "animals": {}}
         module.start_due_farm_lists(FakeGotoPage(), last_sent={}, patrol=self.patrol, rules=after_state, now=NOW + 3400, startup=False, lane=self.lane)
         self.assertEqual(self.calls["open"], ["s275"])
-        self.assertEqual(self.calls["single"], [(2, ["s275"], False)])
+        self.assertEqual(self.calls["single"], [])
+        self.assertTrue(self.saved_state["grace"][key].get("pending"))
 
 
 class DemolishedTargetsNeverReturnToObservationTests(unittest.TestCase):

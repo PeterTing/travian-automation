@@ -327,18 +327,26 @@ class TestT59CrannyObservationLock(unittest.TestCase):
             return mem
 
         with patch.object(dead_farm_map, "DEFAULT_DB_PATH", self.db_path),              patch("travian.config.SERVER", SERVER),              patch.object(store_mod, "load", lambda: mem),              patch.object(store_mod, "update", fake_update),              patch.object(farm_list, "open_farm_lists", lambda page, fresh=False: None),              patch.object(farm_list, "list_farm_lists", lambda page: list(lists)),              patch.object(farm_list, "fill_missing_rows", lambda page, ls, sl: sl),              patch.object(patrol, "red_sword_slots", lambda page: [dict(blocked_row), dict(normal_row)]),              patch.object(farm_send, "send_rows", fake_send):
+            from travian.modules.observation_scout import load_cranny_blocked_coords
+            blocked = farm_send.cranny_blocked_keys(
+                {"708": [dict(blocked_row), dict(normal_row)]},
+                {"708": lists[0]},
+                load_cranny_blocked_coords(dead_farm_map.DEFAULT_DB_PATH, SERVER),
+            )
+            self.assertIn(farm_rules.row_key(blocked_row), blocked)
+            self.assertNotIn(farm_rules.row_key(normal_row), blocked)
+            # The check-lane planner closes blocked targets before Start all.
+            blocked_row["active"] = False
             lane = farm_send.SendLane(clock=lambda: now)
-            lane.active_last_round = {farm_rules.row_key(blocked_row), farm_rules.row_key(normal_row)}
             farm_send.send_round(_Page(), lane, notify=notes.append, clock=lambda: now, rng=_Rng())
-            self.assertEqual(sent_calls, [("708", ["82402"], False)])
+            self.assertEqual(sent_calls, [("708", ["82402"], True)])
             self.assertEqual(notes, [])
 
-            # whole_list_only must NOT sweep the cranny-blocked row along either.
             sent_calls.clear()
             lane_whole = farm_send.SendLane(clock=lambda: now)
             lane_whole.whole_list_only = True
-            farm_send.send_round(_Page(), lane_whole, notify=notes.append, clock=lambda: now, rng=_Rng())
-            self.assertEqual(sent_calls, [])
+            farm_send.send_round(_Page(), lane_whole, notify=notes.append, clock=lambda: now + 600, rng=_Rng())
+            self.assertTrue(all("82399" not in call[1] for call in sent_calls))
 
     def test_warehouse_lower_bound_boundaries(self):
         self.assertEqual(warehouse_lower_bound({"wood": 519, "clay": 519, "iron": 378, "crop": 12136}), 800)

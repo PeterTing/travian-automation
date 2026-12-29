@@ -70,7 +70,6 @@ class RoundCase(unittest.TestCase):
             "send_clear_wave": self.fake_clear,
             "send_rows": self.fake_send_rows,
             "send_round": self.fake_cover,
-            "_click_and_count_raids": self.fake_whole_click,
             "_save_rules": lambda state: self.saved_state.update(rules.normalize_rules(state)),
             "_save_patrol": lambda patrol: None,
         }
@@ -178,25 +177,17 @@ class FarmRound(RoundCase):
         self.assertIn("s211", self.calls["close"])
         self.assertEqual(self.saved_state["closed"][rules.row_key(self.slots[4])]["reason"], "clearing_wait")
 
-    def test_after_clearing_only_that_row_is_sent(self):
-        self.run_round()
-        # Green closed row s212 sends single immediately; red row s211 waits in follow_after until clear lands.
-        self.assertEqual(self.calls["single"], [(2, ["s212"], False)])
+    def test_after_clearing_reopened_row_waits_for_start_all(self):
+        result = self.run_round()
+        self.assertEqual(self.calls["single"], [])
         self.assertEqual(self.calls["whole"], [])
         k4, k5 = rules.row_key(self.slots[4]), rules.row_key(self.slots[5])
         self.assertIn(k4, self.saved_state["follow_after"])
-        self.assertIn(k5, self.saved_state["row_sent"])
-        self.assertIn(k5, self.saved_state["grace"])
+        self.assertNotIn(k5, self.saved_state["follow_after"])
+        self.assertNotIn(k5, self.saved_state.get("row_sent") or {})
+        self.assertTrue(self.saved_state["grace"][k5].get("pending"))
+        self.assertNotIn("清兵後單列送出沒成功", result["alert_text"])
         self.assertEqual(self.lane.blocked(), set())
-
-    def test_failed_single_send_waits_with_pending_grace(self):
-        self.fake_send_rows = lambda *a, **k: {"ok": False, "reason": "guard: whole list", "whole": True}
-        module.send_rows = self.fake_send_rows
-        result = self.run_round()
-        grace = self.saved_state["grace"][rules.row_key(self.slots[5])]
-        self.assertTrue(grace.get("pending"))
-        self.assertIn("清兵後單列送出沒成功", result["alert_text"])
-        self.assertEqual(self.calls["whole"], [])
 
     def test_reopened_row_is_not_closed_by_its_old_red_sword(self):
         self.run_round()
@@ -236,7 +227,7 @@ class TeutonFollowUp(RoundCase):
 
         module.send_clear_wave = clear
 
-    def test_teuton_follow_up_waits_for_the_clubswinger_wave_then_goes_alone(self):
+    def test_teuton_follow_up_waits_for_the_clubswinger_wave_then_joins_start_all(self):
         patrol_tribe = {"enabled": True, "count": 200, "villages": {"500": {"name": "11", "tribe": 2}}}
         module.start_due_farm_lists(FakePage(), last_sent={}, patrol=patrol_tribe, rules={}, now=NOW, startup=False, lane=self.lane)
         self.assertEqual(self.calls["clear"][0][1]["units"], {"t1": 200})
@@ -255,8 +246,9 @@ class TeutonFollowUp(RoundCase):
             for wk, wv in (self.saved_state.get("clearing_waves") or {}).items()
         }
         module.start_due_farm_lists(FakePage(), last_sent={}, patrol=patrol_tribe, rules=state, now=NOW + 3100, startup=False, lane=self.lane)
-        self.assertEqual(self.calls["single"], [(2, ["s211"], False)])
+        self.assertEqual(self.calls["single"], [])
         self.assertEqual(self.saved_state["follow_after"], {})
+        self.assertTrue(self.saved_state["grace"][key].get("pending"))
 
 
 class StartupCheck(RoundCase):

@@ -1368,6 +1368,16 @@ def record_clearing_wave(
         "sent_at": stamp,
         "return_at": stamp + float(round_trip),
     }
+    try:
+        from travian.modules.troop_ledger import record_dispatches
+        record_dispatches([{
+            "village_id": int(village_key),
+            "list_id": int(str(row_k).split(":", 1)[0]) if str(row_k).split(":", 1)[0].isdigit() else None,
+            "row_key": str(row_k), "kind": "clear", "troops": clean,
+            "sent_at": stamp, "return_at": stamp + float(round_trip),
+        }], stamp)
+    except Exception as error:
+        print(f"farm clear dispatch ledger failed: {type(error).__name__}: {error}", flush=True)
 
 
 def _clearing_wave_row_key(wave_key: str, wave: dict) -> str | None:

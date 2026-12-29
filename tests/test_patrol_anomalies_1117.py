@@ -156,43 +156,13 @@ class TestPatrolAnomalies1117(unittest.TestCase):
         self.assertGreaterEqual(opt.wave_troops, 300)
         self.assertLessEqual(opt.wave_troops, 1000)
 
-    def test_send_rows_polls_transient_start_button_disabled(self):
-        """Transient disabled startFarmList right after checkbox tick must poll briefly instead of failing."""
-        from travian.modules import farm_send
-
-        disabled_states = [True, True, False]
-        idx = {"i": 0}
-
-        class FakeBtn:
-            def count(self): return 1
-            @property
-            def first(self): return self
-            def is_disabled(self):
-                i = min(idx["i"], len(disabled_states) - 1)
-                idx["i"] += 1
-                return disabled_states[i]
-            def scroll_into_view_if_needed(self, **kw): pass
-            def click(self, **kw): pass
-
-        class FakeWrapper:
-            def locator(self, sel): return FakeBtn()
-
-        class FakeCtx:
-            def __enter__(self): return self
-            def __exit__(self, *a): return False
-            @property
-            def value(self): return MagicMock()
-
+    def test_retired_per_list_sender_never_touches_the_page(self):
+        from unittest.mock import MagicMock
+        from travian.modules import farm_list, farm_send
         page = MagicMock()
-        page.evaluate.return_value = {"checked": ["101"], "missing": []}
-        page.expect_request.return_value = FakeCtx()
-
-        with patch("travian.modules.farm_list._ensure_farm_list_expanded", return_value=True), \
-             patch("travian.modules.farm_list._farm_list_wrapper", return_value=FakeWrapper()), \
-             patch("travian.modules.farm_list._is_disabled", side_effect=lambda _: False):
-            res = farm_send.send_rows(page, 898, ["101"])
-        self.assertNotEqual(res.get("reason"), "start button disabled")
-        self.assertGreaterEqual(page.wait_for_timeout.call_count, 2)
+        self.assertFalse(farm_send.send_rows(page, 898, ["101"])["ok"])
+        self.assertFalse(farm_list.start_farm_list(page, list_id=898)["started"])
+        self.assertEqual(page.mock_calls, [])
 
     def test_open_farm_lists_retries_on_tt1_navigation_interrupt(self):
         """open_farm_lists must retry inline when interrupted by tt=1&reload=auto."""

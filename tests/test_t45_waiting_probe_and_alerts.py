@@ -85,6 +85,15 @@ class SendRoundSkipsStandby(unittest.TestCase):
         return Page()
 
     def test_waiting_pending_failed_lists_are_never_sent(self):
+        # Any active standby row blocks the global Start all.
+        wake = lane_module.send_round(self.page(), SendLane(clock=lambda: NOW), notify=lambda t: None,
+                                      clock=lambda: NOW, rng=FixedRng())
+        self.assertEqual(self.calls, [])
+        self.assertEqual(wake, NOW + 60)
+        for row in self.rows:
+            if row["list_id"] != 2235:
+                row["active"] = False
+        MEMORY["clocks"].pop("start_all", None)
         lane_module.send_round(self.page(), SendLane(clock=lambda: NOW), notify=lambda t: None,
                                clock=lambda: NOW, rng=FixedRng())
         sent_lists = {c[0] for c in self.calls}

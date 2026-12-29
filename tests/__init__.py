@@ -25,3 +25,18 @@ _browser = types.ModuleType("travian.browser")
 _browser.WAIT_FOR_TIMEOUT_MS = 5000
 _browser.browser_page = None
 sys.modules.setdefault("travian.browser", _browser)
+
+# Isolate the troop ledger from the application's real SQLite database.
+import atexit as _atexit
+import shutil as _shutil
+import tempfile as _tempfile
+from pathlib import Path as _Path
+
+from travian.modules import troop_ledger as _troop_ledger
+
+_LEDGER_TMP = _tempfile.mkdtemp(prefix="travian-test-ledger-")
+_troop_ledger.DB_PATH = _Path(_LEDGER_TMP) / "troop_ledger.sqlite3"
+_atexit.register(_shutil.rmtree, _LEDGER_TMP, True)
+
+from tests.start_all_compat import install as _install_start_all_compat
+_install_start_all_compat()

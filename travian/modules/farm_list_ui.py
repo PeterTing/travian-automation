@@ -676,7 +676,21 @@ def open_slot_context_menu_and_click(
     return False, last_fail
 
 
-def edit_slot_troops_ui(
+def edit_slot_troops_ui(page, list_id: int, slot_id: Any, *, target_map: dict[str, int], **kwargs) -> tuple[bool, str]:
+    from travian.modules.troop_gateway import execute
+
+    def write(final):
+        return _edit_slot_troops_ui_raw(page, list_id, slot_id, target_map={u: n for u, n in final.items()}, **kwargs)
+
+    return execute(
+        page, int(list_id), operation="edit", target=target_map, write=write,
+        failure=lambda why: (False, why),
+        succeeded=lambda result: bool(isinstance(result, tuple) and result[0]),
+        slot_id=slot_id,
+    )
+
+
+def _edit_slot_troops_ui_raw(
     page,
     list_id: int,
     slot_id: Any,
@@ -1092,6 +1106,30 @@ def _parse_start_all_send_payload(body: dict) -> tuple[str | None, dict]:
     }
 
 
+def _record_start_all_payload(per_list: dict, body: dict) -> None:
+    """Merge every list and every chunk returned by one Start all press."""
+    lists_arr = body.get("lists")
+    if not isinstance(lists_arr, list):
+        return
+    for item in lists_arr:
+        if not isinstance(item, dict):
+            continue
+        lid, parsed = _parse_start_all_send_payload({"lists": [item]})
+        if not lid:
+            continue
+        prev = per_list.get(lid)
+        if prev is None:
+            per_list[lid] = parsed
+            continue
+        prev["arrivals"].update(parsed["arrivals"])
+        prev["raids_sent"] += parsed["raids_sent"]
+        prev["targets_total"] += parsed["targets_total"]
+        prev["errors_count"] += parsed["errors_count"]
+        prev["error_samples"] = list(prev.get("error_samples") or []) + list(parsed.get("error_samples") or [])
+        prev["ok"] = bool(prev["ok"] or parsed["ok"])
+        prev["reason"] = "; ".join(dict.fromkeys(x for x in [prev.get("reason"), parsed.get("reason")] if x))[:200]
+
+
 def click_start_all_farm_lists_ui(
     page,
     *,
@@ -1128,9 +1166,7 @@ def click_start_all_farm_lists_ui(
                 return
             body = resp.json()
             if isinstance(body, dict):
-                lid_s, parsed = _parse_start_all_send_payload(body)
-                if lid_s:
-                    per_list[lid_s] = parsed
+                _record_start_all_payload(per_list, body)
         except Exception:
             pass
 

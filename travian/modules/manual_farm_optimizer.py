@@ -1557,46 +1557,6 @@ def build_manual_optimization_plan(
                 umap, _, _ = _raiding_units_map(sl.get("troops") or {})
                 if not umap:
                     continue
-                # 2026-12-29 cap_to_affordable filled small manual rows up to the whole
-                # affordable stock (for example 74|119 t1=18 -> t1=1816). Restore the
-                # pre-cap count when the row is still sitting on that inflated value.
-                _restore = {
-                    (74, 119): ("t1", 18, 1816),
-                    (4, 94): ("t1", 14, 1816),
-                    (66, 104): ("t1", 6, 1816),
-                    (47, 42): ("t1", 4, 1816),
-                    (-58, 78): ("t1", 3, 1816),
-                    (-76, 75): ("t1", 3, 1816),
-                    (-80, 73): ("t1", 3, 1816),
-                    (-91, 67): ("t1", 3, 1816),
-                    (131, -46): ("t4", 16, 730),
-                }
-                _rk = (int(sl["x"]), int(sl["y"]))
-                _rv = _restore.get(_rk)
-                if _rv and len(umap) == 1 and int(umap.get(_rv[0]) or 0) == _rv[2]:
-                    _ru, _rn, _inflated = _rv
-                    _afford = int(budget.get(_ru, 0) or 0)
-                    if _afford > 0:
-                        _rn = min(_rn, _afford)
-                    if _rn > 0 and _rn < _inflated:
-                        extra.append(ManualSlotAction(
-                            action="update_troops",
-                            list_id=lid,
-                            list_name=str(fl.get("name") or "").strip(),
-                            village_id=svid,
-                            slot_id=sl["slot_id"],
-                            x=int(sl["x"]),
-                            y=int(sl["y"]),
-                            unit=_ru,
-                            from_troops=_inflated,
-                            to_troops=_rn,
-                            reason="restore_cap_regression",
-                            detail=f"restore inflated {_ru}{_inflated} -> {_ru}{_rn}",
-                            from_troops_map={_ru: _inflated},
-                            to_troops_map={_ru: _rn},
-                        ))
-                        continue
-
                 key = (lid, str(sl["slot_id"]))
                 prev = planned.get(key)
                 if prev is not None and prev.to_troops_map:
@@ -1734,9 +1694,11 @@ def build_manual_optimization_plan(
                 if best_n <= 0:
                     continue
                 cur_total = sum(int(v or 0) for v in umap.values())
+                _missing = any(int(budget.get(u, 0) or 0) <= 0 for u in umap)
                 # Cap only when this row asks for more of its unit than the village owns
+
                 # in total (home + away). Never shrink a row because troops are currently out.
-                if best_n < cur_total:
+                if best_n < cur_total and not _missing:
                     _owned_cap = None
                     if len(umap) == 1:
                         _ou = next(iter(umap))
@@ -2006,16 +1968,18 @@ def apply_manual_optimization_plan(
                     break
                 # _edit_manual_slot_troops_ui already performs at most one fresh reload on
                 # menu/edit failure (allow_reload=True), so avoid a second 15-20s reload here.
-                ok, fail_why = _edit_manual_slot_troops_ui(
-                    page,
-                    int(act.list_id),
-                    act.slot_id,
-                    unit=str(act.unit),
-                    troops=int(act.to_troops),
-                    troops_map=act.to_troops_map,
-                    diag_log=summary["diag"],
-                    allow_reload=True,
-                )
+                from travian.modules.troop_gateway import write_reason
+                with write_reason(f"manual_optimizer:{act.reason}"):
+                    ok, fail_why = _edit_manual_slot_troops_ui(
+                        page,
+                        int(act.list_id),
+                        act.slot_id,
+                        unit=str(act.unit),
+                        troops=int(act.to_troops),
+                        troops_map=act.to_troops_map,
+                        diag_log=summary["diag"],
+                        allow_reload=True,
+                    )
                 if ok:
                     consec_edit_fail = 0
                     delta = int(act.from_troops) - int(act.to_troops)

@@ -55,10 +55,13 @@ class NonOasisSendTimeoutAndLowTroopTests(unittest.TestCase):
         self.assertIsInstance(lane.low_troop_villages, dict)
         self.assertEqual(lane.low_troop_villages, {})
 
-    def test_send_rows_fails_fast_when_start_button_disabled(self):
-        src = textwrap.dedent(inspect.getsource(farm_send.send_rows))
-        self.assertIn("start button disabled", src)
-        self.assertIn("_is_disabled", src)
+    def test_retired_per_list_sender_never_touches_the_page(self):
+        from unittest.mock import MagicMock
+        from travian.modules import farm_list, farm_send
+        page = MagicMock()
+        self.assertFalse(farm_send.send_rows(page, 898, ["101"])["ok"])
+        self.assertFalse(farm_list.start_farm_list(page, list_id=898)["started"])
+        self.assertEqual(page.mock_calls, [])
 
 
 class UpdateSlotTroopsUiTests(unittest.TestCase):

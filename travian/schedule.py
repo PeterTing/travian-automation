@@ -78,3 +78,41 @@ def reschedule_automation_after_finish(name: str, *, now: float | None = None) -
         data.setdefault("clocks", {})[clock] = due
 
     update(mutate)
+
+# The single clock for routine sending. The separate send browser and the check-lane
+# cover both consult this persisted clock; neither decides its own sending rhythm.
+START_ALL_INTERVAL_SECONDS = 10 * 60
+START_ALL_SHORT_INTERVAL_SECONDS = 5 * 60
+START_ALL_RETRY_SECONDS = 60
+_START_ALL_LOCK = __import__("threading").RLock()
+
+
+def _start_all_state() -> dict:
+    from travian.store import load
+    value = (load().get("clocks") or {}).get("start_all")
+    return dict(value) if isinstance(value, dict) else {"next_at": float(value or 0)}
+
+
+def start_all_due(now: float | None = None) -> tuple[bool, float]:
+    now = time.time() if now is None else float(now)
+    nxt = float(_start_all_state().get("next_at") or 0)
+    return now >= nxt, nxt
+
+
+def schedule_start_all(now: float, *, success: bool, partial: bool = False, oasis_refused: bool = False) -> float:
+    from travian.store import update
+    if success:
+        # Keep the cadence aligned to the start of the press so UI duration does not drift it.
+        # If idle oasis rows were refused, the same clock brings the next Start all forward.
+        delay = START_ALL_SHORT_INTERVAL_SECONDS if oasis_refused else START_ALL_INTERVAL_SECONDS
+    else:
+        delay = START_ALL_RETRY_SECONDS
+    nxt = float(now) + delay
+
+    def mutate(data):
+        data.setdefault("clocks", {})["start_all"] = {
+            "next_at": nxt, "last_at": float(now), "success": bool(success), "partial": bool(partial)
+        }
+
+    update(mutate)
+    return nxt

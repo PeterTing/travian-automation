@@ -33,8 +33,8 @@ class SurplusHoldBackoffTests(unittest.TestCase):
     def setUp(self):
         # v=18818: oasis list 898 uses t6; manual fat 1949 wants t4/t5/t6 but t6 surplus is 0.
         self.lists = [
-            {"id": 898, "name": "oasis-wood-crop", "village_id": 18818},
-            {"id": 1949, "name": "fat", "village_id": 18818},
+            {"id": 898, "name": "oasis-wood-crop", "village_id": 18818, "sort_index": 0},
+            {"id": 1949, "name": "fat", "village_id": 18818, "sort_index": 1},
         ]
         self.rows = [
             _slot(898, 1, 18818, {'t6': 5}, oasis=True),
@@ -72,23 +72,16 @@ class SurplusHoldBackoffTests(unittest.TestCase):
                 return None
         return Page()
 
-    def test_surplus_held_fat_list_backs_off_instead_of_retrying_every_round(self):
+    def test_oasis_and_fat_lists_share_one_start_all_clock(self):
         lane = SendLane(clock=lambda: NOW)
-        lane_module.send_round(self.page(), lane, notify=lambda t: None, clock=lambda: NOW, rng=MidRng())
-        self.assertIn(('898', [1]), self.sent)  # oasis still sent
-        self.assertNotIn('1949', [lid for lid, _ in self.sent])
-        self.assertIn('1949', lane.backoff)
-        self.assertGreaterEqual(lane.backoff['1949'], NOW + 300)
-        self.assertLessEqual(lane.backoff['1949'], NOW + 420)
-        self.assertNotIn('898', lane.backoff)
-        reads_after_first = len(self.surplus_reads)
-        # Next ~3 minutes of rounds (every ~25 s): the held fat list is not re-read.
+        wake = lane_module.send_round(self.page(), lane, notify=lambda t: None, clock=lambda: NOW, rng=MidRng())
+        self.assertEqual(self.sent, [('898', ['1']), ('1949', ['2'])])
+        self.assertEqual(lane.backoff, {})
+        self.assertEqual(wake, NOW + 600)
         for step in range(1, 8):
             lane_module.send_round(self.page(), lane, notify=lambda t: None, clock=lambda s=step: NOW + 25 * s, rng=MidRng())
-        self.assertEqual(len(self.surplus_reads), reads_after_first)
-        # After the backoff it is checked once more.
-        lane_module.send_round(self.page(), lane, notify=lambda t: None, clock=lambda: NOW + 430, rng=MidRng())
-        self.assertEqual(len(self.surplus_reads), reads_after_first + 1)
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.surplus_reads, [])
 
     def test_oasis_list_is_never_backed_off_by_surplus_hold(self):
         lane = SendLane(clock=lambda: NOW)

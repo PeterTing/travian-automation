@@ -153,7 +153,7 @@ class TestFastEditSlotInPageDriver(unittest.TestCase):
     def test_single_ipc_fast_path_succeeds_and_records_timing(self) -> None:
         from travian.modules.farm_list_ui import (
             _FAST_EDIT_SLOT_JS,
-            edit_slot_troops_ui,
+            _edit_slot_troops_ui_raw as edit_slot_troops_ui,
             reset_ui_timing,
             format_ui_timing,
         )
@@ -204,7 +204,7 @@ class TestFastEditSlotInPageDriver(unittest.TestCase):
         self.assertIn("verify=60ms", summary)
 
     def test_fast_path_fallback_on_miss(self) -> None:
-        from travian.modules.farm_list_ui import _FAST_EDIT_SLOT_JS, edit_slot_troops_ui
+        from travian.modules.farm_list_ui import _FAST_EDIT_SLOT_JS, _edit_slot_troops_ui_raw as edit_slot_troops_ui
 
         fast_called = []
 

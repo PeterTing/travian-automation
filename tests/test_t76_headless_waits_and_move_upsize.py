@@ -154,61 +154,13 @@ class SendRowsClickBudgetTests(unittest.TestCase):
         )
         self.assertLess(worst, farm_rules.ROW_LIMIT_SECONDS)
 
-    def test_send_rows_scrolls_before_expect_request_and_caps_click_timeout(self):
-        events = []
-        button = _FakeLocator(count_values=[1], click_exc=TimeoutError("slow click"))
-        orig_scroll = button.scroll_into_view_if_needed
-        def _rec_scroll(timeout=None):
-            events.append(("scroll", timeout))
-            return orig_scroll(timeout=timeout)
-        button.scroll_into_view_if_needed = _rec_scroll
-
-        orig_eval = button.evaluate
-        def _rec_eval(script):
-            events.append(("eval", script))
-            return orig_eval(script)
-        button.evaluate = _rec_eval
-
-        wrapper = _FakeLocator(attrs={"child:.farmListHeader button.startFarmList": button})
-
-        class _FakeSendPage:
-            def __init__(self):
-                self._route_cb = None
-
-            def route(self, pattern, cb):
-                self._route_cb = cb
-
-            def unroute(self, pattern, cb):
-                self._route_cb = None
-
-            @contextmanager
-            def expect_request(self, pattern, timeout=None):
-                events.append(("expect_request", timeout))
-                fake_resp = SimpleNamespace(json=lambda: {"raids": [{"slotId": "10", "failed": False}]})
-                fake_req = SimpleNamespace(
-                    post_data_json={"action": "startFarmList", "lists": [{"id": 7, "targets": [10]}]},
-                    response=lambda: fake_resp,
-                )
-                yield SimpleNamespace(value=fake_req)
-                if self._route_cb:
-                    self._route_cb(SimpleNamespace(continue_=lambda: None, abort=lambda: None), fake_req)
-
-            def wait_for_timeout(self, ms):
-                pass
-
-        page = _FakeSendPage()
-        with patch.object(farm_list, "_ensure_farm_list_expanded", return_value=True), \
-             patch.object(farm_list, "_farm_list_wrapper", return_value=wrapper), \
-             patch.object(farm_list, "_raids_from_send", return_value={"raids_sent": 1, "arrivals": []}), \
-             patch.object(farm_send, "_select_only", return_value={"missing": [], "checked": ["10"], "before": []}), \
-             patch.object(farm_send, "check_send_body", return_value={"ok": True, "whole": False}):
-            out = farm_send.send_rows(page, 7, ["10"], timeout_ms=4_800)
-
-        self.assertTrue(out["ok"])
-        self.assertEqual(events[0][0], "scroll")
-        self.assertEqual(events[1], ("expect_request", 4_800))
-        self.assertEqual(button.click_calls, [(1_500, True)])
-        self.assertEqual(events[2], ("eval", "node => node.click()"))
+    def test_retired_per_list_sender_never_touches_the_page(self):
+        from unittest.mock import MagicMock
+        from travian.modules import farm_list, farm_send
+        page = MagicMock()
+        self.assertFalse(farm_send.send_rows(page, 898, ["101"])["ok"])
+        self.assertFalse(farm_list.start_farm_list(page, list_id=898)["started"])
+        self.assertEqual(page.mock_calls, [])
 
 
 class FullBagMoveUpsizeOrderTests(unittest.TestCase):

@@ -83,6 +83,8 @@ class TestT71OasisPostClearRed(unittest.TestCase):
             patch.object(fl, "deactivate_slot", lambda page, lid, sid: deactivated.append((lid, sid)) or "closed"),
             patch.object(fs, "send_rows", lambda page, lid, sids, **kw: sent.append((str(lid), sids)) or {"ok": True, "raids_sent": len(sids), "arrivals": []}),
         ):
+            # The planner closes this detected red row; Start all only sends active rows.
+            slot["active"] = False
             fs.send_round(Page(), lane, notify=alerts.append, clock=lambda: now)
 
         # Phase 2 single-owner: send lane never closes rows; check-lane planner owns closing and re-clearing.

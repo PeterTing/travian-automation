@@ -31,6 +31,8 @@ class _Loc:
             return 1
         if "td.addTarget" in self.sel:
             return 1
+        if 'input[name="t1"]' in self.sel:
+            return 1
         return 0
 
     def select_option(self, value):
@@ -154,7 +156,9 @@ class AddTargetDiagOrderingTest(unittest.TestCase):
             st.enter_context(patch("travian.modules.farm_list_ui.wait_dialogs_closed", lambda *a, **k: False))
             st.enter_context(patch("travian.modules.farm_list_ui.dismiss_open_dialogs", lambda *a, **k: None))
             st.enter_context(contextlib.redirect_stdout(buf))
-            ok = dead_farm._add_slot_to_managed_list_ui(
+            # UI diagnostic behavior below the troop validation gateway.
+            import inspect
+            ok = inspect.unwrap(dead_farm._add_slot_to_managed_list_ui)(
                 page, 2279, "auto-dead-probe", x=134, y=-83, unit="t1", troops=5, active=active
             )
         return page, ok, buf.getvalue()
