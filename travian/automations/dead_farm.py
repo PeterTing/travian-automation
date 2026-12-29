@@ -729,20 +729,37 @@ def _create_managed_farm_list_ui(page, village_id: int, list_name: str, *, list_
     btn = page.locator("button.createFarmList")
     if btn.count() == 0 or not _click_locator(btn.first):
         return False
-    _dlgs = page.locator(".dialogWrapper, .dialogV2, .dialog")
+    # Pick the visible dialog holding input[name="listName"] so a stale/hidden
+    # .dialogWrapper cannot trap Locator.evaluate for 30s on create:auto-dead-20+.
+    _dlgs = page.locator('.dialogWrapper:has(input[name="listName"]), .dialogV2:has(input[name="listName"]), .dialog:has(input[name="listName"])')
     dlg = getattr(_dlgs, "last", _dlgs.first)
     name_inp = dlg.locator('input[name="listName"]')
     vid_sel = dlg.locator('select[name="villageId"]')
     save_btn = dlg.locator('button[type="submit"].save, button.save')
-    for _p in range(25):
-        if name_inp.count() > 0 and vid_sel.count() > 0 and save_btn.count() > 0:
-            break
-        page.wait_for_timeout(80)
+    for _p in range(40):
+        try:
+            if name_inp.count() > 0 and vid_sel.count() > 0 and save_btn.count() > 0:
+                if not hasattr(name_inp.first, "is_visible") or name_inp.first.is_visible():
+                    break
+        except Exception:
+            pass
+        page.wait_for_timeout(100)
     if name_inp.count() == 0 or vid_sel.count() == 0 or save_btn.count() == 0:
         _dismiss_open_dialogs(page)
         return False
-    _set_input(name_inp.first, list_name)
-    vid_sel.first.select_option(str(int(village_id)))
+    try:
+        if hasattr(name_inp.first, "fill"):
+            name_inp.first.fill(str(list_name), timeout=5_000)
+        else:
+            _set_input(name_inp.first, list_name)
+        vid_sel.first.select_option(str(int(village_id)))
+    except Exception:
+        try:
+            _set_input(name_inp.first, list_name)
+            vid_sel.first.select_option(str(int(village_id)))
+        except Exception:
+            _dismiss_open_dialogs(page)
+            return False
     # Default every newly created farm list to "report only on losses" (只建立有損失的報告)
     only_losses = dlg.locator('input[name="onlyLosses"]')
     if only_losses.count() > 0:
@@ -1664,6 +1681,7 @@ def apply_tiered_sync_plan(
     store: DeadFarmStore | None = None,
     server: str | None = None,
     max_seconds: float = 180.0,
+    preserve_order: bool = False,
 ) -> dict[str, Any]:
     """Apply a TieredSyncPlan to bot-managed auto-dead-* farm lists in-game.
 
@@ -1764,7 +1782,8 @@ def apply_tiered_sync_plan(
     consec_del_fail = 0
     from travian.modules.dead_farm_sync import prioritize_tiered_actions
     started_at = time.monotonic()
-    for act in prioritize_tiered_actions(list(sync_plan.actions)):
+    ordered_actions = list(sync_plan.actions) if preserve_order else prioritize_tiered_actions(list(sync_plan.actions))
+    for act in ordered_actions:
         if act.action == "noop":
             continue
         if applied >= max_actions or (max_seconds > 0 and (time.monotonic() - started_at) >= max_seconds):
@@ -4152,6 +4171,7 @@ def run_dead_farm_cycle(
                 map_radius=map_radius,
                 max_probe_wave_troops=max_probe_wave,
                 max_wave_troops=max_wave,
+                max_rebalances=15,
             )
             for _tvid, _src, _dst, _u, _n in _rb_moves:
                 _t = _rb_targets.get(int(_tvid))
@@ -4463,14 +4483,21 @@ def run_dead_farm_cycle(
                 excluded_village_ids=excluded_vids,
                 waiting_list_name=pending_list_name,
                 existing_list_names=lists_by_vid.get(int(_vid), set()),
-                keep_active_village_ids={
-                    int(o.target_village_id)
-                    for o in (
-                        list(per_village_plans[_vid].tiered_allocations)
-                        + list(per_village_plans[_vid].probe_allocations)
+                keep_active_village_ids=(
+                    {int(_k) for _k, _vact in _cur_active.items() if _vact}
+                    | (
+                        {
+                            int(o.target_village_id)
+                            for o in (
+                                list(per_village_plans[_vid].tiered_allocations)
+                                + list(per_village_plans[_vid].probe_allocations)
+                            )
+                            if getattr(o, "haul_source", "") == "raid_history_full_upsize"
+                        }
+                        if int(_vid) in per_village_plans
+                        else set()
                     )
-                    if getattr(o, "haul_source", "") == "raid_history_full_upsize"
-                } if int(_vid) in per_village_plans else set(),
+                ),
             )
             _surplus_budgets[int(_vid)] = dict(_budget)
             sync_plans[_vid] = _new_plan
@@ -4963,6 +4990,7 @@ def run_dead_farm_cycle(
                     max_seconds=150.0,
                     store=db,
                     server=server,
+                    preserve_order=True,
                 )
             except Exception as _sync_exc:
                 print(f"dead_farm: sync pass4b error village={vid} {type(_sync_exc).__name__}: {_sync_exc}", flush=True)

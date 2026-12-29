@@ -755,10 +755,45 @@ def _lootable_of(tgt: dict | None) -> int:
             raw = json.loads(raw)
         except ValueError:
             raw = {}
+    if not isinstance(raw, dict):
+        return 0
+    if raw.get("lootable") is not None:
+        try:
+            return max(0, int(raw.get("lootable") or 0))
+        except (TypeError, ValueError):
+            return 0
     try:
-        return int((raw or {}).get("lootable") or 0)
+        cranny = max(0, int(raw.get("cranny") or 0))
+        vals = [max(0, int(raw.get(k) or 0)) for k in ("wood", "clay", "iron", "crop")]
+        if any(v > 0 for v in vals):
+            return sum(max(0, v - cranny) for v in vals)
+        return max(0, int(raw.get("total") or 0) - cranny * 4)
     except (TypeError, ValueError):
         return 0
+
+
+def _latest_green_haul(db_path, server: str, tvid: int, slot: dict | None = None) -> int:
+    if slot:
+        h = _latest_haul(slot)
+        if h is not None and h > 0 and _sword(slot) not in ("red", "yellow"):
+            return int(h)
+    if not tvid:
+        return 0
+    try:
+        with _conn(db_path) as conn:
+            row = conn.execute(
+                "SELECT haul_total, sword_color FROM raid_history WHERE server = ? AND village_id = ? "
+                "ORDER BY raided_at DESC LIMIT 1",
+                (server, int(tvid)),
+            ).fetchone()
+    except sqlite3.Error:
+        return 0
+    if not row:
+        return 0
+    sword = str(row[1] or "").strip().lower()
+    if sword in ("red", "yellow"):
+        return 0
+    return max(0, int(row[0] or 0))
 
 
 def resolve_lingering_inactive(
@@ -814,17 +849,26 @@ def resolve_lingering_inactive(
             and not str(tgt.get("fail_reason") or "").startswith("zero_haul_cranny")
             and is_residence_demolished(tgt, demolished_vids=(ctx or {}).get('cata_demolished'))
         )
+        _loot_now = _lootable_of(tgt)
+        _green_haul_now = _latest_green_haul(db_path, server, tvid, slot)
+        _has_loot_proof = _loot_now > 0 or _green_haul_now > 0
         if (
             colour not in ("red", "yellow")
-            and _lootable_of(tgt) > 0
+            and _has_loot_proof
             and (_latest_raid_full(db_path, server, tvid) or _ready_demolished)
         ):
             _reopen_reason = "full_bag_reopen" if _latest_raid_full(db_path, server, tvid) else "demolished_ready_reopen"
             out.append({**d, "disposition": "reopen", "reason": _reopen_reason,
-                        "detail": f"lootable={_lootable_of(tgt)}; was {d.get('reason')}"})
+                        "detail": f"lootable={_loot_now} last_green_haul={_green_haul_now}; was {d.get('reason')}"})
             continue
+        _run_cnt = _int(d.get("running"), 0) or 0
+        _mv_prefix = (
+            f"pending move to auto-dead-waiting (running={_run_cnt})"
+            if _run_cnt > 0
+            else "lingering disabled row queued for auto-dead-waiting"
+        )
         out.append({**d, "disposition": "move_waiting", "reason": d.get("reason"),
-                    "detail": f"lingering disabled row moved to auto-dead-waiting; {d.get('detail') or ''}"})
+                    "detail": f"{_mv_prefix}; {d.get('detail') or ''}"})
     return out
 
 def save_reasons(db_path, server: str, decisions: list[dict], now: float) -> None:

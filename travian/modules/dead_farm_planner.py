@@ -450,9 +450,17 @@ def evaluate_village_unit_option(
         cap = int(max_wave_troops)
         if haul_source == "raid_history_full_upsize" and raw_haul > float(cap * carry_per_unit):
             # High-loot full-bag targets (e.g. 100k+ lootable hitting 7500/7500 at 100 troops)
-            # must be allowed to scale past the routine 100-troop cap when the village has troops.
+            # must be allowed to scale past the routine 100-troop cap when the village has idle troops.
+            # available_troops are ALREADY idle at home (in-flight waves are already subtracted), so
+            # dividing available_troops by waves_in_flight double-counted in-flight waves and trapped
+            # long-distance full-bag targets at 100 forever.
             avail_u = int((village.available_troops or {}).get(unit, 0) or 0)
-            sustain_cap = max(cap, avail_u // max(1, waves_in_flight)) if avail_u > 0 else cap
+            roster_u = int((getattr(village, "roster_troops", None) or {}).get(unit, 0) or 0)
+            sustain_cap = max(
+                cap,
+                avail_u // 2 if avail_u > 0 else cap,
+                roster_u // max(1, waves_in_flight) if roster_u > 0 else cap,
+            )
             cap = max(cap, min(1000, sustain_cap, max(unit_floor, int(raw_haul // carry_per_unit))))
         if cap < unit_floor:
             return None
@@ -1261,6 +1269,7 @@ def rebalance_surplus_blocked_allocations(
     map_radius: int = 200,
     max_probe_wave_troops: int = 50,
     max_wave_troops: int = 100,
+    max_rebalances: int | None = None,
 ) -> tuple[dict[int, PerVillagePlan], list[tuple[int, int, int, str, int]]]:
     """Move qualified dead farms the nearest raider cannot staff to a raider that can.
 
@@ -1403,6 +1412,7 @@ def rebalance_surplus_blocked_allocations(
         _place(int(opt.target_village_id), src, holder, stage, alt)
         moves.append((int(opt.target_village_id), src, holder, str(alt.unit), int(alt.wave_troops)))
 
+    new_cross_rebalances = 0
     for src, opt, stage in still_blocked:
         target = targets_by_vid.get(int(opt.target_village_id))
         if target is None:
@@ -1417,6 +1427,8 @@ def rebalance_surplus_blocked_allocations(
                 _place(int(opt.target_village_id), src, src, stage, src_alt)
                 moves.append((int(opt.target_village_id), src, src, str(src_alt.unit), int(src_alt.wave_troops)))
                 continue
+        if max_rebalances is not None and new_cross_rebalances >= int(max_rebalances):
+            continue
         tx, ty = int(target["x"]), int(target["y"])
         candidates = sorted(
             (v for v in by_vid.values() if int(v.village_id) != src and int(v.village_id) in plans),
@@ -1440,6 +1452,7 @@ def rebalance_surplus_blocked_allocations(
                 break
         if best_choice is not None:
             _uo, _d, _dv, dest, best = best_choice
+            new_cross_rebalances += 1
             budget = left[int(dest.village_id)]
             budget[str(best.unit)] -= max(1, int(best.wave_troops or 0))
             if stage == "probe":

@@ -199,9 +199,9 @@ _FAST_EDIT_SLOT_JS = r"""async (arg) => {
     editBtn.click();
     const tMenu = performance.now();
 
-    // 5. Poll in-page for Edit dialog with primaryUnit input
+    // 5. Poll in-page for Edit dialog with primaryUnit input (up to ~8.1s for slow server)
     let dlg = null;
-    for (let p = 0; p < 50; p++) {
+    for (let p = 0; p < 180; p++) {
         const inputs = [...document.querySelectorAll('input.unitAmount[name="' + primaryUnit + '"], input[name="' + primaryUnit + '"]')]
             .filter((i) => visible(i) && i.closest('.dialogWrapper, .dialogV2, .dialog, [role=dialog]'));
         if (inputs.length) {
@@ -234,7 +234,7 @@ _FAST_EDIT_SLOT_JS = r"""async (arg) => {
     if (!saveBtn) return {ok: false, reason: 'no_save_btn', fallback: true};
     saveBtn.click();
     const tSave = performance.now();
-    for (let p = 0; p < 50; p++) {
+    for (let p = 0; p < 180; p++) {
         const openDlgs = [...document.querySelectorAll('.dialogWrapper, .dialogV2, .dialog')].filter(visible);
         if (!openDlgs.length) break;
         await sleep(50);
@@ -244,7 +244,7 @@ _FAST_EDIT_SLOT_JS = r"""async (arg) => {
     // 8. Optional in-page DOM verify (matches Travian T4.6 <i class="unit_small tribe3 t4">)
     if (verifyDom) {
         let matched = false;
-        for (let p = 0; p < 40; p++) {
+        for (let p = 0; p < 80; p++) {
             const curInp = document.querySelector('input[data-slot-id="' + slotId + '"]');
             const curRow = curInp ? (curInp.closest('tr.slot') || curInp.closest('tr')) : null;
             if (curRow) {
