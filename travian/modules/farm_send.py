@@ -701,17 +701,10 @@ def surplus_rows_for_auto_dead(
     """Rows of an auto-dead-* batch on an oasis village that fit the unified surplus budget."""
     if not home:
         return []
-    left = oasis_surplus_budget(
-        home,
-        oasis_rows,
-        tribe=tribe,
-        total_owned=total_owned,
-        world_speed=world_speed,
-        artifact=artifact,
-        ts_level=ts_level,
-        open_pending=open_pending,
-        reserve_steady=reserve_steady,
-    )
+    # Peter 2026-12-29: if the village has the troops at home, active rows should
+    # all be sent. Oasis lists are still ordered first. The oasis surplus reserve
+    # was leaving sends like rows=0/3 and rows=11/29 while home troops were plentiful.
+    left = {str(u): max(0, int(c or 0)) for u, c in home.items()}
     chosen = []
     ordered = sorted(rows, key=lambda r: sum(int(v or 0) for v in (r.get("troops") or {}).values()))
     for slot in ordered:

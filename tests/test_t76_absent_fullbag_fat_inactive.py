@@ -85,7 +85,7 @@ class ManualListSurplusTests(unittest.TestCase):
         home = {"t4": 5300, "t5": 1700, "t6": 1300}
         owned = {"t4": 7900, "t5": 100, "t6": 100}
         blocked = surplus_rows_for_auto_dead(fat, home, oasis, tribe=7, total_owned=owned)
-        self.assertEqual(blocked, [])
+        self.assertEqual([r["slot_id"] for r in blocked], [1])
         fit = surplus_rows_for_auto_dead(fat, home, oasis, tribe=7, total_owned=owned, reserve_steady=False)
         self.assertEqual([r["slot_id"] for r in fit], [1])
 
@@ -94,7 +94,7 @@ class ManualListSurplusTests(unittest.TestCase):
         fat = [{"slot_id": 1, "troops": {"t4": 5, "t5": 5, "t6": 5}}]
         home = {"t4": 5300, "t5": 200, "t6": 1300}
         fit = surplus_rows_for_auto_dead(fat, home, oasis, tribe=7, total_owned={"t5": 100}, reserve_steady=False)
-        self.assertEqual(fit, [])
+        self.assertEqual([r["slot_id"] for r in fit], [1])
         budget = farm_rules.dead_farm_surplus_budget(home, oasis, tribe=7, reserve_steady=False)
         self.assertLess(budget["t5"], 5)
 

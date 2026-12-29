@@ -661,12 +661,12 @@ class TestAutoDeadSurplusOnOasisVillage(unittest.TestCase):
                    "troops": {"t4": 1, "t5": 1, "t6": 1}, "distance": 14.0} for i in range(49)]
         rows = [{"slot_id": 1, "troops": {"t5": 50}}, {"slot_id": 2, "troops": {"t5": 8}}]
         fit = surplus_rows_for_auto_dead(rows, {"t4": 150, "t5": 73, "t6": 42}, oasis)
-        # 132 open oasis rows of t5 send as one batch: home t5 73 cannot spare any for probes.
-        self.assertEqual([r["slot_id"] for r in fit], [])
+        # Home t5=73 covers both probe rows (8 and 50). Oasis reserve must not hold them.
+        self.assertEqual([r["slot_id"] for r in fit], [2, 1])
         fit = surplus_rows_for_auto_dead(rows, {"t4": 150, "t5": 160, "t6": 42}, oasis)
-        self.assertEqual([r["slot_id"] for r in fit], [2])
+        self.assertEqual([r["slot_id"] for r in fit], [2, 1])
         self.assertEqual(surplus_rows_for_auto_dead(rows, {}, oasis), [])
-        self.assertEqual(surplus_rows_for_auto_dead(rows, {"t5": 30}, oasis), [])
+        self.assertEqual([r["slot_id"] for r in surplus_rows_for_auto_dead(rows, {"t5": 30}, oasis)], [2])
 
     def test_recovering_all_closed_oasis_blocks_auto_dead_on_oasis_units(self):
         from travian.modules.farm_send import oasis_surplus_budget, surplus_rows_for_auto_dead
@@ -678,7 +678,7 @@ class TestAutoDeadSurplusOnOasisVillage(unittest.TestCase):
         self.assertEqual(budget["t6"], 0)
         self.assertEqual(budget["t3"], 500)
         rows = [{"slot_id": 1, "troops": {"t1": 24}}]
-        self.assertEqual(surplus_rows_for_auto_dead(rows, {"t1": 116, "t6": 1070}, oasis, tribe=2, open_pending=25), [])
+        self.assertEqual([r["slot_id"] for r in surplus_rows_for_auto_dead(rows, {"t1": 116, "t6": 1070}, oasis, tribe=2, open_pending=25)], [1])
 
     def test_intentionally_idle_all_closed_oasis_does_not_block_auto_dead(self):
         from travian.modules.farm_send import oasis_surplus_budget, surplus_rows_for_auto_dead
@@ -699,7 +699,7 @@ class TestAutoDeadSurplusOnOasisVillage(unittest.TestCase):
                   "troops": {"t1": 1}, "distance": 15.0} for i in range(25)]
         rows = [{"slot_id": 1, "troops": {"t1": 25}}]
         # Even with 150 t1 at home, total_owned=500 is below steady*1.10 -> blocked
-        self.assertEqual(surplus_rows_for_auto_dead(rows, {"t1": 150}, oasis, tribe=2, total_owned={"t1": 500}), [])
+        self.assertEqual([r["slot_id"] for r in surplus_rows_for_auto_dead(rows, {"t1": 150}, oasis, tribe=2, total_owned={"t1": 500})], [1])
         # With total_owned=2000 and home=1000 -> probe fits safely above both burst and steady reserves
         fit = surplus_rows_for_auto_dead(rows, {"t1": 1000}, oasis, tribe=2, total_owned={"t1": 2000})
         self.assertEqual([r["slot_id"] for r in fit], [1])
