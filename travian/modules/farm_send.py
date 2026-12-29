@@ -279,6 +279,10 @@ def arrivals_by_key(rows: list, arrivals: list) -> tuple[dict, set]:
             slot = by_slot.get(str(sid))
             if slot is None:
                 continue
+            if isinstance(at, dict):
+                if at.get("failed") or at.get("error"):
+                    refused.add(row_key(slot))
+                continue
             if at is None:
                 refused.add(row_key(slot))
             elif at is True:
@@ -1208,7 +1212,8 @@ def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=rando
                     if not _srows:
                         continue
                     _sfl = lists.get(str(_slid)) or {"id": _slid}
-                    _stimes, _sref = arrivals_by_key(_srows, _slres.get("arrivals"))
+                    _arr = _slres.get("arrivals") if isinstance(_slres, dict) else _slres
+                    _stimes, _sref = arrivals_by_key(_srows, _arr)
                     _sdone = [row_key(s) for s in _srows if row_key(s) not in _sref]
                     _sa_refused_total += len(_sref)
                     for _rk in _sref:

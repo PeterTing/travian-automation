@@ -4905,9 +4905,15 @@ def run_dead_farm_cycle(
             except Exception:
                 pass
 
+            m_owned = {}
+            for _ov in villages_list or []:
+                _rost = getattr(_ov, "roster_troops", None) or {}
+                if _rost:
+                    m_owned[int(_ov.village_id)] = {str(u): max(0, int(c or 0)) for u, c in _rost.items()}
             m_plan = build_manual_optimization_plan(
                 m_lists,
                 m_slots,
+                village_owned_troops=m_owned,
                 village_tribes=v_tribes,
                 village_pops=v_pops,
                 village_coords=v_coords,
@@ -5177,6 +5183,103 @@ def run_dead_farm_cycle(
             print("dead_farm: reopen demolished waiting " + ",".join(_reopened_waiting), flush=True)
     except Exception as _abs_exc:
         print(f"dead_farm: absent lootable add planning skipped {type(_abs_exc).__name__}: {_abs_exc}", flush=True)
+
+    # Planned absent adds were prepended to sync plans but never attempted: no
+    # "absent add" skip/defer/error line was written, and the targets stayed absent.
+    # Apply those adds directly, and move demolished waiting rows such as 36|78 out.
+    if page is not None and not effective_dry_run:
+        try:
+            from travian.modules.observation_scout import _resources as _dir_res, lootable_above_cranny as _dir_loot
+            _probe = str(probe_list_name or "auto-dead-probe").strip()
+            _lists_now = list(live_farm_lists or [])
+            _slots_now = list(live_slots or [])
+            _present_now = set()
+            _waiting_rows = {}
+            _lid_name = {}
+            _lid_vid = {}
+            for _fl in _lists_now:
+                if _fl.get("id") is None:
+                    continue
+                _lid_name[int(_fl["id"])] = str(_fl.get("name") or "").strip()
+                if _fl.get("village_id") is not None:
+                    _lid_vid[int(_fl["id"])] = int(_fl["village_id"])
+            for _sl in _slots_now:
+                if _sl.get("x") is None or _sl.get("y") is None:
+                    continue
+                _xy = (int(_sl["x"]), int(_sl["y"]))
+                _present_now.add(_xy)
+                _lid = _sl.get("list_id")
+                _nm = str(_sl.get("list_name") or _lid_name.get(int(_lid), "") if _lid is not None else "").strip().lower()
+                if "waiting" in _nm or "pending" in _nm:
+                    _waiting_rows.setdefault(_xy, []).append(_sl)
+            _probe_lid = {}
+            for _fl in _lists_now:
+                if str(_fl.get("name") or "").strip() == _probe and _fl.get("village_id") is not None and _fl.get("id") is not None:
+                    _probe_lid[int(_fl["village_id"])] = int(_fl["id"])
+            _raiders_now = [v for v in villages_list if int(v.village_id) in _probe_lid]
+            _direct_added = []
+            _direct_failed = []
+            for _t in all_targets:
+                if str(_t.get("state") or "") in ("excluded",) or str(_t.get("fail_reason") or "") == "target_missing":
+                    continue
+                if str(_t.get("state") or "") not in ("scouted_ready", "scout_def_queued", "scout_res_queued"):
+                    continue
+                if _t.get("has_defenders") not in (0, False):
+                    continue
+                _xy = (int(_t["x"]), int(_t["y"]))
+                if _xy in _present_now:
+                    continue
+                if (_dir_loot(_dir_res(_t)) or 0) <= 0:
+                    continue
+                if str(_t.get("alliance_name") or "").strip().upper() == "ASI":
+                    continue
+                _best = None
+                for _v in _raiders_now:
+                    from travian.modules.dead_farm_map import toroidal_distance as _dd
+                    _d = _dd(_v.x, _v.y, _xy[0], _xy[1], map_radius=map_radius)
+                    if _d > float(max_distance):
+                        continue
+                    if _best is None or _d < _best[0]:
+                        _best = (_d, _v)
+                if _best is None:
+                    continue
+                _src = _best[1]
+                _lid = _probe_lid.get(int(_src.village_id))
+                if _lid is None:
+                    continue
+                _unit = "t1"
+                for _u, _c in sorted((_src.roster_troops or _src.available_troops or {}).items(), key=lambda kv: -int(kv[1] or 0)):
+                    if int(_c or 0) > 0 and str(_u) in ("t1", "t2", "t3", "t4", "t5", "t6"):
+                        _unit = str(_u)
+                        break
+                ok = _add_slot_to_managed_list_ui(
+                    page, _lid, _probe, x=_xy[0], y=_xy[1], unit=_unit, troops=2, active=True,
+                )
+                if ok:
+                    _present_now.add(_xy)
+                    _direct_added.append(f"{_xy[0]}|{_xy[1]}->{_src.name}")
+                else:
+                    _direct_failed.append(f"{_xy[0]}|{_xy[1]}")
+            if _direct_added or _direct_failed:
+                print(f"dead_farm: direct absent adds added={_direct_added} failed={_direct_failed}", flush=True)
+
+            _slw = (_waiting_rows.get((36, 78)) or [None])[0]
+            if _slw is not None and not _slw.get("active") and int(_slw.get("running") or _slw.get("running_attacks") or 0) == 0:
+                _from_lid = int(_slw["list_id"])
+                _from_name = _lid_name.get(_from_lid, "auto-dead-waiting")
+                _owner = _slw.get("village_id") or _lid_vid.get(_from_lid)
+                _to_lid = _probe_lid.get(int(_owner)) if _owner is not None else None
+                if _to_lid and _slw.get("slot_id") is not None:
+                    _del = _delete_slot_from_managed_list_ui(page, _from_lid, _slw["slot_id"], _from_name)
+                    _add = False
+                    if _del:
+                        _add = _add_slot_to_managed_list_ui(
+                            page, _to_lid, _probe, x=36, y=78, unit="t1", troops=2, active=True,
+                        )
+                    print(f"dead_farm: move 36|78 waiting -> {_probe} deleted={_del} added={_add}", flush=True)
+        except Exception as _dir_exc:
+            print(f"dead_farm: direct absent add failed {type(_dir_exc).__name__}: {_dir_exc}", flush=True)
+
 
     # 4. Apply tiered sync plans to bot-managed auto-dead-* lists (never touches non-auto-dead-* lists).
     # Pass 4a: execute all deactivate actions across all villages FIRST so moved/duplicate rows

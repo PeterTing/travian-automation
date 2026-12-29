@@ -1147,14 +1147,12 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
                 else:
                     summary["errors"].append(f"deactivate:{_label(d)}")
                 continue
-            if running_attacks(sl):
-                if d.get("reason") == "duplicate_pending_delete":
-                    print(
-                        f"farm disposition skip delete {_label(d)} reason=duplicate_pending_delete "
-                        f"running={sl.get('running')} is_running={sl.get('is_running')} running_known={sl.get('running_known')}",
-                        flush=True,
-                    )
+            if running_attacks(sl) and d.get("reason") != "duplicate_pending_delete":
                 continue
+            if running_attacks(sl) and d.get("reason") == "duplicate_pending_delete" and d.get("active"):
+                continue
+            # Inactive duplicate rows do not send again. Delete them even while old waves
+            # are still returning, instead of logging duplicate_pending_delete every cycle.
             if _delete(page, d["list_id"], d["slot_id"]):
                 summary["deleted"].append(f"{_label(d)} ({d['reason']})")
                 actions += 1

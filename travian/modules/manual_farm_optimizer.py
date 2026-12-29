@@ -407,6 +407,7 @@ def build_manual_optimization_plan(
     village_pops: dict[int, float] | None = None,
     village_coords: dict[int, tuple[int, int]] | None = None,
     village_surplus_budgets: dict[int, dict[str, int]] | None = None,
+    village_owned_troops: dict[int, dict[str, int]] | None = None,
     snapshot_by_coord: dict[tuple[int, int], dict[str, Any]] | None = None,
     target_by_coord: dict[tuple[int, int], dict[str, Any]] | None = None,
     raid_metrics_by_vid: dict[int, RaidMetrics] | None = None,
@@ -1538,6 +1539,11 @@ def build_manual_optimization_plan(
                 continue
             svid = int(fl["village_id"])
             budget = village_surplus_budgets.get(svid)
+            owned = (village_owned_troops or {}).get(svid) or {}
+            if isinstance(owned, dict) and any(int(v or 0) > 0 for v in owned.values()):
+                # Cap and sizing use owned troops, not the momentary home count.
+                # Home drops to ~0 while waves are out and previously cut full-bag rows to 2.
+                budget = {str(u): max(0, int(c or 0)) for u, c in owned.items()}
             if not isinstance(budget, dict):
                 continue
             tribe = int((village_tribes or {}).get(svid) or 0)
