@@ -683,6 +683,7 @@ def verify_invariants(
     # 14. Active rows must not carry a unit with attack < 60 at a count of 1.
     low_attack_single = []
     try:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
         from travian.modules import troop_gateway as _gw
         from travian.modules import troop_ledger as _ledger
         tribes = {}
