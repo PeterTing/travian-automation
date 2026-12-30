@@ -1551,6 +1551,17 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         kinds[list_id] = kind
         counts[f"{kind}:{why}"] = counts.get(f"{kind}:{why}", 0) + 1
     print(f"farm kinds {counts} ownership={len(state['ownership'])} notice={len(entries)}", flush=True)
+    # Village managers run on the oasis-clear job, which finishes in about two
+    # minutes. The check round is sliced for hours and its end is often never
+    # reached, so the manager cannot wait there. Check-round tests call this
+    # function without a job, and they keep the older sword rules.
+    if job == "clear":
+        try:
+            from travian.modules.farm_manager import run_managers
+            run_managers(page, lists, slots, kinds, state)
+        except Exception as error:
+            print(f"farm manager failed: {type(error).__name__}: {error}", flush=True)
+
     from travian import browser_scheduler as _bs
     _slice = _bs.current_context()
     if _slice is not None:
