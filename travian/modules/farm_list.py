@@ -1555,7 +1555,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     # minutes. The check round is sliced for hours and its end is often never
     # reached, so the manager cannot wait there. Check-round tests call this
     # function without a job, and they keep the older sword rules.
-    if job == "clear":
+    from travian import browser_scheduler as _mgr_bs
+    if job == "clear" or (not job and _mgr_bs.current_context() is not None):
         try:
             from travian.modules.farm_manager import run_managers
             run_managers(page, lists, slots, kinds, state)
