@@ -1277,6 +1277,12 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                 planned_list_toggles.append((0 if is_mixed else 1, 0 if action == "close" else 1, str(lid), action))
 
             planned_oasis_closes.extend(plan_u["oasis_close"])
+            print(
+                f"farm manager plan village={vid} home={home_budget} next_round={use_next_round} "
+                f"decisions={plan_u['farm_decisions']} oasis_close={len(plan_u['oasis_close'])} "
+                f"ranked={plan_u['ranked_items'][:12]}",
+                flush=True,
+            )
 
         # Execute whole-list toggles with starvation protection:
         # 1) Always converge EVERY mixed non-oasis list first (uncapped) so mixed=0.
