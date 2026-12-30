@@ -1363,3 +1363,219 @@ def oasis_animals_active_without_clear(
             "animals": anim,
         })
     return violations
+
+
+def mixed_non_oasis_lists(
+    farm_lists: list,
+    slots: list,
+    *,
+    kinds: dict | None = None,
+) -> list[dict]:
+    """Patrol invariant: no non-oasis raidable list may mix active and inactive rows."""
+    from travian.modules.farm_rules import disabled_farm_list_ids, is_holding_list_name, is_oasis_list
+
+    disabled = {str(x) for x in disabled_farm_list_ids(farm_lists or [])}
+    rows_by_lid: dict[str, list[dict]] = {}
+    for sl in slots or []:
+        if sl.get("list_id") is not None:
+            rows_by_lid.setdefault(str(sl["list_id"]), []).append(sl)
+
+    violations: list[dict] = []
+    for fl in farm_lists or []:
+        lid = str(fl.get("id"))
+        if lid in disabled or is_holding_list_name(fl.get("name")):
+            continue
+        rs = rows_by_lid.get(lid) or []
+        if not rs:
+            continue
+        if ((kinds[lid] == "oasis") if (kinds and lid in kinds) else is_oasis_list(fl, rs)):
+            continue
+        act = sum(1 for s in rs if s.get("active"))
+        inact = len(rs) - act
+        if act > 0 and inact > 0:
+            violations.append({
+                "list_id": lid,
+                "list_name": str(fl.get("name") or lid),
+                "village_id": fl.get("village_id"),
+                "active_count": act,
+                "inactive_count": inact,
+            })
+    return violations
+
+
+def stalled_clear_queue_entries(
+    farm_lists: list,
+    rules_state: dict | None,
+    home_by_vid: dict[int, dict[str, int]],
+    *,
+    now: float | None = None,
+    min_age_seconds: float = 900.0,
+) -> list[dict]:
+    """Patrol invariant: no clear_queue entry may remain unattempted > 15 min when home troops exist."""
+    from travian.modules.farm_rules import disabled_farm_list_ids
+
+    import time as _time
+    ts = _time.time() if now is None else float(now)
+    disabled = {str(x) for x in disabled_farm_list_ids(farm_lists or [])}
+    vid_by_lid = {
+        str(fl.get("id")): fl.get("village_id")
+        for fl in (farm_lists or [])
+        if fl.get("id") is not None
+    }
+    queue = (rules_state or {}).get("clear_queue") or {}
+    violations: list[dict] = []
+    for key, entry in queue.items():
+        if not isinstance(entry, dict):
+            continue
+        lid = str(entry.get("list_id") or str(key).split(":", 1)[0])
+        if lid in disabled:
+            continue
+        if float(entry.get("attempted_at") or 0) > 0:
+            continue
+        queued_at = float(entry.get("queued_at") or 0)
+        if queued_at <= 0 or (ts - queued_at) <= min_age_seconds:
+            continue
+        vid = vid_by_lid.get(lid)
+        if vid is None:
+            continue
+        home = home_by_vid.get(int(vid)) or {}
+        if sum(int(v or 0) for v in home.values()) <= 0:
+            continue
+        violations.append({
+            "key": str(key),
+            "list_id": lid,
+            "village_id": int(vid),
+            "age_min": round((ts - queued_at) / 60.0, 1),
+            "was_active": bool(entry.get("was_active")),
+        })
+    violations.sort(key=lambda v: (-v["age_min"], v["key"]))
+    return violations
+
+
+def stuck_full_bag_rows(
+    farm_lists: list,
+    slots: list,
+    home_by_vid: dict[int, dict[str, int]],
+    *,
+    kinds: dict | None = None,
+    min_ratio: float = 0.95,
+) -> list[dict]:
+    """Patrol invariant: active full-bag non-oasis rows must be upsized when home troops exist."""
+    from travian.modules.farm_rules import disabled_farm_list_ids, is_holding_list_name, is_oasis_list
+
+    disabled = {str(x) for x in disabled_farm_list_ids(farm_lists or [])}
+    fl_by_lid = {str(fl.get("id")): fl for fl in (farm_lists or []) if fl.get("id") is not None}
+    violations: list[dict] = []
+    for sl in slots or []:
+        if not sl.get("active"):
+            continue
+        lid = str(sl.get("list_id") or "")
+        if lid in disabled:
+            continue
+        fl = fl_by_lid.get(lid) or {}
+        if is_holding_list_name(fl.get("name")):
+            continue
+        if ((kinds[lid] == "oasis") if (kinds and lid in kinds) else is_oasis_list(fl, [sl])):
+            continue
+        haul = sl.get("last_raid_haul")
+        bmax = sl.get("last_raid_booty_max")
+        try:
+            haul_f = float(haul) if haul is not None else -1.0
+            bmax_f = float(bmax) if bmax is not None else 0.0
+        except (TypeError, ValueError):
+            continue
+        if bmax_f <= 0 or haul_f < bmax_f * min_ratio:
+            continue
+        vid = fl.get("village_id")
+        if vid is None:
+            continue
+        home = home_by_vid.get(int(vid)) or {}
+        troops = {u: int(n or 0) for u, n in (sl.get("troops") or {}).items() if int(n or 0) > 0}
+        if not troops:
+            continue
+        if not any(int(home.get(u, 0) or 0) > 0 for u in troops):
+            continue
+        violations.append({
+            "list_id": lid,
+            "village_id": int(vid),
+            "xy": f"{sl.get('x')}|{sl.get('y')}",
+            "troops": troops,
+            "last_raid": f"{int(haul_f)}/{int(bmax_f)}",
+        })
+    return violations
+
+
+def unadmitted_scouted_lootable_targets(
+    farm_lists: list,
+    slots: list,
+    targets: list[dict],
+    own_coords: list[tuple[int, int]],
+    *,
+    locked_player_ids: set[int] | tuple[int, ...] = (),
+    max_distance: float = 100.0,
+) -> list[dict]:
+    """Patrol invariant: scouted lootable targets (incl. Natars, excl. conquered living players) must be on a list."""
+    import json as _json
+    import math as _math
+    from travian.modules.farm_rules import disabled_farm_list_ids, is_holding_list_name, is_oasis_list
+    from travian.modules.farm_manager import _is_natar_target
+
+    disabled = {str(x) for x in disabled_farm_list_ids(farm_lists or [])}
+    fl_by_lid = {str(fl.get("id")): fl for fl in (farm_lists or []) if fl.get("id") is not None}
+    on_list: set[tuple[int, int]] = set()
+    for sl in slots or []:
+        lid = str(sl.get("list_id") or "")
+        if lid in disabled:
+            continue
+        fl = fl_by_lid.get(lid) or {}
+        if is_holding_list_name(fl.get("name")) or is_oasis_list(fl, [sl]):
+            continue
+        if sl.get("x") is not None and sl.get("y") is not None:
+            on_list.add((int(sl["x"]), int(sl["y"])))
+
+    locked = set(locked_player_ids or ())
+    violations: list[dict] = []
+    for d in targets or []:
+        if str(d.get("state") or "") != "scouted_ready":
+            continue
+        if d.get("alliance_id") == 19 or d.get("player_id") in locked or d.get("has_defenders"):
+            continue
+        if not d.get("last_scout_at"):
+            continue
+        is_natar = _is_natar_target(d.get("player_id"), d.get("player_name"))
+        if not is_natar:
+            if (d.get("inactive_days") or 0) < 3 or (d.get("population") or 0) < 10:
+                continue
+        if (
+            d.get("wall_level") is None or int(d.get("wall_level")) != 0
+            or (d.get("residence_level") or 0) != 0
+            or (d.get("palace_level") or 0) != 0
+            or (d.get("command_center_level") or 0) != 0
+        ):
+            continue
+        fr = str(d.get("fail_reason") or "")
+        if any(tok in fr for tok in ("raid_red_sword", "raid_yellow_sword", "zero_haul_cranny", "player_troop_lockout")):
+            continue
+        try:
+            rj = _json.loads(d["resources_json"]) if isinstance(d.get("resources_json"), str) else (d.get("resources_json") or {})
+        except Exception:
+            rj = {}
+        mx = max(int(rj.get(k) or 0) for k in ("wood", "clay", "iron", "crop"))
+        cr = int(rj.get("cranny") or 0)
+        loot = int(rj.get("lootable") if rj.get("lootable") is not None else sum(max(0, int(rj.get(k) or 0) - cr) for k in ("wood", "clay", "iron", "crop")))
+        if mx <= cr or loot <= 0:
+            continue
+        xy = (int(d["x"]), int(d["y"]))
+        if xy in on_list:
+            continue
+        if own_coords:
+            dist = min(_math.hypot(min(abs(xy[0] - ox), 401 - abs(xy[0] - ox)), min(abs(xy[1] - oy), 401 - abs(xy[1] - oy))) for ox, oy in own_coords)
+            if dist > max_distance:
+                continue
+        violations.append({
+            "xy": f"{xy[0]}|{xy[1]}",
+            "player_name": d.get("player_name"),
+            "is_natar": is_natar,
+            "lootable": loot,
+        })
+    return violations

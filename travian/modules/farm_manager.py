@@ -231,8 +231,8 @@ def plan_lists_by_troops(
     return decision
 
 
-MAX_UPSIZES_PER_PASS = 16
-MAX_ADMITS_PER_PASS = 6
+MAX_UPSIZES_PER_PASS = 32
+MAX_ADMITS_PER_PASS = 20
 
 
 def _safe_checkpoint(label: str) -> None:
@@ -421,6 +421,16 @@ def choose_duplicate_keep(rows: list[dict], efficiency) -> dict:
     return max(rows, key=lambda r: (float(efficiency(r) or 0), 1 if r.get("active") else 0))
 
 
+def _is_natar_target(player_id: Any, player_name: Any) -> bool:
+    """True only for actual Natars ownership (never conquered former-Natar villages)."""
+    try:
+        if player_id is not None and int(player_id) == 1:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return _is_natar_label(player_name)
+
+
 def full_bag(slot: dict) -> bool:
     haul = slot.get("last_raid_haul")
     cap = slot.get("last_raid_booty_max")
@@ -429,7 +439,140 @@ def full_bag(slot: dict) -> bool:
         cap = float(cap) if cap is not None else 0
     except (TypeError, ValueError):
         return False
-    return haul is not None and cap > 0 and haul >= cap * 0.98
+    return haul is not None and cap > 0 and haul >= cap * 0.95
+
+
+def select_upsize_candidates(
+    slots: list[dict],
+    kinds: dict[str, str],
+    village_of,
+    disabled_row,
+    limit: int = MAX_UPSIZES_PER_PASS,
+) -> list[dict]:
+    """Round-robin active full-bag non-oasis rows across villages so no village starves."""
+    by_vid: dict[int, list[dict]] = {}
+    for sl in slots or []:
+        if disabled_row(sl) or not sl.get("active"):
+            continue
+        lid = str(sl.get("list_id"))
+        if kinds.get(lid) != "farm":
+            continue
+        if not full_bag(sl):
+            continue
+        vid = village_of(lid)
+        if vid is None:
+            continue
+        by_vid.setdefault(int(vid), []).append(sl)
+    for rows in by_vid.values():
+        rows.sort(key=lambda r: (sum(_troops(r).values()), str(r.get("list_id") or ""), str(r.get("slot_id") or "")))
+    out: list[dict] = []
+    vids = sorted(by_vid)
+    idx = 0
+    while len(out) < limit and vids:
+        next_vids = []
+        for vid in vids:
+            rows = by_vid[vid]
+            if idx < len(rows):
+                out.append(rows[idx])
+                if len(out) >= limit:
+                    break
+                if idx + 1 < len(rows):
+                    next_vids.append(vid)
+        vids = next_vids
+        idx += 1
+    return out
+
+
+def _read_back_slot_active(page, slot_id) -> bool | None:
+    """Read a slot's live active/disabled state from the DOM when page supports locators."""
+    if page is None or not hasattr(page, "locator") or slot_id is None:
+        return None
+    try:
+        row = page.locator(f'tr.slot:has(input[data-slot-id="{slot_id}"])')
+        if row.count() == 0:
+            return None
+        cls = (row.first.get_attribute("class") or "").split()
+        return "disabled" not in cls
+    except Exception:
+        return None
+
+
+def _apply_whole_list_state(
+    page,
+    lid: str,
+    rows: list[dict],
+    action: str,
+    summary: dict,
+    flmod,
+    *,
+    state: dict | None = None,
+) -> bool:
+    """Converge every row of one farm list to open or close without mid-list pauses, then verify by read-back."""
+    want_active = action == "open"
+    if not rows:
+        return True
+    if page is not None and hasattr(flmod, "_ensure_farm_list_expanded"):
+        try:
+            flmod._ensure_farm_list_expanded(page, int(lid))
+        except Exception:
+            pass
+
+    def _toggle_row(sl: dict) -> bool:
+        sid = sl.get("slot_id")
+        if sid is None:
+            return False
+        if want_active:
+            return bool(flmod.activate_slot(page, int(lid), sid))
+        return bool(flmod.deactivate_slot(page, int(lid), sid))
+
+    for sl in rows:
+        if bool(sl.get("active")) == want_active:
+            continue
+        if _toggle_row(sl):
+            sl["active"] = want_active
+            key = "opened" if want_active else "closed"
+            summary[key].append(f"{lid} {sl.get('x')}|{sl.get('y')}")
+
+    # Read-back verification + single retry for any straggler so the list never stays mixed.
+    converged = True
+    for sl in rows:
+        sid = sl.get("slot_id")
+        live = _read_back_slot_active(page, sid)
+        actual = live if live is not None else bool(sl.get("active"))
+        if actual == want_active:
+            sl["active"] = want_active
+            continue
+        # Scroll into DOM if virtualized and retry once.
+        try:
+            from travian.modules.farm_list_ui import scroll_slot_into_dom
+            if page is not None and hasattr(page, "locator"):
+                scroll_slot_into_dom(page, int(lid), sid)
+        except Exception:
+            pass
+        if _toggle_row(sl):
+            live2 = _read_back_slot_active(page, sid)
+            actual2 = live2 if live2 is not None else want_active
+            if actual2 == want_active:
+                sl["active"] = want_active
+                key = "opened" if want_active else "closed"
+                summary[key].append(f"{lid} {sl.get('x')}|{sl.get('y')}")
+                continue
+        sl["active"] = actual
+        converged = False
+        summary["errors"].append(f"whole_list_{action}:{lid}:{sl.get('x')}|{sl.get('y')}")
+
+    if isinstance(state, dict):
+        closed_lists = state.setdefault("closed_lists", {})
+        if action == "close":
+            try:
+                from travian.modules.farm_tier import SHORTAGE_CLOSE_REASON
+                reason = SHORTAGE_CLOSE_REASON
+            except Exception:
+                reason = "shortage"
+            closed_lists[str(lid)] = {"reason": reason, "at": time.time()}
+        elif action == "open":
+            closed_lists.pop(str(lid), None)
+    return converged
 
 
 def upsized_troops(troops: dict[str, int], owned: dict[str, int], tribe) -> dict[str, int] | None:
@@ -1069,18 +1212,25 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             village_surplus_steady[vid] = dict(plan_u["remaining_steady"])
             village_surplus_home[vid] = dict(plan_u["remaining_round"] if plan_u["remaining_round"] is not None else home_budget)
 
-            for lid, action in plan_u["farm_decisions"].items():
-                for sl in rows_by_list.get(lid) or []:
-                    if action == "open" and not sl.get("active"):
-                        if flmod.activate_slot(page, int(lid), sl.get("slot_id")):
-                            sl["active"] = True
-                            summary["opened"].append(f"{lid} {sl.get('x')}|{sl.get('y')}")
-                            _safe_checkpoint(f"farm_manager:open:{lid}")
-                    elif action == "close" and sl.get("active"):
-                        if flmod.deactivate_slot(page, int(lid), sl.get("slot_id")):
-                            sl["active"] = False
-                            summary["closed"].append(f"{lid} {sl.get('x')}|{sl.get('y')}")
-                            _safe_checkpoint(f"farm_manager:close:{lid}")
+            # Converge already-mixed lists first, completing each whole list before checkpointing.
+            decision_items = sorted(
+                plan_u["farm_decisions"].items(),
+                key=lambda kv: (
+                    0 if (any(r.get("active") for r in (rows_by_list.get(kv[0]) or []))
+                          and any(not r.get("active") for r in (rows_by_list.get(kv[0]) or []))) else 1,
+                    0 if kv[1] == "close" else 1,
+                    str(kv[0]),
+                ),
+            )
+            for lid, action in decision_items:
+                rows_l = rows_by_list.get(lid) or []
+                need_change = any(bool(r.get("active")) != (action == "open") for r in rows_l)
+                if not need_change:
+                    if isinstance(state, dict) and action == "open":
+                        (state.get("closed_lists") or {}).pop(str(lid), None)
+                    continue
+                _apply_whole_list_state(page, str(lid), rows_l, action, summary, flmod, state=state)
+                _safe_checkpoint(f"farm_manager:{action}:{lid}")
 
             for sl in plan_u["oasis_close"]:
                 lid = str(sl.get("list_id"))
@@ -1126,18 +1276,15 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             else:
                 summary["errors"].append(f"floor:{sl.get('list_id')}:{why}")
 
-        # 6. Bounded full-bag upsize within remaining affordable steady-state + home surplus.
+        # 6. Bounded full-bag upsize (round-robin across villages) within remaining steady-state + home surplus.
         upsize_done = 0
-        for sl in slots or []:
+        upsize_candidates = select_upsize_candidates(
+            slots or [], kinds, village_of, disabled_row, limit=MAX_UPSIZES_PER_PASS * 2,
+        )
+        for sl in upsize_candidates:
             if upsize_done >= MAX_UPSIZES_PER_PASS:
                 break
-            if disabled_row(sl) or not sl.get("active"):
-                continue
             lid = str(sl.get("list_id"))
-            if kinds.get(lid) != "farm":
-                continue
-            if not full_bag(sl):
-                continue
             vid = village_of(lid)
             supply = troop_ledger.village_supply(vid) if vid else None
             if not supply or vid is None:
@@ -1371,6 +1518,15 @@ def _admit_scouted_ready(page, lists, slots, info, kinds, summary, move_fn, disa
                ORDER BY updated_at ASC"""
         ).fetchall()
 
+        # Load admission policy (with exclude_natars=False because Natars always count as dead farms)
+        # so conquered-active owners (e.g. 88|78 Solomon) are strictly excluded.
+        try:
+            from travian.modules import target_admission as _ta
+            _admit_policy = _ta.load_policy(db_path=DEFAULT_DB_PATH)
+            _admit_policy.exclude_natars = False
+        except Exception:
+            _admit_policy = None
+
         admitted = 0
         from travian.automations.dead_farm import _add_slot_to_managed_list_ui
         for r in candidates:
@@ -1384,10 +1540,22 @@ def _admit_scouted_ready(page, lists, slots, info, kinds, summary, move_fn, disa
                 continue
             if r["player_id"] is not None and int(r["player_id"]) in locked_pids:
                 continue
-            if r["tribe_id"] == 5 or _is_natar_label(r["player_name"]):
-                continue
-            if (r["inactive_days"] or 0) < 3 or (r["population"] or 0) < 10:
-                continue
+            is_natar = _is_natar_target(r["player_id"], r["player_name"])
+            if not is_natar:
+                if (r["inactive_days"] or 0) < 3 or (r["population"] or 0) < 10:
+                    continue
+                if _admit_policy is not None:
+                    dec = _admit_policy.decide(
+                        village_id=r["village_id"],
+                        x=r["x"],
+                        y=r["y"],
+                        player_id=r["player_id"],
+                        player_name=r["player_name"],
+                        alliance_id=r["alliance_id"],
+                        action="add",
+                    )
+                    if dec.blocked:
+                        continue
             if r["wall_level"] is None or int(r["wall_level"]) != 0 or (r["residence_level"] or 0) != 0 or (r["palace_level"] or 0) != 0 or (r["command_center_level"] or 0) != 0:
                 continue
             fr = str(r["fail_reason"] or "")

@@ -382,13 +382,22 @@ def verify_invariants(
             continue
         if d.get("player_id") in locked_players:
             continue
-        is_natars = d.get("tribe_id") == 5 or (d.get("player_name") or "").lower() == "natars"
-        # exclude_natars is on by default. Missing Natars are expected, not a missed add.
-        if is_natars:
-            continue
-        if (d.get("inactive_days") or 0) < 3:
-            continue
-        if (d.get("population") or 0) < 10:
+        # Natars always count as dead farms (identify by player_id==1 or player_name,
+        # never tribe_id==5 alone so conquered former-Natar villages like Solomon 88|78 are excluded).
+        pname = str(d.get("player_name") or "").strip().lower()
+        is_natars = (d.get("player_id") == 1) or pname in ("natars", "natar")
+        if not is_natars:
+            if (d.get("inactive_days") or 0) < 3:
+                continue
+            if (d.get("population") or 0) < 10:
+                continue
+        # Only count targets whose wall & residence/palace are already 0 (fortified targets belong to demolisher first).
+        if (
+            d.get("wall_level") is None or int(d.get("wall_level")) != 0
+            or (d.get("residence_level") or 0) != 0
+            or (d.get("palace_level") or 0) != 0
+            or (d.get("command_center_level") or 0) != 0
+        ):
             continue
         dist = min_dist(int(d["x"]), int(d["y"]))
         if dist > max_distance:
@@ -491,6 +500,25 @@ def verify_invariants(
         "violations": {"observation": obs_hygiene_bad[:10], "cranny_list": cranny_list_bad[:10]},
     }
 
+    # Load latest home troops snapshot from troop_ledger.sqlite3 for invariants 9 & 19.
+    home_by_vid: dict[int, dict[str, int]] = {}
+    try:
+        ledger_path = Path(db_path).resolve().parent / "troop_ledger.sqlite3"
+        if ledger_path.exists():
+            ldb = sqlite3.connect(f"file:{ledger_path}?mode=ro", uri=True, timeout=5)
+            for row in ldb.execute("SELECT village_id, home_json FROM village_snapshots"):
+                try:
+                    home_by_vid[int(row[0])] = {
+                        str(k): int(v or 0)
+                        for k, v in (json.loads(row[1] or "{}") or {}).items()
+                        if int(v or 0) > 0
+                    }
+                except Exception:
+                    pass
+            ldb.close()
+    except Exception:
+        pass
+
     # 9. Repeated full-bag active non-oasis rows (>=3 consecutive full green raids AND live last raid >=95% full, troops < 300)
     full_bag_stuck = []
     for fl in fls:
@@ -540,7 +568,9 @@ def verify_invariants(
                     consec += 1
                 else:
                     break
-            if consec >= 3:
+            home_here = home_by_vid.get(svid) or {}
+            has_home_for_unit = (not home_by_vid) or any(int(home_here.get(u, 0)) > 0 for u in troops)
+            if consec >= 3 and has_home_for_unit:
                 full_bag_stuck.append(
                     {
                         "list_id": fl["id"],
@@ -782,6 +812,43 @@ def verify_invariants(
         "passed": len(active_holding) == 0,
         "count": len(active_holding),
         "violations": active_holding[:20],
+    }
+
+    # 19. No clear_queue entry unattempted > 15 min when source village has home troops.
+    clear_queue_stalled = []
+    vid_by_lid = {
+        str(fl.get("id")): (fl.get("ownerVillage") or {}).get("id")
+        for fl in fls
+        if fl.get("id") is not None
+    }
+    clear_q = rules_state.get("clear_queue") or {}
+    for key, entry in clear_q.items():
+        if not isinstance(entry, dict):
+            continue
+        lid = str(entry.get("list_id") or str(key).split(":", 1)[0])
+        vid = vid_by_lid.get(lid)
+        if vid is None or _is_disabled_village(vid):
+            continue
+        if float(entry.get("attempted_at") or 0) > 0:
+            continue
+        queued_at = float(entry.get("queued_at") or 0)
+        if queued_at <= 0 or (now - queued_at) <= 900.0:
+            continue
+        home_here = home_by_vid.get(int(vid)) or {}
+        if home_by_vid and sum(home_here.values()) <= 0:
+            continue
+        clear_queue_stalled.append({
+            "key": str(key),
+            "list_id": lid,
+            "village_id": int(vid),
+            "age_min": round((now - queued_at) / 60.0, 1),
+            "was_active": bool(entry.get("was_active")),
+        })
+    clear_queue_stalled.sort(key=lambda v: (-v["age_min"], v["key"]))
+    results["19_clear_queue_stalled"] = {
+        "passed": len(clear_queue_stalled) == 0,
+        "count": len(clear_queue_stalled),
+        "violations": clear_queue_stalled[:20],
     }
 
     db.close()

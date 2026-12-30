@@ -3499,33 +3499,18 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             if not slot.get("active") and closed.get("reason") in ("ownership", "admission", "troops_unavailable", "oasis_coverage"):
                 queue.pop(key, None)
 
-        # Process by list, nearest pending oasis first across lists.
-        groups = []
-        for fl in lists:
-            lid = str(fl["id"])
-            rows = [slot for slot in by_list.get(lid, []) if row_key(slot) in queue]
-            rows.sort(key=lambda slot: (
-                float((queue.get(row_key(slot)) or {}).get("attempted_at") or 0) > 0,
-                troop_ledger.distance_of(slot), row_key(slot),
-            ))
-            if rows:
-                groups.append((min(troop_ledger.distance_of(slot) for slot in rows), fl, rows))
-        groups.sort(key=lambda g: g[0])
-
-        # Rotate lists: take the nearest row of each list round by round would require
-        # many context rebuilds. Keep batches small and move previously attempted rows later.
-        for _, fl, rows in groups:
+        # Round-robin across lists in small batches, prioritizing unattempted red-sword
+        # (was_active=True) entries first so no single list can starve other villages.
+        for fl, batch in plan_clear_queue_batches(
+            lists, by_list, queue, batch_size=min(REOPEN_BATCH_SIZE, 4),
+        ):
             if clear_budget_exhausted():
                 break
-            for start in range(0, len(rows), REOPEN_BATCH_SIZE):
-                if clear_budget_exhausted():
-                    break
-                batch = rows[start:start + REOPEN_BATCH_SIZE]
-                with _batch_rules(state):
-                    oasis_rows(fl, batch, phase="clear")
-                    state_batch = _rule_batches.get(_execution_id())
-                    if state_batch is not None:
-                        state_batch["dirty"] = True
+            with _batch_rules(state):
+                oasis_rows(fl, batch, phase="clear")
+                state_batch = _rule_batches.get(_execution_id())
+                if state_batch is not None:
+                    state_batch["dirty"] = True
 
     def run_trim_job() -> None:
         from travian.modules import troop_gateway
@@ -4059,3 +4044,70 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
 def start_all_farm_lists(page) -> dict:
     """Start every list as if none were sent yet (all due)."""
     return start_due_farm_lists(page, last_sent={}, now=time.time())
+
+
+def plan_clear_queue_batches(
+    lists: list[dict],
+    by_list: dict[str, list[dict]],
+    queue: dict[str, dict],
+    *,
+    batch_size: int = 4,
+) -> list[tuple[dict, list[dict]]]:
+    """Order clear_queue batches round-robin across lists.
+
+    Priority within each list:
+      1. Unattempted entries before previously attempted retries.
+      2. Previously active (red/yellow sword closed) oases before planned cold opens.
+      3. Oldest queued_at first, then nearest distance.
+
+    Priority across lists:
+      1. Lists with unattempted was_active entries first.
+      2. Lists with any unattempted entries next.
+      3. Oldest unattempted queued_at, then nearest distance.
+
+    One small batch is taken from each list per round-robin pass so a single
+    backlogged list (e.g. 36 rows in #1398) can never starve other villages.
+    """
+    from travian.modules import troop_ledger
+    from travian.modules.farm_rules import row_key
+    bsz = max(1, int(batch_size or 4))
+    groups: list[tuple[tuple, dict, list[dict]]] = []
+    for fl in lists or []:
+        lid = str(fl["id"])
+        rows = [slot for slot in (by_list.get(lid) or []) if row_key(slot) in queue]
+        if not rows:
+            continue
+
+        def _row_sort_key(slot: dict):
+            q = queue.get(row_key(slot)) or {}
+            att = float(q.get("attempted_at") or 0) > 0
+            was_act = bool(q.get("was_active"))
+            qat = float(q.get("queued_at") or 0)
+            return (att, not was_act, qat, troop_ledger.distance_of(slot), row_key(slot))
+
+        rows.sort(key=_row_sort_key)
+        unatt_rows = [r for r in rows if float((queue.get(row_key(r)) or {}).get("attempted_at") or 0) <= 0]
+        has_unatt_active = any(bool((queue.get(row_key(r)) or {}).get("was_active")) for r in unatt_rows)
+        has_unatt = bool(unatt_rows)
+        ref_rows = unatt_rows or rows
+        oldest_q = min(float((queue.get(row_key(r)) or {}).get("queued_at") or 0) for r in ref_rows)
+        min_dist = min(troop_ledger.distance_of(r) for r in ref_rows)
+        groups.append(((not has_unatt_active, not has_unatt, oldest_q, min_dist, lid), fl, rows))
+
+    groups.sort(key=lambda g: g[0])
+    chunks_by_group = [
+        (fl, [rows[i:i + bsz] for i in range(0, len(rows), bsz)])
+        for _, fl, rows in groups
+    ]
+    out: list[tuple[dict, list[dict]]] = []
+    round_idx = 0
+    while True:
+        added = False
+        for fl, chunks in chunks_by_group:
+            if round_idx < len(chunks):
+                out.append((fl, chunks[round_idx]))
+                added = True
+        if not added:
+            break
+        round_idx += 1
+    return out
