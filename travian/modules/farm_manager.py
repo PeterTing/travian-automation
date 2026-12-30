@@ -1551,13 +1551,18 @@ def _admit_scouted_ready(page, lists, slots, info, kinds, summary, move_fn, disa
                     continue
                 if _admit_policy is not None:
                     dec = _admit_policy.decide(
-                        village_id=r["village_id"],
-                        x=r["x"],
-                        y=r["y"],
-                        player_id=r["player_id"],
-                        player_name=r["player_name"],
-                        alliance_id=r["alliance_id"],
-                        action="add",
+                        r["x"],
+                        r["y"],
+                        r["village_id"],
+                        owner={
+                            "player_id": r["player_id"],
+                            "player_name": r["player_name"],
+                            "alliance_id": r["alliance_id"],
+                            "x": r["x"],
+                            "y": r["y"],
+                        },
+                        name=r["player_name"] or "",
+                        operation="add",
                     )
                     if dec.blocked:
                         continue

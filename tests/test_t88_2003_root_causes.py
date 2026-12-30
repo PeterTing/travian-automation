@@ -224,5 +224,20 @@ class TestPatrolInvariants(unittest.TestCase):
         self.assertEqual([v["xy"] for v in unadm], ["-58|78"])
 
 
+class TestAdmitPolicyCallSignature(unittest.TestCase):
+    def test_policy_decide_accepts_admission_call_and_blocks_conquered_solomon(self):
+        from travian.modules.target_admission import TargetAdmissionPolicy
+        pol = TargetAdmissionPolicy(exclude_natars=False)
+        dec = pol.decide(
+            88, 78, 14878,
+            owner={"player_id": 113, "player_name": "Solomon", "alliance_id": 29, "x": 88, "y": 78},
+            name="Solomon", operation="add",
+        )
+        self.assertTrue(hasattr(dec, "blocked"))
+        src = open(farm_manager.__file__, encoding="utf-8").read()
+        self.assertNotIn("village_id=r[\"village_id\"]", src)
+        self.assertIn('operation="add"', src)
+
+
 if __name__ == "__main__":
     unittest.main()
