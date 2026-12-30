@@ -596,97 +596,36 @@ def atomic_move_slot(
     verify_fn: Callable | None = None,
     delete_fn: Callable | None = None,
     deactivate_fn: Callable | None = None,
+    move_fn: Callable | None = None,
 ) -> dict[str, Any]:
-    """Atomically move a row from from_list to to_list: add + readback-verify BEFORE delete.
+    """Move a row by the game's Edit dialog list dropdown (works with troops in transit).
 
-    Respects in-transit waves (onlyLosses=True): when running > 0, deactivates the source row
-    and defers the move until troops return so no duplicate or loss occurs.
+    No add-then-delete and no deferral for in-flight waves: Peter 2026-12-30 confirmed the
+    game has no restriction on moving rows whose troops are on the way.
     """
     from travian.modules.target_admission import write_decision
-    from travian.modules import troop_gateway
 
     x = int(slot["x"])
     y = int(slot["y"])
-    from_sid = slot.get("slot_id")
-    running = int(slot.get("running") or slot.get("running_attacks") or 0)
-
     decision = write_decision(
         page, x, y, operation="move", list_id=int(to_list_id),
         list_name=str(to_list_name), target_id=slot.get("target_id"),
     )
     if decision.blocked:
         return {"ok": False, "moved": False, "reason": f"admission:{decision.reason}"}
-
-    if deactivate_fn is None:
-        from travian.modules.farm_list import deactivate_slot
-        deactivate_fn = deactivate_slot
-
-    if running > 0:
-        # Leave the source row exactly as it is: switching off one in-transit row inside a list
-        # that still raids would mix active and inactive rows. The move is retried once the
-        # wave is back; whole-list toggles decide the list state meanwhile.
-        return {"ok": False, "moved": False, "deferred_running": True, "reason": "in_transit"}
-
-    # Enforce attack<60 >= 2 floor and village affordability via troop_gateway.
-    troops = _clean_troops(slot.get("troops"))
-    if not troops:
-        return {"ok": False, "moved": False, "reason": "no_troops"}
-
-    if add_fn is None:
-        from travian.modules.farm_disposition import _add_row
-        def _default_add(p, lid, tx, ty, tr, act):
-            with troop_gateway.write_reason("tier_atomic_move"):
-                ok = _add_row(p, int(lid), int(tx), int(ty), dict(tr))
-            return bool(ok)
-        add_fn = _default_add
-
-    if verify_fn is None:
-        def _default_verify(p, lid, tx, ty):
-            cur = troop_gateway.read_row(p, int(lid), x=int(tx), y=int(ty))
-            return cur.get("slot_id") if cur and cur.get("found") else None
-        verify_fn = _default_verify
-
-    if delete_fn is None:
-        from travian.modules.farm_disposition import _delete
-        delete_fn = _delete
-
-    # Step 1: Add to destination list FIRST (source row stays untouched if this fails!).
+    if move_fn is None:
+        from travian.modules.farm_list_ui import move_slot_via_edit
+        move_fn = move_slot_via_edit
+    sid = slot.get("slot_id")
+    if sid is None:
+        return {"ok": False, "moved": False, "reason": "no_slot_id"}
     try:
-        added_ok = bool(add_fn(page, int(to_list_id), x, y, troops, bool(target_active)))
+        ok, why = move_fn(page, int(from_list_id), sid, int(to_list_id))
     except Exception as exc:
-        return {"ok": False, "moved": False, "reason": f"add_error:{type(exc).__name__}"}
-
-    # Step 2: Readback-verify destination row exists before touching source row.
-    new_sid = verify_fn(page, int(to_list_id), x, y)
-    if not new_sid:
-        return {"ok": False, "moved": False, "reason": "add_not_verified" if added_ok else "add_failed"}
-
-    # Ensure destination active state matches target_active.
-    if not target_active:
-        try:
-            deactivate_fn(page, int(to_list_id), new_sid)
-        except Exception:
-            pass
-
-    # Step 3: Now safe to delete from source list.
-    deleted_ok = False
-    if from_sid is not None:
-        try:
-            deleted_ok = bool(delete_fn(page, int(from_list_id), from_sid))
-        except Exception:
-            deleted_ok = False
-        if not deleted_ok:
-            # Never leave both active; deactivate source so it cannot double-send.
-            try:
-                deactivate_fn(page, int(from_list_id), from_sid)
-            except Exception:
-                pass
-    return {
-        "ok": True,
-        "moved": True,
-        "new_slot_id": str(new_sid),
-        "source_deleted": deleted_ok,
-    }
+        return {"ok": False, "moved": False, "reason": f"move_error:{type(exc).__name__}"}
+    if not ok:
+        return {"ok": False, "moved": False, "reason": why or "move_failed"}
+    return {"ok": True, "moved": True, "new_slot_id": str(sid), "source_deleted": True, "via": "edit_dropdown"}
 
 
 def apply_tier_plans(

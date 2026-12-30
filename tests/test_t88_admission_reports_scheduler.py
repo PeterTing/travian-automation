@@ -77,7 +77,7 @@ class AdmissionTests(Base):
         p = ta.load_policy(self.db, S, config=self.cfg)
         self.assertTrue(p.exclude_natars)
         for op in ("add", "move", "open", "keep"):
-            self.assertEqual(p.decide(1, 1, operation=op).reason, "natars_excluded")
+            self.assertTrue(p.decide(1, 1, operation=op).allowed)  # Natars are dead farms
             self.assertEqual(p.decide(2, 2, operation=op).reason, "own_alliance_asi")
             self.assertEqual(p.decide(3, 3, operation=op).reason, "living_player_locked")
             self.assertTrue(p.decide(4, 4, operation=op).allowed)
@@ -101,7 +101,7 @@ class AdmissionTests(Base):
         ctx = fd.load_context(self.db, S)
         got = {d["slot_id"]: (d["disposition"], d["reason"])
                for d in fd.classify_rows(lists, slots, {"10": "farm"}, {}, ctx, self.db, S)}
-        self.assertEqual(got[1], ("delete", "natars_excluded"))
+        self.assertNotIn(1, got)  # Natar rows stay
         self.assertEqual(got[2], ("delete", "own_alliance_asi"))
         self.assertEqual(got[3], ("delete", "living_player_locked"))
         self.assertNotIn(4, got)
@@ -119,13 +119,12 @@ class AdmissionTests(Base):
              mock.patch.object(fd, "_delete", side_effect=lambda pg, l, s: calls.append(("delete", s)) or True), \
              mock.patch.object(pp, "_default_sender", return_value=None):
             res = ta.enforce(object(), lists, slots, {"10": "farm", "20": "oasis"}, {})
-        self.assertEqual(calls[:2], [("off", 2), ("off", 1)])  # ASI is stopped before other blocked rows
-        self.assertIn(("delete", 1), calls)
+        self.assertNotIn(("delete", 1), calls)  # Natar row stays
         self.assertIn(("delete", 3), calls)
-        self.assertNotIn(("delete", 2), calls)
-        self.assertEqual(res["waiting"], 1)
-        self.assertEqual([s["slot_id"] for s in slots], [2, 4, 9])
-        self.assertFalse(slots[0]["active"])
+        self.assertIn(("delete", 2), calls)  # in-transit rows may be deleted
+        self.assertEqual(res["waiting"], 0)
+        self.assertEqual([s["slot_id"] for s in slots], [1, 4, 9])
+        self.assertTrue(slots[0]["active"])  # Natar dead farm stays active
         self.assertTrue(oasis["active"])
 
     def test_observation_choice_moves_locked_player(self):
@@ -147,11 +146,11 @@ class AdmissionTests(Base):
         from travian.automations import dead_farm as df
         from travian.modules import farm_list as fl
         page = mock.Mock()
-        ta.remember([{"id": 10, "name": "auto-dead-probe"}], [self.slot(1, 101, active=False)])
-        self.assertFalse(fl.activate_slot(page, 10, 1))
+        ta.remember([{"id": 10, "name": "auto-dead-probe"}], [self.slot(2, 102, active=False)])
+        self.assertFalse(fl.activate_slot(page, 10, 2))
         self.assertFalse(df._add_slot_to_managed_list_ui(
             page, 10, "auto-dead-probe", x=2, y=2, unit="t4", troops=2, active=True))
-        self.assertFalse(fd._add_row(page, 10, 3, 3, {"t4": 2}))
+        self.assertFalse(fd._add_row(page, 10, 2, 2, {"t4": 2}))
         page.locator.assert_not_called()
 
     def test_green_report_does_not_release_locked_player(self):
@@ -163,7 +162,7 @@ class AdmissionTests(Base):
         ]
         db = mock.Mock()
         released = p.sword_releases(db, S, targets, {}, {103: "green", 105: "green", 101: "green"}, {}, set(), 2000)
-        self.assertEqual(released, ["5|5"])
+        self.assertEqual(released, ["5|5", "1|1"])
 
 
 class ReportCollectorTests(Base):
@@ -363,9 +362,9 @@ class AdmissionFairnessTests(Base):
              mock.patch.object(fd, "_delete", side_effect=lambda pg, l, s: deleted.append(s) or True), \
              mock.patch.object(pp, "_default_sender", return_value=None):
             res = ta.enforce(object(), lists, slots, {"10": "farm"}, {})
-        self.assertEqual(sorted(deleted), [1, 2])
-        self.assertEqual(res["waiting"], 1)
-        self.assertEqual([x["slot_id"] for x in slots], [3])
+        self.assertEqual(sorted(deleted), [2, 3])
+        self.assertEqual(res["waiting"], 0)
+        self.assertEqual([x["slot_id"] for x in slots], [1])
 
     def test_every_ui_operation_yields_during_admission(self):
         from travian.modules import farm_list as fl
@@ -374,7 +373,7 @@ class AdmissionFairnessTests(Base):
         stopped = threading.Event()
         events = []
         lists = [{"id": 10, "name": "dead", "village_id": 17314, "village": "08"}]
-        slots = [self.slot(1, 101), self.slot(2, 105, active=False)]
+        slots = [self.slot(1, 102), self.slot(2, 105, active=False)]
 
         page = mock.Mock()
 

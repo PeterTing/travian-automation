@@ -109,8 +109,8 @@ class TargetAdmissionPolicy:
             low = str(name or "").strip().lower()
             natar = low.startswith("natars") or "納塔" in low or "纳塔" in low
         if natar:
-            if self.exclude_natars:
-                return deny("natars_excluded")
+            # Peter 2026-12-30: Natars always count as dead farms.
+            natar = True
             # Natars are never subject to a player-wide lock; each village is handled on its own.
         elif pid is not None and pid in self.locked:
             if str(pid) in self.observe_players or pname.upper() in self.observe_players:
@@ -624,9 +624,7 @@ def enforce(page, lists: list[dict], slots: list[dict], kinds: dict | None = Non
                 already_observed = d["disposition"] == "observation" and d["list_name"] == fd.OBSERVATION_LIST_NAME
                 if already_observed:
                     continue
-                if fd.running_attacks(sl):
-                    summary["waiting"] += 1
-                    continue
+                # Peter 2026-12-30: deletion is allowed while troops are in transit.
                 if d["disposition"] == "observation":
                     svid = d["source_village_id"]
                     if svid is None:

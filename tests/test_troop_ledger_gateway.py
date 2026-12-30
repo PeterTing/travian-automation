@@ -185,10 +185,10 @@ class TroopLedgerGatewayTests(unittest.TestCase):
     def test_persistent_start_all_clock(self):
         MEMORY["clocks"].pop("start_all", None)
         self.assertTrue(schedule.start_all_due(1000)[0])
-        self.assertEqual(schedule.schedule_start_all(1000, success=True), 1300)
-        self.assertEqual(schedule.start_all_due(1299), (False, 1300))
-        self.assertTrue(schedule.start_all_due(1300)[0])
-        self.assertEqual(schedule.schedule_start_all(1300, success=True, oasis_refused=True), 1600)
+        self.assertEqual(schedule.schedule_start_all(1000, success=True), 1600)
+        self.assertEqual(schedule.start_all_due(1299), (False, 1600))
+        self.assertTrue(schedule.start_all_due(1600)[0])
+        self.assertEqual(schedule.schedule_start_all(1300, success=True, oasis_refused=True), 1900)
         self.assertEqual(schedule.schedule_start_all(1900, success=False), 1960)
 
     def test_start_all_response_merges_lists_and_chunks(self):

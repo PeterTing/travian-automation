@@ -111,7 +111,8 @@ def _int(value, default=None):
 
 
 def running_attacks(slot: dict) -> bool:
-    """True when waves are in flight or the in-flight state is unknown (never delete then)."""
+    """Always False: Peter 2026-12-30 confirmed rows may be moved or deleted while troops are in transit."""
+    return False
     if slot.get("running_known") is False:
         return True
     try:
@@ -1196,8 +1197,7 @@ def run_disposition(page, slots: list[dict], lists: list[dict], kinds: dict[str,
             # Deleting any slot while waves are in flight drops the list's onlyLosses
             # suppression, and the returning green raids then appear as reports.
             # Inactive duplicates stay until those waves land, then they are deleted.
-            if running_attacks(sl):
-                continue
+            # Peter 2026-12-30: the game allows deleting rows whose troops are in transit.
             if _delete(page, d["list_id"], d["slot_id"]):
                 summary["deleted"].append(f"{_label(d)} ({d['reason']})")
                 actions += 1

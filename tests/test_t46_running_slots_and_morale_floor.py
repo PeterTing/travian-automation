@@ -89,7 +89,8 @@ class RunningSlotPreservationTests(unittest.TestCase):
         deleted = []
         deactivated = []
         added = []
-        with patch("travian.modules.farm_list.open_farm_lists"), patch(
+        moved = []
+        with patch("travian.modules.farm_list_ui.move_slot_via_edit", side_effect=lambda p, a, sid, b: (moved.append((a, sid, b)), (True, ""))[1]), patch("travian.modules.farm_list.open_farm_lists"), patch(
             "travian.modules.farm_list.deactivate_slot",
             side_effect=lambda page, lid, sid: deactivated.append((lid, sid)) or True,
         ), patch(
@@ -107,9 +108,9 @@ class RunningSlotPreservationTests(unittest.TestCase):
                 slots=slots,
                 dry_run=False,
             )
-        self.assertEqual(deleted, [])
-        self.assertEqual(summary["deferred_running"], 2)
-        self.assertEqual(deactivated, [(100, "s_del"), (100, "s_mov")])
+        self.assertEqual(deleted, [(100, "s_del")])
+        self.assertEqual(summary["deferred_running"], 0)
+        self.assertEqual(moved, [(100, "s_mov", 101)])
         self.assertEqual(added, [])
 
 

@@ -370,7 +370,7 @@ class SendRound(unittest.TestCase):
         saved = MEMORY["automations"]["farm_list"]["rules"]
         self.assertEqual(saved["row_sent"][rules.row_key(self.rows[0])], NOW)
         self.assertEqual(saved["row_target"][rules.row_key(self.rows[0])], NOW + 620)
-        self.assertEqual(wake, NOW + 300)
+        self.assertEqual(wake, NOW + 600)
         self.calls.clear()
         lane_module.send_round(self.page(), SendLane(clock=lambda: NOW), clock=lambda: NOW + 299, rng=FixedRng(0.5))
         self.assertEqual(self.calls, [])
@@ -484,7 +484,7 @@ class RefusedAndTimeout(SendRound):
         wake = lane_module.send_round(self.page(), lane, notify=lambda text: None, clock=lambda: NOW, rng=FixedRng(0.0))
         saved = MEMORY["automations"]["farm_list"]["rules"]
         self.assertEqual(saved["start_all_refused"]["500"]["units"], ["t4"])
-        self.assertEqual(wake, NOW + 300)
+        self.assertEqual(wake, NOW + 600)
         self.assertFalse(saved.get("refused_rows"))
 
     def test_refused_rows_of_a_non_oasis_list_are_not_handed_to_the_plan(self):

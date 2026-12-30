@@ -1977,8 +1977,8 @@ def apply_tiered_sync_plan(
             if lid is None or sid is None:
                 continue
             meta = slot_meta_by_key.get(skey) or {}
-            if meta.get("running"):
-                # Keep slot inactive until in-flight waves land so onlyLosses=True stays active
+            if False and meta.get("running"):
+                # Removed: the game allows deleting rows whose troops are in transit (Peter 2026-12-30).
                 if meta.get("active"):
                     try:
                         if deactivate_slot(page, lid, sid):
@@ -2035,6 +2035,39 @@ def apply_tiered_sync_plan(
             to_lid = list_id_by_name.get(act.to_list)
             if to_lid is None:
                 continue
+            # Peter 2026-12-30: move with the Edit dialog list dropdown, even while troops are in transit.
+            if act.from_list and act.from_list != act.to_list:
+                _from_lid = list_id_by_name.get(act.from_list)
+                _from_sid = slot_id_by_key.get((act.from_list, act.x, act.y))
+                _dest_sid = slot_id_by_key.get((act.to_list, act.x, act.y))
+                if _from_lid is not None and _from_sid is not None and _dest_sid is None:
+                    from travian.modules.target_admission import write_decision as _wd
+                    from travian.modules.farm_list_ui import move_slot_via_edit as _mv
+                    if _wd(page, act.x, act.y, operation="move", list_id=to_lid,
+                           list_name=act.to_list, target_id=act.village_id).blocked:
+                        continue
+                    try:
+                        _ok, _why = _mv(page, int(_from_lid), _from_sid, int(to_lid))
+                    except Exception as exc:
+                        _ok, _why = False, type(exc).__name__
+                    if _ok:
+                        summary["moved"] = int(summary.get("moved", 0)) + 1
+                        applied += 1
+                        slot_id_by_key[(act.to_list, act.x, act.y)] = _from_sid
+                        slot_id_by_key.pop((act.from_list, act.x, act.y), None)
+                        _meta = slot_meta_by_key.pop((act.from_list, act.x, act.y), None)
+                        if _meta is not None:
+                            slot_meta_by_key[(act.to_list, act.x, act.y)] = _meta
+                        if act.active and not (_meta or {}).get("active"):
+                            activate_slot(page, int(to_lid), _from_sid)
+                        elif not act.active and (_meta or {}).get("active"):
+                            deactivate_slot(page, int(to_lid), _from_sid)
+                        if store is not None and server:
+                            store.update_target(server, act.village_id, farm_list_name=act.to_list, slot_active=1 if act.active else 0)
+                        print(f"dead_farm: moved via edit {act.from_list}->{act.to_list} {act.x}|{act.y}", flush=True)
+                    else:
+                        summary["errors"].append(f"move_edit:{act.from_list}->{act.to_list}:{act.x}|{act.y}:{_why}")
+                    continue
             from travian.modules.target_admission import write_decision
             if write_decision(page, act.x, act.y, operation="move", list_id=to_lid,
                               list_name=act.to_list, target_id=act.village_id).blocked:

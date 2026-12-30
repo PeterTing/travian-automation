@@ -1,0 +1,419 @@
+"""Village farm-list manager (Peter 2026-12-30).
+
+One manager per village is the only role that decides that village's farm lists.
+It runs at the end of the farm check, after the older writers, and enforces:
+- ownership-change banner: remove rows whose new owner is not Natars; Natars stay dead farms
+- ASI / locked living players / conquered-by-active-player rows are deleted (in transit is fine)
+- duplicates across villages keep the higher-efficiency row
+- waiting rows with wall=0 and residence/palace=0 leave waiting
+- low-efficiency rows are moved with the Edit dropdown
+- whole lists are uniform: no list mixes active and inactive rows
+- full-bag rows are upsized when the village has troops, capped by owned troops and the attack floor
+"""
+from __future__ import annotations
+
+import contextlib
+import threading
+import time
+from typing import Any
+
+DISABLED_VILLAGES = {11607}
+NATAR_NAMES = ("natars", "natar")
+
+_local = threading.local()
+_ENFORCE = False
+
+
+def enable_guard(enabled: bool = True) -> None:
+    global _ENFORCE
+    _ENFORCE = bool(enabled)
+
+
+def current_role() -> str:
+    return getattr(_local, "role", "") or ""
+
+
+@contextlib.contextmanager
+def role(name: str):
+    prev = getattr(_local, "role", "")
+    _local.role = name
+    try:
+        yield
+    finally:
+        _local.role = prev
+
+
+def writer_allowed(action: str = "") -> bool:
+    """Farm-list writes are allowed for the village manager (and when the guard is off)."""
+    if not _ENFORCE:
+        return True
+    ok = current_role() == "manager"
+    if not ok:
+        print(f"farm manager refused write action={action} role={current_role() or '-'}", flush=True)
+    return ok
+
+
+def _is_natar_label(text: Any) -> bool:
+    low = str(text or "").strip().lower()
+    return low.startswith(NATAR_NAMES) or "納塔" in low or "纳塔" in low
+
+
+def _troops(slot: dict) -> dict[str, int]:
+    from travian.modules.troop_ledger import clean
+    raw = slot.get("troops")
+    if raw is None:
+        raw = slot.get("troop")
+    return clean(raw or {})
+
+
+def _xy(slot: dict) -> tuple[int, int] | None:
+    try:
+        return int(slot["x"]), int(slot["y"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def plan_uniform_lists(lists_rows: dict[str, list[dict]], order: list[str], shortage_closed: set[str]) -> dict[str, str]:
+    """Decide open/close per non-oasis raid list so no list mixes active and inactive rows.
+
+    A list closed for troop shortage stays fully closed. Otherwise a list that has any
+    active row is opened fully; a list with no active row stays fully closed.
+    """
+    decision = {}
+    for lid in order:
+        rows = lists_rows.get(lid) or []
+        if not rows:
+            continue
+        if lid in shortage_closed:
+            decision[lid] = "close"
+        elif any(r.get("active") for r in rows):
+            decision[lid] = "open"
+        else:
+            decision[lid] = "close"
+    return decision
+
+
+def choose_duplicate_keep(rows: list[dict], efficiency) -> dict:
+    """Keep the duplicate with the highest efficiency."""
+    return max(rows, key=lambda r: (float(efficiency(r) or 0), 1 if r.get("active") else 0))
+
+
+def full_bag(slot: dict) -> bool:
+    haul = slot.get("last_raid_haul")
+    cap = slot.get("last_raid_booty_max")
+    try:
+        haul = float(haul) if haul is not None else None
+        cap = float(cap) if cap is not None else 0
+    except (TypeError, ValueError):
+        return False
+    return haul is not None and cap > 0 and haul >= cap * 0.98
+
+
+def upsized_troops(troops: dict[str, int], owned: dict[str, int], tribe) -> dict[str, int] | None:
+    """Double the row's troops, capped by owned troops, never below the attack floor."""
+    from travian.modules.troop_gateway import unit_attack_floor
+    if not troops:
+        return None
+    out = {}
+    changed = False
+    for u, n in troops.items():
+        cap = int(owned.get(u, 0) or 0)
+        want = min(max(n * 2, n + 1), cap) if cap > n else n
+        floor = unit_attack_floor(tribe, u)
+        if want < floor and cap >= floor:
+            want = floor
+        if want > n:
+            changed = True
+        out[u] = want
+    return out if changed else None
+
+
+def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, str], state: dict) -> dict[str, Any]:
+    """Run every village manager once. Called at the end of the farm check."""
+    from travian.modules import farm_list as flmod
+    from travian.modules.farm_disposition import _delete
+    from travian.modules.farm_list_ui import move_slot_via_edit
+    from travian.modules.farm_rules import (
+        disabled_farm_list_ids,
+        is_holding_list_name,
+        parse_ownership_notice,
+        row_key,
+    )
+    from travian.modules.farm_tier import is_low_efficiency_list_name, row_efficiency
+    from travian.modules import troop_ledger
+    from travian.modules.target_admission import load_policy
+
+    summary: dict[str, Any] = {
+        "deleted": [], "moved": [], "opened": [], "closed": [], "upsized": [], "errors": [],
+    }
+    if page is None:
+        return summary
+    info = {str(fl.get("id")): fl for fl in lists or [] if fl.get("id") is not None}
+    disabled = disabled_farm_list_ids(lists)
+
+    def village_of(lid) -> int | None:
+        fl = info.get(str(lid)) or {}
+        try:
+            return int(fl.get("village_id"))
+        except (TypeError, ValueError):
+            return None
+
+    def disabled_row(sl) -> bool:
+        vid = village_of(sl.get("list_id"))
+        return str(sl.get("list_id")) in disabled or vid in DISABLED_VILLAGES
+
+    with role("manager"):
+        # 1. Ownership-change banner.
+        try:
+            entries = parse_ownership_notice(flmod.read_ownership_notice(page))
+        except Exception as exc:
+            entries = []
+            summary["errors"].append(f"notice:{type(exc).__name__}")
+        notice_xy = {}
+        for e in entries:
+            if e.get("x") is None or e.get("y") is None:
+                continue
+            notice_xy[(int(e["x"]), int(e["y"]))] = e
+
+        policy = None
+        try:
+            policy = load_policy()
+        except Exception as exc:
+            summary["errors"].append(f"policy:{type(exc).__name__}")
+
+        def owner_is_natar(sl) -> bool:
+            xy = _xy(sl)
+            if xy in notice_xy and _is_natar_label(notice_xy[xy].get("name") or notice_xy[xy].get("label")):
+                return True
+            name = " ".join(str(sl.get(k) or "") for k in ("target_name", "player_name", "village_name"))
+            if _is_natar_label(name) or "natars" in name.lower():
+                return True
+            if policy is not None and xy is not None:
+                o = policy.owner(xy[0], xy[1], sl.get("target_id")) or {}
+                pid = o.get("player_id")
+                pname = str(o.get("player_name") or "").lower()
+                if pid == 1 or pname in NATAR_NAMES:
+                    return True
+            return False
+
+        for sl in list(slots or []):
+            if disabled_row(sl):
+                continue
+            xy = _xy(sl)
+            if xy is None or xy not in notice_xy:
+                continue
+            lid, sid = sl.get("list_id"), sl.get("slot_id")
+            if owner_is_natar(sl):
+                if not sl.get("active"):
+                    if flmod.activate_slot(page, int(lid), sid):
+                        sl["active"] = True
+                        state.get("ownership", {}).pop(row_key(sl), None)
+                        summary["opened"].append(f"natar {lid} {xy[0]}|{xy[1]}")
+                        print(f"farm manager reactivated Natar dead farm list={lid} {xy[0]}|{xy[1]}", flush=True)
+                    else:
+                        summary["errors"].append(f"natar_open:{lid}:{xy}")
+                else:
+                    state.get("ownership", {}).pop(row_key(sl), None)
+                continue
+            if _delete(page, int(lid), sid):
+                sl["manager_deleted"] = True
+                summary["deleted"].append(f"ownership {lid} {xy[0]}|{xy[1]}")
+                print(f"farm manager deleted ownership-change row list={lid} {xy[0]}|{xy[1]}", flush=True)
+            else:
+                summary["errors"].append(f"ownership_delete:{lid}:{xy}")
+        slots[:] = [s for s in slots if not s.get("manager_deleted")]
+
+        # 2. Admission removals that older passes left behind (locked players, ASI).
+        if policy is not None:
+            for sl in list(slots or []):
+                if disabled_row(sl):
+                    continue
+                try:
+                    dec = policy.slot(sl, "keep")
+                except Exception:
+                    continue
+                if not dec.blocked or dec.reason in ("natars_excluded",):
+                    continue
+                if dec.disposition == "observation":
+                    continue
+                if dec.reason not in ("living_player_locked", "own_alliance_asi", "conquered_active_owner", "excluded_alliance", "excluded_player"):
+                    continue
+                lid, sid = sl.get("list_id"), sl.get("slot_id")
+                if _delete(page, int(lid), sid):
+                    sl["manager_deleted"] = True
+                    summary["deleted"].append(f"{dec.reason} {lid} {sl.get('x')}|{sl.get('y')}")
+                    print(f"farm manager deleted list={lid} {sl.get('x')}|{sl.get('y')} reason={dec.reason}", flush=True)
+            slots[:] = [s for s in slots if not s.get("manager_deleted")]
+
+        # 3. Duplicates across lists: keep higher efficiency.
+        groups: dict[tuple[int, int], list[dict]] = {}
+        for sl in slots or []:
+            xy = _xy(sl)
+            if xy is None or disabled_row(sl):
+                continue
+            groups.setdefault(xy, []).append(sl)
+
+        def eff(sl) -> float:
+            vid = village_of(sl.get("list_id"))
+            supply = troop_ledger.village_supply(vid) if vid else None
+            tribe = (supply or {}).get("tribe")
+            try:
+                return float(row_efficiency(sl, tribe=tribe))
+            except Exception:
+                return 0.0
+
+        for xy, rows in groups.items():
+            if len(rows) < 2:
+                continue
+            keep = choose_duplicate_keep(rows, eff)
+            for sl in rows:
+                if sl is keep:
+                    continue
+                lid, sid = sl.get("list_id"), sl.get("slot_id")
+                if _delete(page, int(lid), sid):
+                    sl["manager_deleted"] = True
+                    summary["deleted"].append(f"duplicate {lid} {xy[0]}|{xy[1]}")
+                    print(
+                        f"farm manager deleted duplicate list={lid} {xy[0]}|{xy[1]} kept={keep.get('list_id')}",
+                        flush=True,
+                    )
+        slots[:] = [s for s in slots if not s.get("manager_deleted")]
+
+        # 4. Waiting rows whose wall and residence/palace are gone leave waiting.
+        _release_waiting(page, lists, slots, info, summary, move_slot_via_edit, disabled_row)
+
+        # 5. Uniform non-oasis raid lists.
+        closed_lists = state.get("closed_lists") or {}
+        by_village: dict[int, list[str]] = {}
+        rows_by_list: dict[str, list[dict]] = {}
+        for sl in slots or []:
+            rows_by_list.setdefault(str(sl.get("list_id")), []).append(sl)
+        for lid, fl in info.items():
+            vid = village_of(lid)
+            if vid is None or vid in DISABLED_VILLAGES or lid in disabled:
+                continue
+            if kinds.get(lid) != "farm":
+                continue
+            if is_holding_list_name(fl.get("name")):
+                continue
+            by_village.setdefault(vid, []).append(lid)
+
+        for vid, lids in by_village.items():
+            lids.sort(key=lambda lid: int((info.get(lid) or {}).get("sortIndex") or 0))
+            shortage = {
+                lid for lid in lids
+                if str(((closed_lists.get(lid) or {}) if isinstance(closed_lists.get(lid), dict) else {}).get("reason") or "")
+                == "troop_shortage_tier"
+                and not any(r.get("active") for r in rows_by_list.get(lid) or [])
+            }
+            decision = plan_uniform_lists(rows_by_list, lids, shortage)
+            for lid, action in decision.items():
+                for sl in rows_by_list.get(lid) or []:
+                    if action == "open" and not sl.get("active"):
+                        if owner_is_natar(sl) or True:
+                            if flmod.activate_slot(page, int(lid), sl.get("slot_id")):
+                                sl["active"] = True
+                                summary["opened"].append(f"{lid} {sl.get('x')}|{sl.get('y')}")
+                    elif action == "close" and sl.get("active"):
+                        if flmod.deactivate_slot(page, int(lid), sl.get("slot_id")):
+                            sl["active"] = False
+                            summary["closed"].append(f"{lid} {sl.get('x')}|{sl.get('y')}")
+
+        # 6. Full-bag upsize within owned troops.
+        for sl in slots or []:
+            if disabled_row(sl) or not sl.get("active"):
+                continue
+            lid = str(sl.get("list_id"))
+            if kinds.get(lid) != "farm":
+                continue
+            if not full_bag(sl):
+                continue
+            vid = village_of(lid)
+            supply = troop_ledger.village_supply(vid) if vid else None
+            if not supply:
+                continue
+            owned = troop_ledger.clean(supply.get("total") or {})
+            home = troop_ledger.clean(supply.get("home") or {})
+            if not any(int(v or 0) > 0 for v in home.values()):
+                continue
+            cur = _troops(sl)
+            new = upsized_troops(cur, owned, supply.get("tribe"))
+            if not new:
+                continue
+            try:
+                from travian.modules.farm_list_ui import edit_slot_troops_ui
+                from travian.modules import troop_gateway
+                with troop_gateway.write_reason("manager_full_bag_upsize"):
+                    ok, why = edit_slot_troops_ui(page, int(lid), sl.get("slot_id"), target_map=new)
+            except Exception as exc:
+                ok, why = False, type(exc).__name__
+            if ok:
+                sl["troops"] = new
+                summary["upsized"].append(f"{lid} {sl.get('x')}|{sl.get('y')} {cur}->{new}")
+                print(f"farm manager upsized full-bag list={lid} {sl.get('x')}|{sl.get('y')} {cur}->{new}", flush=True)
+            else:
+                summary["errors"].append(f"upsize:{lid}:{why}")
+
+    print(
+        f"farm manager deleted={len(summary['deleted'])} moved={len(summary['moved'])} "
+        f"opened={len(summary['opened'])} closed={len(summary['closed'])} upsized={len(summary['upsized'])} "
+        f"errors={summary['errors'][:6]}",
+        flush=True,
+    )
+    return summary
+
+
+def _release_waiting(page, lists, slots, info, summary, move_fn, disabled_row) -> None:
+    import sqlite3
+    from travian.modules.dead_farm_map import DEFAULT_DB_PATH
+
+    waiting_lists = {
+        str(fl.get("id")): fl for fl in lists or []
+        if "waiting" in str(fl.get("name") or "").lower()
+    }
+    if not waiting_lists:
+        return
+    try:
+        db = sqlite3.connect(f"file:{DEFAULT_DB_PATH}?mode=ro", uri=True, timeout=10)
+        db.row_factory = sqlite3.Row
+    except Exception:
+        return
+    try:
+        for sl in list(slots or []):
+            lid = str(sl.get("list_id"))
+            if lid not in waiting_lists or disabled_row(sl):
+                continue
+            xy = _xy(sl)
+            if xy is None:
+                continue
+            row = db.execute(
+                "SELECT wall_level, residence_level, palace_level FROM dead_farm_targets WHERE x=? AND y=?",
+                xy,
+            ).fetchone()
+            if row is None:
+                continue
+            wall, res, pal = row["wall_level"], row["residence_level"], row["palace_level"]
+            if wall is None or int(wall) != 0:
+                continue
+            if res is None and pal is None:
+                continue
+            if int(res or 0) != 0 or int(pal or 0) != 0:
+                continue
+            vid = (waiting_lists[lid] or {}).get("village_id")
+            dest = None
+            for fl in lists or []:
+                if fl.get("village_id") == vid and str(fl.get("name") or "") in ("auto-dead-1-10", "dead"):
+                    dest = fl
+                    if str(fl.get("name")) == "auto-dead-1-10":
+                        break
+            if dest is None:
+                continue
+            ok, why = move_fn(page, int(lid), sl.get("slot_id"), int(dest["id"]))
+            if ok:
+                sl["list_id"] = str(dest["id"])
+                summary["moved"].append(f"waiting {xy[0]}|{xy[1]} -> {dest.get('name')}")
+                print(f"farm manager moved demolished waiting {xy[0]}|{xy[1]} -> {dest.get('name')}#{dest['id']}", flush=True)
+            else:
+                summary["errors"].append(f"waiting_move:{xy}:{why}")
+    finally:
+        db.close()

@@ -1394,3 +1394,77 @@ def click_start_all_farm_lists_ui(
         "lists_sent": len(per_list),
         "elapsed_s": round(time.monotonic() - started_at, 2),
     }
+
+
+def move_slot_via_edit(page, from_list_id: int, slot_id, to_list_id: int) -> tuple[bool, str]:
+    """Move one farm-list row with the game's Edit dialog list dropdown.
+
+    Row menu -> Edit -> select[name=listId] = target list -> Save. The game allows this
+    while troops of the row are in transit, and the row keeps its troops and state.
+    """
+    from travian.modules.farm_list import open_farm_lists, _ensure_farm_list_expanded
+
+    if int(from_list_id) == int(to_list_id):
+        return True, "same_list"
+    dismiss_open_dialogs(page)
+    if not _ensure_farm_list_expanded(page, int(from_list_id)):
+        return False, "list_not_expanded"
+    scroll_slot_into_dom(page, int(from_list_id), slot_id)
+    ok, why = open_slot_context_menu_and_click(
+        page, int(from_list_id), slot_id, ".contextMenuWrapper button.entry.edit",
+    )
+    if not ok:
+        dismiss_open_dialogs(page)
+        return False, f"edit_menu:{why}"
+    sel = page.locator('#farmListTargetForm select[name="listId"], .dialog select[name="listId"]')
+    try:
+        sel.first.wait_for(state="attached", timeout=8_000)
+    except Exception:
+        dismiss_open_dialogs(page)
+        return False, "no_list_dropdown"
+    try:
+        sel.first.select_option(value=str(int(to_list_id)))
+    except Exception as exc:
+        dismiss_open_dialogs(page)
+        return False, f"select_failed:{type(exc).__name__}"
+    chosen = sel.first.evaluate("el => el.value")
+    if str(chosen) != str(int(to_list_id)):
+        dismiss_open_dialogs(page)
+        return False, f"select_mismatch:{chosen}"
+    save = page.locator('.dialog button.save, .dialogWrapper button.save, .dialog button[type="submit"].save')
+    if save.count() == 0:
+        dismiss_open_dialogs(page)
+        return False, "no_save_btn"
+    try:
+        save.first.evaluate("el => el.click()")
+    except Exception:
+        try:
+            save.first.click(timeout=3_000, force=True)
+        except Exception:
+            dismiss_open_dialogs(page)
+            return False, "save_click_failed"
+    wait_dialogs_closed(page, max_polls=40, step_ms=100)
+    dismiss_open_dialogs(page)
+    # Verify against fresh page data: the row must be in the destination list.
+    try:
+        open_farm_lists(page, fresh=True)
+    except Exception:
+        pass
+    import json as _json
+    where = None
+    try:
+        html = page.content()
+        i = html.find('{"bootstrapData"')
+        if i >= 0:
+            data, _ = _json.JSONDecoder().raw_decode(html[i:])
+            for fl in ((data.get("ownPlayer") or {}).get("farmLists") or []):
+                for sl in fl.get("slots") or []:
+                    if str(sl.get("id")) == str(slot_id):
+                        where = fl.get("id")
+    except Exception:
+        where = None
+    if where is not None and int(where) == int(to_list_id):
+        return True, ""
+    if where is None:
+        return False, "row_not_found_after_move"
+    return False, f"still_in_list:{where}"

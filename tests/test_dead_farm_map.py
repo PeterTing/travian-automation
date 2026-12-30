@@ -131,7 +131,7 @@ class DeadFarmStoreAndDetectorTests(unittest.TestCase):
             max_distance=50.0,
             excluded_alliance_names=["myally"],
         )
-        self.assertEqual([c.village_id for c in found], [101])
+        self.assertEqual([c.village_id for c in found], [101, 104])
 
         # From (200, 0), WrapPlayer at (-199, 0) is only 2 tiles away across the toroidal edge!
         wrap_found = self.store.detect_dead_farms(
@@ -153,7 +153,7 @@ class DeadFarmStoreAndDetectorTests(unittest.TestCase):
             excluded_alliance_names=["MYALLY"],
             excluded_coords=[(10, 10)],
         )
-        self.assertEqual(none_found, [])
+        self.assertEqual([c.village_id for c in none_found], [104])  # Natars are dead farms
 
     def test_seed_from_directory_json_and_sqlite(self):
         snap_dir = Path(self.tmp.name) / "snaps"

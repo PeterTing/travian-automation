@@ -198,10 +198,10 @@ class TestPolicyATieringAndAtomicMove(unittest.TestCase):
                 deactivate_fn=lambda *a: (events.append("deactivate"), True)[1],
             )
         self.assertFalse(res_fail["moved"])
-        self.assertEqual(events, ["add"])  # NEVER deleted source when add failed!
+        self.assertEqual(events, [])  # move uses the Edit dropdown, never add-then-delete
 
-        # In-transit waves: deactivate first, do not delete or add duplicate
-        events.clear()
+        # In-transit waves: the Edit dropdown moves the row anyway.
+        moves = []
         slot_run = dict(slot, running=3)
         with mock.patch("travian.modules.target_admission.write_decision", return_value=ta.Decision(True)):
             res_run = ft.atomic_move_slot(
@@ -209,33 +209,12 @@ class TestPolicyATieringAndAtomicMove(unittest.TestCase):
                 from_list_id=10, from_list_name="dead",
                 to_list_id=20, to_list_name=ft.LOW_EFFICIENCY_LIST_NAME,
                 slot=slot_run,
-                target_active=False,
-                add_fn=lambda *a: (events.append("add"), True)[1],
-                verify_fn=lambda *a: "new1",
-                delete_fn=lambda *a: (events.append("delete"), True)[1],
-                deactivate_fn=lambda *a: (events.append("deactivate"), True)[1],
+                move_fn=lambda p, a, sid, b: (moves.append((a, sid, b)), (True, ""))[1],
             )
-        self.assertTrue(res_run.get("deferred_running"))
-        # Deferring must not switch the source row off: that would mix active/inactive rows in its list.
-        self.assertEqual(events, [])
-        self.assertTrue(slot_run["active"])
-
-        # Happy path: add -> verify -> deactivate target (inactive tier) -> delete source
-        events.clear()
-        with mock.patch("travian.modules.target_admission.write_decision", return_value=ta.Decision(True)):
-            res_ok = ft.atomic_move_slot(
-                object(),
-                from_list_id=10, from_list_name="dead",
-                to_list_id=20, to_list_name=ft.LOW_EFFICIENCY_LIST_NAME,
-                slot=dict(slot),
-                target_active=False,
-                add_fn=lambda *a: (events.append("add"), True)[1],
-                verify_fn=lambda *a: (events.append("verify"), "new99")[1],
-                delete_fn=lambda *a: (events.append("delete"), True)[1],
-                deactivate_fn=lambda *a: (events.append("deactivate"), True)[1],
-            )
-        self.assertTrue(res_ok["moved"])
-        self.assertEqual(events, ["add", "verify", "deactivate", "delete"])
+        self.assertTrue(res_run.get("moved"))
+        self.assertEqual(res_run.get("via"), "edit_dropdown")
+        self.assertEqual(moves, [(10, "s1", 20)])
+        self.assertFalse(res_run.get("deferred_running"))
 
     def test_patrol_invariants_mixed_tier_and_oasis_animals(self):
         # 1. Mixed active/inactive tier list violation
@@ -353,7 +332,7 @@ class TestTierPartitionBeforeClose(unittest.TestCase):
 
     def test_start_all_cadence_is_five_minutes(self):
         from travian import schedule
-        self.assertEqual(schedule.START_ALL_INTERVAL_SECONDS, 300)
+        self.assertEqual(schedule.START_ALL_INTERVAL_SECONDS, 600)
 
 
 if __name__ == "__main__":

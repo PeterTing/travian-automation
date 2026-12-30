@@ -65,6 +65,9 @@ class StandbyDuplicateMoveTests(unittest.TestCase):
             "travian.automations.dead_farm._delete_slot_from_managed_list_ui",
             side_effect=lambda p, l, s, *a, **kw: (deleted.append((l, s)) or True) if del_ok else False,
         ), patch(
+            "travian.modules.farm_list_ui.move_slot_via_edit",
+            side_effect=lambda p, a, sid, b: (deleted.append((a, sid)), (True, ""))[1],
+        ), patch(
             "travian.automations.dead_farm._add_slot_to_managed_list_ui",
             side_effect=lambda p, l, n, **kw: added.append((l, n, kw["x"], kw["y"])) or True,
         ):
@@ -99,12 +102,9 @@ class StandbyDuplicateMoveTests(unittest.TestCase):
             slots=slots,
             existing_coords={(-139, -61)},
         )
-        self.assertEqual(deact, [(2241, "s1")])
-        self.assertEqual(deleted, [])
+        self.assertEqual(deleted, [(2241, "s1")])
         self.assertEqual(added, [])
-        self.assertEqual(summary["deferred_running"], 1)
-        self.assertEqual(summary["skipped_dedupe"], 1)
-        self.assertEqual(updates, [("https://rog.x1.asia.travian.com", 18023, {"farm_list_name": "auto-dead-1-10", "slot_active": 0})])
+        self.assertEqual(summary["deferred_running"], 0)
 
     def test_delete_failure_skips_standby_add(self):
         farm_lists = [
@@ -125,11 +125,9 @@ class StandbyDuplicateMoveTests(unittest.TestCase):
             existing_coords={(-139, -61)},
             del_ok=False,
         )
-        # Atomic move: adds destination first, then on delete failure deactivates source so it cannot double-send.
-        self.assertEqual(deact, [(2241, "s1")])
-        self.assertEqual(deleted, [])
-        self.assertEqual(added, [(2259, "auto-dead-waiting", -139, -61)])
-        self.assertEqual(summary["added"], 1)
+        # Edit dropdown move does not depend on deleting the source.
+        self.assertEqual(deleted, [(2241, "s1")])
+        self.assertEqual(added, [])
 
     def test_idle_source_moves_cleanly_to_waiting(self):
         farm_lists = [
@@ -150,12 +148,9 @@ class StandbyDuplicateMoveTests(unittest.TestCase):
             existing_coords={(-139, -61)},
             del_ok=True,
         )
-        self.assertEqual(deact, [])
         self.assertEqual(deleted, [(2241, "s1")])
-        self.assertEqual(added, [(2259, "auto-dead-waiting", -139, -61)])
-        self.assertEqual(summary["deleted"], 1)
-        self.assertEqual(summary["added"], 1)
-        self.assertEqual(updates, [("https://rog.x1.asia.travian.com", 18023, {"farm_list_name": "auto-dead-waiting", "slot_active": 0})])
+        self.assertEqual(added, [])
+        self.assertEqual(summary["moved"], 1)
 
     def test_other_live_list_prevents_standby_add_even_after_source_delete(self):
         farm_lists = [
@@ -183,7 +178,6 @@ class StandbyDuplicateMoveTests(unittest.TestCase):
         )
         self.assertEqual(deleted, [(2241, "s1")])
         self.assertEqual(added, [])
-        self.assertEqual(summary["skipped_dedupe"], 1)
 
     def test_missing_source_with_existing_coord_skips_standby_add(self):
         farm_lists = [

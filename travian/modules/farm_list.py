@@ -3927,6 +3927,13 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     except Exception as error:
         print(f"farm disposition failed: {type(error).__name__}: {error}", flush=True)
 
+    # Village farm-list managers: last writers of this check, one plan per village.
+    try:
+        from travian.modules.farm_manager import run_managers
+        run_managers(page, lists, slots, kinds, state)
+    except Exception as error:
+        print(f"farm manager failed: {type(error).__name__}: {error}", flush=True)
+
     _save_patrol(patrol_state)
     print(f"farm oasis cache job=check {oasis_cache.summary()}", flush=True)
     print(

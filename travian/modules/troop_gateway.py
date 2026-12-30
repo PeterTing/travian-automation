@@ -354,7 +354,13 @@ def normalize(troops: dict, supply: dict | None, list_name: str = "", *, single:
     """Recompute invalid units and excessive counts from the source village's actual troops."""
     if not supply or not ledger.clean(supply.get("total") or {}):
         return {}
+    # Allocation budgets decide how many rows may be open; they must not change a row's unit.
+    # A unit the village owns stays on the row (Peter 2026-12-30: repair switched 08 rows to t1).
+    owned_caps = ledger.clean(supply.get("total") or {})
     caps = {u: n for u, n in limits(supply, list_name).items() if n > 0}
+    for u, n in owned_caps.items():
+        if n > 0:
+            caps[u] = max(int(caps.get(u, 0)), int(n))
     tribe = supply.get("tribe")
     want = ledger.clean(troops)
     candidates = [u for u in caps if ledger.raiding_unit(tribe, u)]

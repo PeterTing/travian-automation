@@ -744,7 +744,8 @@ def _send_round_due(page, lane: SendLane, *, notify=print, clock=time.time, rng=
             lists, rows_by_list, classify_fn=_list_kind_for_priority, disabled_lids=disabled_lids
         )
         _last_reord = float(getattr(lane, "last_reorder_at", 0.0) or 0.0)
-        if not _ordered and _moves and not any(m.get("reason") == "missing_sort_index" for m in _moves):
+        # Sender only presses Start all. List order belongs to the village manager.
+        if False and not _ordered and _moves and not any(m.get("reason") == "missing_sort_index" for m in _moves):
             lane.last_reorder_at = clock()
             _reord = ensure_oasis_lists_first_ui(
                 page, lists, rows_by_list, classify_fn=_list_kind_for_priority, disabled_lids=disabled_lids,

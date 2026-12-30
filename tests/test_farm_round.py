@@ -174,9 +174,9 @@ class FarmRound(RoundCase):
         self.assertIn("非綠洲羊單黃/紅劍", text)
         self.assertIn("黃劍", text)
         self.assertIn("position_details.php?x=2&y=0", text)
-        # The ownership row is reported and never touched.
+        # Ownership row that became Natars is a dead farm again and is reactivated.
         self.assertIn("所有權變更", text)
-        self.assertNotIn("s1-70", self.calls["close"] + self.calls["open"])
+        self.assertIn("s1-70", self.calls["open"])
         # Oasis: active red row uses fast clear (no slow escort) to beat in-flight waves; off reopen keeps escort.
         cleared = [x for x, _ in self.calls["clear"]]
         self.assertEqual(sorted(cleared), [11, 12])
