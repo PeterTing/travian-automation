@@ -1409,8 +1409,7 @@ def _release_waiting(page, lists, slots, info, summary, move_fn, disabled_row) -
             is_pending = "pending" in src_name
             row = db.execute(
                 "SELECT village_id, wall_level, residence_level, palace_level, "
-                "last_scout_wood, last_scout_clay, last_scout_iron, last_scout_crop, "
-                "cranny_capacity, state, fail_reason "
+                "resources_json, has_defenders, player_id, player_name, alliance_id, state "
                 "FROM dead_farm_targets WHERE x=? AND y=?",
                 xy,
             ).fetchone()
@@ -1424,18 +1423,33 @@ def _release_waiting(page, lists, slots, info, summary, move_fn, disabled_row) -
             if int(res or 0) != 0 or int(pal or 0) != 0:
                 continue
             if is_pending:
+                if row["has_defenders"] or row["alliance_id"] == 19:
+                    continue
+                import json as _json
+                try:
+                    rj = _json.loads(row["resources_json"] or "{}")
+                except Exception:
+                    rj = {}
                 max_res = max(
-                    int(row["last_scout_wood"] or 0),
-                    int(row["last_scout_clay"] or 0),
-                    int(row["last_scout_iron"] or 0),
-                    int(row["last_scout_crop"] or 0),
+                    int(rj.get("wood") or 0),
+                    int(rj.get("clay") or 0),
+                    int(rj.get("iron") or 0),
+                    int(rj.get("crop") or 0),
                 )
-                cranny = int(row["cranny_capacity"] or 0)
+                cranny = int(rj.get("cranny") or 0)
                 if max_res <= cranny:
                     continue
                 if policy is not None:
                     try:
-                        dec = policy.decide(xy[0], xy[1], row["village_id"], operation="move")
+                        dec = policy.decide(
+                            xy[0], xy[1], row["village_id"],
+                            owner={
+                                "player_id": row["player_id"],
+                                "player_name": row["player_name"],
+                                "alliance_id": row["alliance_id"],
+                            },
+                            operation="move",
+                        )
                         if dec.blocked and dec.reason != "natars_excluded":
                             continue
                     except Exception:
