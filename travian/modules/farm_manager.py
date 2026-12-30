@@ -258,6 +258,53 @@ def upsized_troops(troops: dict[str, int], owned: dict[str, int], tribe) -> dict
     return out if changed else None
 
 
+def close_active_holding_rows(page) -> int:
+    """Disable active rows on holding/pending lists so Start all is not blocked.
+
+    Called when a farm-list slice resumes, because the manager pass at the start
+    of a long sliced round does not see rows the finder adds later.
+    """
+    from travian.modules import farm_list as flmod
+    from travian.modules.farm_rules import is_holding_list_name
+    if page is None:
+        return 0
+    closed = 0
+    with role("manager"):
+        try:
+            flmod.open_farm_lists(page, fresh=True)
+            lists = flmod.list_farm_lists(page)
+            slots = flmod.red_sword_slots(page)
+            slots = flmod.fill_missing_rows(page, lists, slots)
+        except Exception as exc:
+            print(f"farm manager holding refresh failed: {type(exc).__name__}: {exc}", flush=True)
+            return 0
+        info = {str(fl.get("id")): fl for fl in lists or []}
+        for sl in slots or []:
+            if not sl.get("active"):
+                continue
+            lid = str(sl.get("list_id"))
+            fl = info.get(lid) or {}
+            if not is_holding_list_name(fl.get("name")):
+                continue
+            try:
+                vid = int(fl.get("village_id"))
+            except (TypeError, ValueError):
+                vid = None
+            if vid in DISABLED_VILLAGES:
+                continue
+            if sl.get("slot_id") is None:
+                continue
+            if flmod.deactivate_slot(page, int(lid), sl.get("slot_id")):
+                sl["active"] = False
+                closed += 1
+                print(
+                    f"farm manager closed holding row list={lid} {sl.get('x')}|{sl.get('y')} "
+                    f"name={fl.get('name')} on_resume=1",
+                    flush=True,
+                )
+    return closed
+
+
 def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, str], state: dict) -> dict[str, Any]:
     """Run every village manager once. Called at the end of the farm check."""
     from travian.modules import farm_list as flmod

@@ -1573,6 +1573,11 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             open_farm_lists(page, fresh=True)
             from travian.modules import target_admission as _ta
             _ta.invalidate()
+            try:
+                from travian.modules.farm_manager import close_active_holding_rows
+                close_active_holding_rows(page)
+            except Exception as error:
+                print(f"farm manager holding resume failed: {type(error).__name__}: {error}", flush=True)
         _slice.save_callback = _save_slice
         _slice.resume_callback = _resume_slice
 
