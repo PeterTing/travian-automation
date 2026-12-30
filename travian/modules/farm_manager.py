@@ -232,7 +232,7 @@ def plan_lists_by_troops(
 
 
 MAX_UPSIZES_PER_PASS = 16
-MAX_ADMITS_PER_PASS = 15
+MAX_ADMITS_PER_PASS = 6
 
 
 def _safe_checkpoint(label: str) -> None:
@@ -881,8 +881,6 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
         # 4. Waiting rows whose wall and residence/palace are gone leave waiting.
         _release_waiting(page, lists, slots, info, summary, move_slot_via_edit, disabled_row)
 
-        # 4b. Admit scouted_ready dead-farm targets into their nearest enabled raider village.
-        _admit_scouted_ready(page, lists, slots, info, kinds, summary, move_slot_via_edit, disabled_row)
 
         # 5. Low-efficiency rows move with the Edit dropdown, then whole lists are
         # opened or closed from the owned-troop budget. No per-row shortage closes.
@@ -1187,6 +1185,12 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             else:
                 summary["errors"].append(f"upsize:{lid}:{why}")
 
+        # 7. Admit scouted_ready targets into villages with remaining steady-state surplus.
+        _admit_scouted_ready(
+            page, lists, slots, info, kinds, summary, move_slot_via_edit, disabled_row,
+            surplus_by_vid=village_surplus_steady,
+        )
+
     print(
         f"farm manager deleted={len(summary['deleted'])} moved={len(summary['moved'])} "
         f"opened={len(summary['opened'])} closed={len(summary['closed'])} upsized={len(summary['upsized'])} "
@@ -1288,7 +1292,7 @@ def oasis_sword_violations(farm_lists: list[dict], state: dict | None = None, no
     return bad
 
 
-def _admit_scouted_ready(page, lists, slots, info, kinds, summary, move_fn, disabled_row) -> None:
+def _admit_scouted_ready(page, lists, slots, info, kinds, summary, move_fn, disabled_row, *, surplus_by_vid: dict[int, dict[str, int]] | None = None) -> None:
     """Place eligible scouted_ready dead-farm targets into their nearest enabled raider village."""
     import json
     import math
@@ -1429,8 +1433,13 @@ def _admit_scouted_ready(page, lists, slots, info, kinds, summary, move_fn, disa
                 continue
             unit = next(iter(pick_map))
             floor = unit_attack_floor(tribe, unit)
-            count = max(floor, min(int(total.get(unit, 0)), max(floor, int(math.ceil(loot / 60.0)))))
-            count = min(count, max(floor, int(home.get(unit, 0)) if home.get(unit, 0) else int(total.get(unit, 0))))
+            starter_cap = max(floor, 8)
+            count = max(floor, min(starter_cap, int(math.ceil(loot / 60.0))))
+            count = min(count, int(total.get(unit, 0)))
+            if surplus_by_vid is not None:
+                rem = (surplus_by_vid.get(best_vid) or {}).get(unit, 0)
+                if rem < count * 2:
+                    continue
             if count < floor or int(total.get(unit, 0)) < floor:
                 continue
 
