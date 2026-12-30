@@ -79,5 +79,21 @@ class RoleArchitectureTests(unittest.TestCase):
         self.assertEqual(got, {"high": "open", "mid": "open", "low": "open"})
 
 
+    def test_oasis_sword_invariant(self):
+        lists = [{
+            "id": 483, "name": "oasis-1",
+            "slots": [
+                {"isActive": True, "lastRaid": {"icon": 3}, "target": {"x": -146, "y": 149}},
+                {"isActive": False, "lastRaid": {"icon": 3}, "target": {"x": 1, "y": 1}},
+                {"isActive": True, "lastRaid": {"icon": 1}, "target": {"x": 2, "y": 2}},
+            ],
+        }, {
+            "id": 2241, "name": "auto-dead-1-10",
+            "slots": [{"isActive": True, "lastRaid": {"icon": 3}, "target": {"x": 3, "y": 3}}],
+        }]
+        bad = farm_manager.oasis_sword_violations(lists)
+        self.assertEqual([(b["x"], b["y"]) for b in bad], [(-146, 149)])
+
+
 if __name__ == "__main__":
     unittest.main()

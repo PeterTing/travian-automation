@@ -215,6 +215,46 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
         return str(sl.get("list_id")) in disabled or vid in DISABLED_VILLAGES
 
     with role("manager"):
+        # 0. Oasis red/yellow: close the active row now and queue a clearing wave.
+        #    An active oasis whose last raid is red or yellow must not stay open for Start all.
+        try:
+            from travian.modules.farm_rules import row_key, slot_color
+            queue = state.setdefault("clear_queue", {})
+            for sl in slots or []:
+                if disabled_row(sl) or not sl.get("active"):
+                    continue
+                lid = str(sl.get("list_id"))
+                if kinds.get(lid) != "oasis":
+                    continue
+                if slot_color(sl) not in ("red", "yellow"):
+                    continue
+                if flmod.deactivate_slot(page, int(lid), sl.get("slot_id")):
+                    sl["active"] = False
+                    key = row_key(sl)
+                    old = queue.get(key) if isinstance(queue.get(key), dict) else {}
+                    queue[key] = {
+                        "list_id": lid,
+                        "queued_at": float(old.get("queued_at") or time.time()),
+                        "attempted_at": float(old.get("attempted_at") or 0),
+                        "planned": bool(old.get("planned")),
+                        "was_active": True,
+                    }
+                    state.setdefault("closed", {})[key] = {
+                        "reason": "sword",
+                        "at": time.time(),
+                        "color": slot_color(sl),
+                    }
+                    summary["closed"].append(f"oasis_sword {lid} {sl.get('x')}|{sl.get('y')}")
+                    print(
+                        f"farm manager closed oasis sword list={lid} {sl.get('x')}|{sl.get('y')} "
+                        f"color={slot_color(sl)} queued_clear=1",
+                        flush=True,
+                    )
+                else:
+                    summary["errors"].append(f"oasis_sword:{lid}:{sl.get('x')}|{sl.get('y')}")
+        except Exception as exc:
+            summary["errors"].append(f"oasis_sword:{type(exc).__name__}")
+
         # 1. Ownership-change banner.
         try:
             entries = parse_ownership_notice(flmod.read_ownership_notice(page))
@@ -562,3 +602,32 @@ def _release_waiting(page, lists, slots, info, summary, move_fn, disabled_row) -
                 summary["errors"].append(f"waiting_move:{xy}:{why}")
     finally:
         db.close()
+
+
+def oasis_sword_violations(farm_lists: list[dict]) -> list[dict]:
+    """Active oasis rows whose latest raid is red or yellow. Patrol invariant."""
+    bad = []
+    for fl in farm_lists or []:
+        name = str(fl.get("name") or "")
+        low = name.lower()
+        oasis = "oasis" in low or "brick" in low or low == "wood-crop"
+        if not oasis:
+            continue
+        for slot in fl.get("slots") or []:
+            if not slot.get("isActive"):
+                continue
+            icon = (slot.get("lastRaid") or {}).get("icon")
+            try:
+                icon = int(icon)
+            except (TypeError, ValueError):
+                continue
+            if icon in (2, 3):
+                target = slot.get("target") or {}
+                bad.append({
+                    "list_id": fl.get("id"),
+                    "list_name": name,
+                    "x": target.get("x"),
+                    "y": target.get("y"),
+                    "icon": icon,
+                })
+    return bad

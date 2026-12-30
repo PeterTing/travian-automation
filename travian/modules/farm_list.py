@@ -3675,6 +3675,21 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             caps = {u: n for u, n in troop_gateway.limits(supply, str(fl.get("name") or "")).items() if n > 0}
             if kinds.get(lid) == "oasis":
                 fixed = troop_ledger.replacement_troops(current, caps, supply.get("home"), supply.get("tribe"), preferred)
+                # Never rewrite an oasis row down to one undersized unit.
+                if sum(int(v or 0) for v in (fixed or {}).values()) <= 1 and sum(int(v or 0) for v in current.values()) > 1:
+                    print(
+                        f"farm ledger skip oasis undersize list={lid} {sl.get('x')}|{sl.get('y')} "
+                        f"current={current} fixed={fixed}",
+                        flush=True,
+                    )
+                    fixed = dict(current)
+                elif sum(int(v or 0) for v in (fixed or {}).values()) == 1 and fixed != current:
+                    print(
+                        f"farm ledger skip oasis single-unit rewrite list={lid} {sl.get('x')}|{sl.get('y')} "
+                        f"current={current} fixed={fixed}",
+                        flush=True,
+                    )
+                    fixed = dict(current)
             else:
                 fixed = troop_gateway.normalize(current, supply, str(fl.get("name") or ""))
             was_closed = not sl.get("active")
