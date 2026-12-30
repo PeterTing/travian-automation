@@ -56,6 +56,27 @@ class TestStarvationProtectionAndOutgoingRead(unittest.TestCase):
         with patch("travian.modules.patrol._goto"):
             self.assertIs(patrol.outgoing_raid_to(page, 18059, 123, 144), False)
 
+    def test_step5_uses_live_viewdata_home_over_stale_ledger(self):
+        # Village 16572 has stale ledger home t3=1547, but live viewData home t3=33.
+        # Low-efficiency list #2283 needs t3=228 -> MUST stay closed (never open on stale ledger!).
+        lists = [{"id": 2283, "name": "auto-tier-low", "village_id": 16572}]
+        slots = [
+            {"list_id": 2283, "slot_id": 1, "x": 110, "y": 83, "active": True, "troops": {"t3": 104}},
+            {"list_id": 2283, "slot_id": 2, "x": 79, "y": 112, "active": True, "troops": {"t3": 124}},
+        ]
+        kinds = {"2283": "farm"}
+        state = {"ownership": {}, "closed_lists": {}}
+        fake_flmod = MagicMock()
+        fake_flmod.read_ownership_notice.return_value = ""
+        fake_flmod.activate_slot = lambda page, lid, sid: True
+        fake_flmod.deactivate_slot = lambda page, lid, sid: True
+        fake_flmod._world_speed.return_value = 1.0
+        fake_flmod.disabled_farm_list_ids = lambda _lists: set()
+        with patch.object(travian.modules, "farm_list", fake_flmod),              patch.dict("sys.modules", {"travian.modules.farm_list": fake_flmod}),              patch("travian.modules.farm_rules.parse_ownership_notice", return_value=[]),              patch("travian.modules.farm_rules.disabled_farm_list_ids", return_value=set()),              patch("travian.modules.target_admission.load_policy", return_value=None),              patch("travian.modules.farm_manager._release_waiting"),              patch("travian.modules.farm_manager._admit_scouted_ready"),              patch("travian.modules.farm_manager._read_back_slot_active", return_value=False),              patch("travian.modules.farm_manager.returning_before", return_value={}),              patch("travian.modules.troop_snapshot.read_viewdata_home_troops", return_value={16572: {"t3": 33}}),              patch("travian.modules.troop_ledger.load_ledgers", return_value={}),              patch("travian.modules.troop_ledger.village_supply", return_value={"total": {"t3": 9102}, "home": {"t3": 1547}, "tribe": 1}):
+            res = farm_manager.run_managers(MagicMock(), lists, slots, kinds, state)
+        self.assertEqual(len(res["closed"]), 2)
+        self.assertIn("2283", state["closed_lists"])
+
 
 if __name__ == "__main__":
     unittest.main()

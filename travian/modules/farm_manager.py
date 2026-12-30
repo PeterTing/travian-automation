@@ -1169,10 +1169,22 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
         planned_list_toggles: list[tuple[int, int, str, str]] = []
         planned_oasis_closes: list[dict] = []
 
+        # Read fresh per-village home troops directly from the loaded farm-list viewData
+        # so Step 5 planning and Step 6 upsize never use stale troop_ledger home snapshots.
+        live_home_by_vid: dict[int, dict[str, int]] = {}
+        if page is not None:
+            try:
+                from travian.modules.troop_snapshot import read_viewdata_home_troops
+                _vh = read_viewdata_home_troops(page)
+                if isinstance(_vh, dict):
+                    live_home_by_vid = {int(k): troop_ledger.clean(v) for k, v in _vh.items() if isinstance(v, dict)}
+            except Exception:
+                live_home_by_vid = {}
+
         for vid, lids in by_village.items():
             supply = troop_ledger.village_supply(vid) or {}
             total_budget = troop_ledger.clean(supply.get("total") or {})
-            home_budget = troop_ledger.clean(supply.get("home") or {})
+            home_budget = dict(live_home_by_vid[vid]) if vid in live_home_by_vid else troop_ledger.clean(supply.get("home") or {})
             tribe = supply.get("tribe")
             try:
                 art, ts_lv = _speed_inputs(state, str(vid), now_ts)
@@ -1344,7 +1356,7 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             )
             affordable_cap = {}
             total_u = troop_ledger.clean(supply.get("total") or {})
-            home_now_u = troop_ledger.clean(supply.get("home") or {})
+            home_now_u = dict(live_home_by_vid[vid]) if vid in live_home_by_vid else troop_ledger.clean(supply.get("home") or {})
             for u, n in cur.items():
                 add_hm = max(0, int(rem_hm.get(u, 0)))
                 cap_u = min(int(total_u.get(u, 0)), int(n) + add_hm)
