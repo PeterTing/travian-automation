@@ -216,7 +216,9 @@ class TestPolicyATieringAndAtomicMove(unittest.TestCase):
                 deactivate_fn=lambda *a: (events.append("deactivate"), True)[1],
             )
         self.assertTrue(res_run.get("deferred_running"))
-        self.assertEqual(events, ["deactivate"])
+        # Deferring must not switch the source row off: that would mix active/inactive rows in its list.
+        self.assertEqual(events, [])
+        self.assertTrue(slot_run["active"])
 
         # Happy path: add -> verify -> deactivate target (inactive tier) -> delete source
         events.clear()
@@ -276,6 +278,82 @@ class TestPolicyATieringAndAtomicMove(unittest.TestCase):
                 kinds={"2210": "oasis"},
             )
             self.assertEqual(v2, [])
+
+
+class TestTierPartitionBeforeClose(unittest.TestCase):
+    """Partition (move low rows out) must happen before whole-list closes, and a list that
+    still holds high-efficiency rows must not be closed because low rows are unmoved."""
+
+    def _village(self):
+        led = tl.VillageLedger(
+            16572, total={"t3": 1000}, home={"t3": 700},
+            non_oasis_budget={"t3": 100}, non_oasis_need={"t3": 300},
+        )
+        lists = [
+            {"id": 11, "name": "near-list", "village_id": 16572, "sort_index": 0},
+            {"id": 10, "name": "far-list", "village_id": 16572, "sort_index": 1},
+        ]
+        slots = [
+            {"list_id": 11, "slot_id": "s1", "x": 1, "y": 1, "active": True, "distance": 5.0, "troops": {"t3": 10}},
+            {"list_id": 11, "slot_id": "s3", "x": 2, "y": 2, "active": True, "distance": 6.0, "troops": {"t3": 10}},
+            {"list_id": 11, "slot_id": "s4", "x": 60, "y": 60, "active": False, "distance": 90.0, "troops": {"t3": 10}},
+            {"list_id": 10, "slot_id": "s2", "x": 80, "y": 80, "active": True, "distance": 120.0, "troops": {"t3": 10}},
+        ]
+        needs = {"11:1:1": {"t3": 40}, "11:2:2": {"t3": 40}, "11:60:60": {"t3": 80}, "10:80:80": {"t3": 80}}
+        kinds = {"10": "farm", "11": "farm"}
+        state = {
+            "closed_lists": {"11": {"reason": ft.SHORTAGE_CLOSE_REASON}},
+            "closed": {"11:60:60": {"reason": ft.SHORTAGE_CLOSE_REASON}},
+        }
+        plan = ft.plan_village_tiers(
+            16572, led, lists, slots, kinds, state, tribe=1,
+            row_need_fn=lambda sl: needs[f"{sl['list_id']}:{sl['x']}:{sl['y']}"],
+        )
+        return plan, lists, slots, state
+
+    def test_mixed_list_with_high_rows_is_reopened_not_closed(self):
+        plan, *_ = self._village()
+        # near-list holds high-efficiency rows (and one unmoved low row) -> must be open.
+        self.assertIn("11", plan.open_list_ids)
+        self.assertNotIn("11", plan.closed_list_ids)
+        self.assertTrue(any(t.action == "open" and t.list_id == 11 for t in plan.toggles))
+        self.assertFalse(any(t.action == "close" and t.list_id == 11 for t in plan.toggles))
+        # far-list is fully low-tier -> may be closed as a whole list.
+        self.assertIn("10", plan.closed_list_ids)
+        moved = {(m.slot["x"], m.slot["y"]) for m in plan.moves}
+        self.assertIn((60, 60), moved)
+        self.assertIn((80, 80), moved)
+
+    def test_moves_execute_before_whole_list_close(self):
+        plan, lists, slots, state = self._village()
+        events = []
+
+        def fake_move(page, **kw):
+            events.append(("move", kw["slot"]["x"], kw["slot"]["y"]))
+            return {"ok": True, "moved": True, "new_slot_id": "n" + str(kw["slot"]["slot_id"])}
+
+        with mock.patch.object(ft, "atomic_move_slot", side_effect=fake_move), \
+             mock.patch("travian.modules.farm_list.deactivate_slot",
+                        side_effect=lambda p, lid, sid: (events.append(("close", lid, sid)), "closed")[1]), \
+             mock.patch("travian.modules.farm_list.activate_slot",
+                        side_effect=lambda p, lid, sid: (events.append(("open", lid, sid)), True)[1]), \
+             mock.patch("travian.modules.farm_list_ui.ensure_village_list_order_ui", return_value={"moved": 0}), \
+             mock.patch("travian.modules.target_admission.write_decision",
+                        return_value=ta.Decision(True)):
+            lists2 = lists + [{"id": 20, "name": ft.LOW_EFFICIENCY_LIST_NAME, "village_id": 16572, "sort_index": 2}]
+            ft.apply_tier_plans(object(), {16572: plan}, lists2, slots, state)
+        kinds_in_order = [e[0] for e in events]
+        self.assertIn("move", kinds_in_order)
+        if "close" in kinds_in_order:
+            self.assertLess(max(i for i, k in enumerate(kinds_in_order) if k == "move"),
+                            min(i for i, k in enumerate(kinds_in_order) if k == "close"))
+        # The mixed near-list is reopened as a whole, never closed.
+        self.assertNotIn(("close", 11, "s1"), events)
+        self.assertIn(("open", 11, "ns4"), events)
+
+    def test_start_all_cadence_is_five_minutes(self):
+        from travian import schedule
+        self.assertEqual(schedule.START_ALL_INTERVAL_SECONDS, 300)
 
 
 if __name__ == "__main__":

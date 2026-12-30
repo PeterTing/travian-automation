@@ -370,9 +370,9 @@ class SendRound(unittest.TestCase):
         saved = MEMORY["automations"]["farm_list"]["rules"]
         self.assertEqual(saved["row_sent"][rules.row_key(self.rows[0])], NOW)
         self.assertEqual(saved["row_target"][rules.row_key(self.rows[0])], NOW + 620)
-        self.assertEqual(wake, NOW + 600)
+        self.assertEqual(wake, NOW + 300)
         self.calls.clear()
-        lane_module.send_round(self.page(), SendLane(clock=lambda: NOW), clock=lambda: NOW + 599, rng=FixedRng(0.5))
+        lane_module.send_round(self.page(), SendLane(clock=lambda: NOW), clock=lambda: NOW + 299, rng=FixedRng(0.5))
         self.assertEqual(self.calls, [])
 
     def test_deactivated_rows_are_not_sent_by_start_all(self):

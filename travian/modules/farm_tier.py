@@ -24,8 +24,10 @@ from typing import Any, Callable
 LOW_EFFICIENCY_LIST_NAME = "auto-tier-low"
 SHORTAGE_CLOSE_REASON = "troop_shortage_tier"
 REOPEN_HYSTERESIS = 1.05
-MAX_TIER_MOVES_PER_ROUND = 8
-MAX_TIER_MOVE_SECONDS = 90.0
+# Moves run BEFORE any whole-list toggle, so the per-round cap only bounds browser time.
+# Low-efficiency rows still waiting in mixed lists are moved ahead of everything else.
+MAX_TIER_MOVES_PER_ROUND = 40
+MAX_TIER_MOVE_SECONDS = 150.0
 MAX_TIER_TOGGLES_PER_ROUND = 80
 
 
@@ -61,6 +63,11 @@ class VillageTierPlan:
     closed_list_ids: set[str] = field(default_factory=set)
     open_list_ids: set[str] = field(default_factory=set)
     needs_low_list: bool = False
+    low_tier_keys: set[str] = field(default_factory=set)
+    high_tier_keys: set[str] = field(default_factory=set)
+    pending_move_keys: set[str] = field(default_factory=set)
+    has_shortage: bool = False
+    high_lists_overflow: bool = False
 
 
 def is_low_efficiency_list_name(name: Any) -> bool:
@@ -438,70 +445,141 @@ def plan_village_tiers(
         + [str(fl["id"]) for fl in holding_lists]
     )
 
-    # 4. Whole-list open/close from highest efficiency to lowest efficiency.
-    #    Close whole lists starting from the lowest-efficiency (last) list when troops can't support all.
-    #    Never mix active and inactive rows inside a list due to troop shortage.
+    # 4. Whole-list open/close, decided on the layout AFTER the planned partition.
+    #    Low-efficiency rows that are still in mixed lists are planned moves; until a move is
+    #    verified the list must not be closed just because those rows are still there.
+    #    Only lists that are fully low-tier (auto-tier-low, or a list whose every eligible row is
+    #    low-tier) may be closed while their low rows are unmoved. Lists holding high-efficiency
+    #    rows are closed only when the high-efficiency rows alone overflow the budget, and then
+    #    from the lowest-efficiency (last) list upward. A shortage-closed list that holds
+    #    high-efficiency rows is reopened as a whole list.
+    plan.low_tier_keys = set(low_tier_keys)
+    plan.high_tier_keys = set(high_tier_keys)
+    plan.has_shortage = bool(has_shortage)
+    pending_move_keys = {_row_key(mv.slot) for mv in plan.moves}
+
+    def _eligible(lid: str) -> list[dict]:
+        return [s for s in (slots_by_lid.get(lid) or []) if not _is_non_shortage_closed(s)]
+
+    def _need_of(rows: list[dict]) -> dict[str, int]:
+        need: dict[str, int] = {}
+        for s in rows:
+            _add_need(need, needs_by_key.get(_row_key(s)) or {})
+        return need
+
+    # Budget consumed by high-efficiency rows that stay where they are.
+    high_need_total: dict[str, int] = {}
+    for lid_h in (str(fl["id"]) for fl in ordered_raidable):
+        high_need_total_rows = [s for s in _eligible(lid_h) if _row_key(s) in high_tier_keys]
+        _add_need(high_need_total, _need_of(high_need_total_rows))
+
+    high_lists: list[dict] = []
+    low_lists: list[dict] = []
+    for fl in ordered_raidable:
+        lid = str(fl["id"])
+        elig = _eligible(lid)
+        has_high = any(_row_key(s) in high_tier_keys for s in elig)
+        if is_low_efficiency_list_name(fl.get("name")) or not has_high:
+            low_lists.append(fl)
+        else:
+            high_lists.append(fl)
+
+    def _shortage_closed(lid: str) -> bool:
+        return str((closed_lists_map.get(lid) or {}).get("reason") or "") == SHORTAGE_CLOSE_REASON
+
+    def _inactive_shortage_rows(lid: str, rows: list[dict]) -> list[dict]:
+        was = _shortage_closed(lid)
+        return [
+            s for s in rows
+            if not s.get("active")
+            and (
+                was
+                or str((closed_map.get(_row_key(s)) or {}).get("reason") or "") == SHORTAGE_CLOSE_REASON
+            )
+        ]
+
+    def _plan_close(fl: dict, rows_all: list[dict], need: dict[str, int]) -> None:
+        lid = str(fl["id"])
+        plan.closed_list_ids.add(lid)
+        active_to_close = [s for s in rows_all if s.get("active")]
+        if active_to_close or not _shortage_closed(lid):
+            plan.toggles.append(
+                ListToggle(
+                    village_id=int(village_id),
+                    list_id=int(lid),
+                    list_name=str(fl.get("name") or lid),
+                    action="close",
+                    reason=SHORTAGE_CLOSE_REASON,
+                    slots=active_to_close,
+                    need=need,
+                )
+            )
+
+    def _plan_open(fl: dict, rows: list[dict], need: dict[str, int]) -> None:
+        lid = str(fl["id"])
+        plan.open_list_ids.add(lid)
+        inactive_to_open = _inactive_shortage_rows(lid, rows)
+        if inactive_to_open or _shortage_closed(lid):
+            plan.toggles.append(
+                ListToggle(
+                    village_id=int(village_id),
+                    list_id=int(lid),
+                    list_name=str(fl.get("name") or lid),
+                    action="open",
+                    reason=SHORTAGE_CLOSE_REASON,
+                    slots=inactive_to_open,
+                    need=need,
+                )
+            )
+
+    # 4a. Lists holding high-efficiency rows: open, unless the high rows alone overflow.
     list_cum: dict[str, int] = {}
     overflowed = False
-    for idx, fl in enumerate(ordered_raidable):
+    high_close_from: int | None = None
+    for idx, fl in enumerate(high_lists):
         lid = str(fl["id"])
-        lname = str(fl.get("name") or lid)
-        l_slots = [s for s in (slots_by_lid.get(lid) or []) if not _is_non_shortage_closed(s)]
-        l_need: dict[str, int] = {}
-        for s in l_slots:
-            _add_need(l_need, needs_by_key.get(_row_key(s)) or {})
-
-        was_shortage_closed = (
-            str((closed_lists_map.get(lid) or {}).get("reason") or "") == SHORTAGE_CLOSE_REASON
-        )
-        factor = REOPEN_HYSTERESIS if was_shortage_closed else 1.0
-
-        # If this is auto-tier-low and village is still in shortage, keep it whole-list closed.
-        if is_low_efficiency_list_name(lname) and has_shortage and not _fits_budget(list_cum, l_need, budget, factor=factor):
-            overflowed = True
-
-        fits = (not overflowed) and (not l_need or _fits_budget(list_cum, l_need, budget, factor=factor))
-        if not fits:
-            overflowed = True
-            plan.closed_list_ids.add(lid)
-            active_to_close = [s for s in (slots_by_lid.get(lid) or []) if s.get("active")]
-            if active_to_close or not was_shortage_closed:
-                plan.toggles.append(
-                    ListToggle(
-                        village_id=int(village_id),
-                        list_id=int(lid),
-                        list_name=lname,
-                        action="close",
-                        reason=SHORTAGE_CLOSE_REASON,
-                        slots=active_to_close,
-                        need=l_need,
-                    )
-                )
-        else:
+        high_rows = [s for s in _eligible(lid) if _row_key(s) in high_tier_keys]
+        l_need = _need_of(high_rows)
+        fits = (not overflowed) and (not l_need or _fits_budget(list_cum, l_need, budget, factor=1.0))
+        if fits:
             _add_need(list_cum, l_need)
-            plan.open_list_ids.add(lid)
-            # Reopen rows in this list that were closed for troop_shortage_tier (whole-list reopen).
-            inactive_to_open = [
-                s for s in l_slots
-                if not s.get("active")
-                and (
-                    was_shortage_closed
-                    or str((closed_map.get(_row_key(s)) or {}).get("reason") or "") == SHORTAGE_CLOSE_REASON
-                )
-            ]
-            if inactive_to_open or was_shortage_closed:
-                plan.toggles.append(
-                    ListToggle(
-                        village_id=int(village_id),
-                        list_id=int(lid),
-                        list_name=lname,
-                        action="open",
-                        reason=SHORTAGE_CLOSE_REASON,
-                        slots=inactive_to_open,
-                        need=l_need,
-                    )
-                )
+        else:
+            overflowed = True
+            if high_close_from is None:
+                high_close_from = idx
+    for idx, fl in enumerate(high_lists):
+        lid = str(fl["id"])
+        elig = _eligible(lid)
+        l_need = _need_of([s for s in elig if _row_key(s) in high_tier_keys])
+        if high_close_from is not None and idx >= high_close_from:
+            _plan_close(fl, slots_by_lid.get(lid) or [], l_need)
+        else:
+            _plan_open(fl, elig, l_need)
+    plan.high_lists_overflow = high_close_from is not None
 
+    # 4b. Fully low-tier lists (auto-tier-low last): closed while the village is short, from the
+    #     lowest-efficiency list upward; reopened as whole lists when the budget has room again.
+    low_cum = dict(high_need_total) if high_close_from is None else dict(budget)
+    low_overflow = high_close_from is not None
+    for fl in low_lists:
+        lid = str(fl["id"])
+        elig = _eligible(lid)
+        l_need = _need_of(elig)
+        fits = (
+            not low_overflow
+            and not has_shortage
+            and (not l_need or _fits_budget(low_cum, l_need, budget, factor=REOPEN_HYSTERESIS))
+        )
+        if not has_shortage and not l_need:
+            fits = not low_overflow
+        if fits:
+            _add_need(low_cum, l_need)
+            _plan_open(fl, elig, l_need)
+        else:
+            low_overflow = True
+            _plan_close(fl, slots_by_lid.get(lid) or [], l_need)
+
+    plan.pending_move_keys = pending_move_keys
     return plan
 
 
@@ -544,9 +622,9 @@ def atomic_move_slot(
         deactivate_fn = deactivate_slot
 
     if running > 0:
-        if slot.get("active") and from_sid is not None:
-            deactivate_fn(page, int(from_list_id), from_sid)
-            slot["active"] = False
+        # Leave the source row exactly as it is: switching off one in-transit row inside a list
+        # that still raids would mix active and inactive rows. The move is retried once the
+        # wave is back; whole-list toggles decide the list state meanwhile.
         return {"ok": False, "moved": False, "deferred_running": True, "reason": "in_transit"}
 
     # Enforce attack<60 >= 2 floor and village affordability via troop_gateway.
@@ -668,29 +746,107 @@ def apply_tier_plans(
                 if not any(str(x.get("id")) == str(fl["id"]) for x in lists):
                     lists.append(fl)
 
-    # 2. Reorder lists per village first: oasis first, then non-oasis by efficiency descending.
-    desired_by_vid = {
-        int(vid): list(plan.desired_list_order)
-        for vid, plan in plans.items()
-        if plan.desired_list_order
-    }
-    if desired_by_vid:
+    # 2. Partition FIRST: atomic moves of low-efficiency rows into auto-tier-low, verified by
+    #    atomic_move_slot (add + readback before deleting the source). Rows in lists that still
+    #    hold high-efficiency rows go first, so mixed lists get partitioned before any toggle.
+    moves_done = 0
+    move_started = time.monotonic()
+    move_queue: list[tuple[int, TierMove]] = []
+    for vid, plan in plans.items():
+        mixed_sources = {str(x) for x in plan.open_list_ids} | {
+            str(t.list_id) for t in plan.toggles if t.action == "open"
+        }
+        ordered_moves = sorted(
+            plan.moves,
+            key=lambda mv: 0 if str(mv.from_list_id) in mixed_sources else 1,
+        )
+        for mv in ordered_moves:
+            move_queue.append((int(vid), mv))
+    moved_keys: set[str] = set()
+    for vid, mv in move_queue:
+        plan = plans[vid] if vid in plans else plans[str(vid)]
+        to_lid = low_lid_by_vid.get(int(vid))
+        if to_lid is None:
+            continue
+        if moves_done >= max_moves or (time.monotonic() - move_started) >= MAX_TIER_MOVE_SECONDS:
+            break
         if lane is not None:
             lane.yield_to_send()
-        try:
-            reord = ensure_village_list_order_ui(page, desired_by_vid, lists, max_drags=12)
-            stats["reordered"] = int(reord.get("moved") or 0)
-            if stats["reordered"]:
-                print(f"farm tier reordered lists moved={stats['reordered']}", flush=True)
-        except Exception as exc:
-            print(f"farm tier reorder error: {type(exc).__name__}: {exc}", flush=True)
+        res = atomic_move_slot(
+            page,
+            from_list_id=mv.from_list_id,
+            from_list_name=mv.from_list_name,
+            to_list_id=to_lid,
+            to_list_name=mv.to_list_name,
+            slot=mv.slot,
+            target_active=mv.target_active,
+        )
+        if res.get("moved"):
+            stats["moved"] += 1
+            moved_keys.add(_row_key(mv.slot))
+            moves_done += 1
+            mv.slot["list_id"] = str(to_lid)
+            mv.slot["active"] = bool(mv.target_active)
+            if res.get("new_slot_id"):
+                mv.slot["slot_id"] = res["new_slot_id"]
+            if not mv.target_active:
+                closed_rows[_row_key(mv.slot)] = {
+                    "reason": SHORTAGE_CLOSE_REASON,
+                    "closed_at": now,
+                    "list_id": str(to_lid),
+                }
+            print(
+                f"farm tier moved {mv.from_list_name}->{mv.to_list_name} "
+                f"{mv.slot.get('x')}|{mv.slot.get('y')} eff={mv.efficiency:.2f}",
+                flush=True,
+            )
+        elif res.get("deferred_running"):
+            stats["deferred_running"] += 1
+        else:
+            stats["move_failed"] += 1
 
-    # 3. Whole-list close/open toggles immediately so near high-efficiency lists stop starving.
+    # Lists that still contain unmoved low-tier rows together with high-tier rows.
+    blocked_close_lists: dict[int, set[str]] = {}
+    low_lids = {str(v) for v in low_lid_by_vid.values()}
+    for vid, plan in plans.items():
+        pend = {k for k in (plan.pending_move_keys or set()) if k not in moved_keys}
+        if not pend:
+            continue
+        by_lid: dict[str, list[dict]] = {}
+        for mv in plan.moves:
+            by_lid.setdefault(str(mv.from_list_id), []).append(mv.slot)
+        for lid_p, mv_slots in by_lid.items():
+            if lid_p in low_lids:
+                continue
+            still = [s for s in mv_slots if _row_key(s) in pend and str(s.get("list_id")) == lid_p]
+            if not still:
+                continue
+            moved_from_here = {_row_key(s) for s in mv_slots}
+            others = [
+                s for s in slots
+                if str(s.get("list_id")) == lid_p and _row_key(s) not in moved_from_here
+            ]
+            if lid_p in {str(x) for x in plan.open_list_ids} or any(
+                _row_key(s) in (plan.high_tier_keys or set()) for s in others
+            ):
+                blocked_close_lists.setdefault(int(vid), set()).add(lid_p)
+
+    # 3. Whole-list close/open toggles, only after the partition step above.
+    #    A list that still holds unmoved low-efficiency rows next to high-efficiency rows is
+    #    never closed: its close toggle is skipped until those rows have been moved.
     toggles_done = 0
     for vid, plan in plans.items():
         for tg in plan.toggles:
             lid_s = str(tg.list_id)
             if tg.action == "close":
+                if lid_s in blocked_close_lists.get(int(vid), set()):
+                    stats["close_deferred_unmoved"] = int(stats.get("close_deferred_unmoved", 0)) + 1
+                    print(
+                        f"farm tier close deferred list={tg.list_id}({tg.list_name}) village={vid} "
+                        f"reason=unmoved_low_rows_in_mixed_list",
+                        flush=True,
+                    )
+                    continue
                 closed_lists[lid_s] = {
                     "reason": SHORTAGE_CLOSE_REASON,
                     "closed_at": now,
@@ -748,49 +904,21 @@ def apply_tier_plans(
                         flush=True,
                     )
 
-    # 4. Execute bounded atomic moves into auto-tier-low (capped by count & wall time).
-    moves_done = 0
-    move_started = time.monotonic()
-    for vid, plan in plans.items():
-        if moves_done >= max_moves or (time.monotonic() - move_started) >= MAX_TIER_MOVE_SECONDS:
-            break
-        to_lid = low_lid_by_vid.get(int(vid))
-        if to_lid is None:
-            continue
-        for mv in plan.moves:
-            if moves_done >= max_moves or (time.monotonic() - move_started) >= MAX_TIER_MOVE_SECONDS:
-                break
-            if lane is not None:
-                lane.yield_to_send()
-            res = atomic_move_slot(
-                page,
-                from_list_id=mv.from_list_id,
-                from_list_name=mv.from_list_name,
-                to_list_id=to_lid,
-                to_list_name=mv.to_list_name,
-                slot=mv.slot,
-                target_active=mv.target_active,
-            )
-            if res.get("moved"):
-                stats["moved"] += 1
-                moves_done += 1
-                mv.slot["list_id"] = str(to_lid)
-                mv.slot["active"] = bool(mv.target_active)
-                if res.get("new_slot_id"):
-                    mv.slot["slot_id"] = res["new_slot_id"]
-                if not mv.target_active:
-                    closed_rows[_row_key(mv.slot)] = {
-                        "reason": SHORTAGE_CLOSE_REASON,
-                        "closed_at": now,
-                        "list_id": str(to_lid),
-                    }
-                print(
-                    f"farm tier moved {mv.from_list_name}->{mv.to_list_name} "
-                    f"{mv.slot.get('x')}|{mv.slot.get('y')} eff={mv.efficiency:.2f}",
-                    flush=True,
-                )
-            elif res.get("deferred_running"):
-                stats["deferred_running"] += 1
-            else:
-                stats["move_failed"] += 1
+    # 4. Reorder lists per village: oasis first, then non-oasis by efficiency descending.
+    desired_by_vid = {
+        int(vid): list(plan.desired_list_order)
+        for vid, plan in plans.items()
+        if plan.desired_list_order
+    }
+    if desired_by_vid:
+        if lane is not None:
+            lane.yield_to_send()
+        try:
+            reord = ensure_village_list_order_ui(page, desired_by_vid, lists, max_drags=12)
+            stats["reordered"] = int(reord.get("moved") or 0)
+            if stats["reordered"]:
+                print(f"farm tier reordered lists moved={stats['reordered']}", flush=True)
+        except Exception as exc:
+            print(f"farm tier reorder error: {type(exc).__name__}: {exc}", flush=True)
+
     return stats

@@ -77,7 +77,7 @@ class SurplusHoldBackoffTests(unittest.TestCase):
         wake = lane_module.send_round(self.page(), lane, notify=lambda t: None, clock=lambda: NOW, rng=MidRng())
         self.assertEqual(self.sent, [('898', ['1']), ('1949', ['2'])])
         self.assertEqual(lane.backoff, {})
-        self.assertEqual(wake, NOW + 600)
+        self.assertEqual(wake, NOW + 300)
         for step in range(1, 8):
             lane_module.send_round(self.page(), lane, notify=lambda t: None, clock=lambda s=step: NOW + 25 * s, rng=MidRng())
         self.assertEqual(len(self.sent), 2)

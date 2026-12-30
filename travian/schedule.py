@@ -84,7 +84,9 @@ def reschedule_automation_after_finish(name: str, *, now: float | None = None) -
 
 # The single clock for routine sending. The separate send browser and the check-lane
 # cover both consult this persisted clock; neither decides its own sending rhythm.
-START_ALL_INTERVAL_SECONDS = 10 * 60
+# Routine Start all cadence is 5 minutes so oasis rows (short round trips) are re-sent
+# about every 5 minutes; 10 minutes left active oasis rows idle past their return.
+START_ALL_INTERVAL_SECONDS = 5 * 60
 START_ALL_SHORT_INTERVAL_SECONDS = 5 * 60
 START_ALL_RETRY_SECONDS = 60
 _START_ALL_LOCK = __import__("threading").RLock()
