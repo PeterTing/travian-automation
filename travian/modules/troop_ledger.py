@@ -277,6 +277,18 @@ def remembered_row(list_id, slot_id=None, x=None, y=None) -> dict | None:
     return None
 
 
+
+def _attack_floor(tribe, unit: str) -> int:
+    """Shared attack floor: units with attack < 60 are never planned below 2."""
+    try:
+        from travian.modules.dead_farm_combat import min_troops_for_unit
+        if not tribe:
+            return 1
+        return max(1, int(min_troops_for_unit(int(tribe), str(unit)) or 1))
+    except Exception:
+        return 1
+
+
 def build_ledgers(
     snapshot,
     lists: list[dict],
@@ -445,16 +457,20 @@ def build_ledgers(
                 k = row_key(s)
                 current = planned[k].get(u, n)
                 previous_cap = (old_caps.get(k) or {}).get(u)
+                floor = _attack_floor(tribe, u)
                 if previous_cap is not None:
                     # Already trimmed: keep the cap until capacity returns, avoiding repeated decay.
-                    planned[k][u] = min(current, int(previous_cap))
+                    planned[k][u] = min(current, max(floor, int(previous_cap)))
+                    if current < floor:
+                        planned[k][u] = floor
                     continue
                 if u not in pressured:
                     continue
                 # Apply the steady-state reduction in bounded steps so rich targets retain
                 # carrying capacity. A later shortage can trim again after the cooldown below.
-                target = max(1, int(math.floor(current * max(ratio, MIN_TRIM_FACTOR))))
-                planned[k][u] = min(current, target)
+                # Never trim a low-attack unit (attack < 60) below 2.
+                target = max(floor, int(math.floor(current * max(ratio, MIN_TRIM_FACTOR))))
+                planned[k][u] = min(current, target) if current >= floor else floor
 
         for s in farms:
             k = row_key(s)
@@ -465,7 +481,7 @@ def build_ledgers(
                 led.row_caps[k] = dict(new)
             elif k in old_caps:
                 retained = {
-                    u: int(n) for u, n in old_caps[k].items()
+                    u: max(int(n), _attack_floor(tribe, u)) for u, n in old_caps[k].items()
                     if u in troops and int(led.non_oasis_need.get(u, 0)) > int(led.non_oasis_budget.get(u, 0))
                 }
                 if retained:

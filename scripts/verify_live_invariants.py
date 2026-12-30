@@ -680,6 +680,32 @@ def verify_invariants(
         "violations": [] if (sa_ok > 0 and sa_rate >= 0.5) else [sa_reasons or {"no_start_all_attempt": sa_attempts}],
     }
 
+    # 14. Active rows must not carry a unit with attack < 60 at a count of 1.
+    low_attack_single = []
+    try:
+        from travian.modules import troop_gateway as _gw
+        from travian.modules import troop_ledger as _ledger
+        tribes = {}
+        for fl in fls:
+            vid = (fl.get("ownerVillage") or {}).get("id")
+            if vid is None or vid in tribes:
+                continue
+            supply = _ledger.village_supply(int(vid))
+            tribes[vid] = (supply or {}).get("tribe")
+            if tribes[vid] is None and int(vid) in vsnap:
+                tribes[vid] = vsnap[int(vid)].get("tribe_id")
+        low_attack_single = [
+            row for row in _gw.low_attack_single_violations(fls, tribes)
+            if row.get("active") is not False
+        ]
+    except Exception as exc:
+        low_attack_single = [{"error": type(exc).__name__}]
+    results["14_low_attack_single_active"] = {
+        "passed": len(low_attack_single) == 0,
+        "count": len(low_attack_single),
+        "violations": low_attack_single[:20],
+    }
+
     db.close()
 
     passed_count = sum(1 for v in results.values() if v["passed"])

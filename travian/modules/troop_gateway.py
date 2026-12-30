@@ -209,6 +209,121 @@ def limits(supply: dict, list_name: str = "") -> dict[str, int]:
     return out
 
 
+
+def unit_attack_floor(tribe, unit: str) -> int:
+    """Minimum count for one unit: 2 when its base attack is below 60, otherwise 1."""
+    if not tribe:
+        return 1
+    try:
+        from travian.modules.dead_farm_combat import min_troops_for_unit
+        return max(1, int(min_troops_for_unit(int(tribe), str(unit)) or 1))
+    except Exception:
+        return 1
+
+
+def below_attack_floor(troops: dict, tribe) -> dict[str, int]:
+    """Units whose positive count is under the attack floor, mapped to that floor."""
+    bad = {}
+    for u, n in ledger.clean(troops).items():
+        floor = unit_attack_floor(tribe, u)
+        if 0 < n < floor:
+            bad[u] = floor
+    return bad
+
+
+def enforce_attack_floor(
+    troops: dict,
+    supply: dict | None,
+    list_name: str = "",
+    *,
+    known_minimum: dict | None = None,
+) -> tuple[dict[str, int] | None, str]:
+    """Raise every low-attack unit to its floor, or refuse when the cap cannot afford it.
+
+    Returns (troops, note). troops is None when the write must be refused.
+    """
+    out = ledger.clean(troops)
+    if not out or not supply:
+        return out, ""
+    tribe = supply.get("tribe")
+    caps = limits(supply, list_name)
+    owned = ledger.clean(supply.get("total") or {})
+    notes = []
+    for u, n in list(out.items()):
+        floor = unit_attack_floor(tribe, u)
+        if known_minimum and u in known_minimum:
+            try:
+                floor = max(floor, int(known_minimum[u] or 0))
+            except (TypeError, ValueError):
+                pass
+        if n >= floor:
+            continue
+        # The floor is a safety rule, so affordability is what the village owns,
+        # not the smaller allocation budget that produced the trim.
+        affordable = max(int(caps.get(u, 0)), int(owned.get(u, 0)))
+        if affordable < floor:
+            return None, f"below_attack_floor:{u}={n}<{floor} affordable={affordable}"
+        notes.append(f"{u}:{n}->{floor}")
+        out[u] = floor
+    return out, ",".join(notes)
+
+
+
+def low_attack_single_violations(farm_lists: list, tribes: dict) -> list[dict]:
+    """Rows (active or not) that carry a unit with attack < 60 at a count below its floor."""
+    bad = []
+    for fl in farm_lists or []:
+        vid = (fl.get("ownerVillage") or {}).get("id", fl.get("village_id"))
+        tribe = tribes.get(vid) if vid is not None else None
+        if tribe is None and vid is not None:
+            tribe = tribes.get(str(vid))
+        for slot in fl.get("slots") or fl.get("targets") or []:
+            troops = ledger.clean(_slot_troops(slot))
+            low = below_attack_floor(troops, tribe)
+            if not low:
+                continue
+            target = slot.get("target") or {}
+            bad.append({
+                "list_id": fl.get("id"),
+                "list": fl.get("name"),
+                "village_id": vid,
+                "tribe": tribe,
+                "x": target.get("x", slot.get("x")),
+                "y": target.get("y", slot.get("y")),
+                "troops": troops,
+                "active": slot.get("isActive", slot.get("active")),
+                "below": low,
+            })
+    return bad
+
+
+def _slot_troops(slot: dict) -> dict:
+    raw = slot.get("troop", slot.get("troops", {}))
+    if isinstance(raw, list):
+        out = {}
+        for i, item in enumerate(raw):
+            value = item.get("count", item.get("amount", 0)) if isinstance(item, dict) else item
+            try:
+                if int(value or 0) > 0:
+                    out[f"t{i + 1}"] = int(value)
+            except (TypeError, ValueError):
+                pass
+        return out
+    if isinstance(raw, dict):
+        out = {}
+        for key, value in raw.items():
+            if isinstance(value, dict):
+                value = value.get("count", 0)
+            match = re.search(r"(\d+)", str(key))
+            try:
+                if match and int(value or 0) > 0:
+                    out["t" + match.group(1)] = int(value)
+            except (TypeError, ValueError):
+                pass
+        return out
+    return {}
+
+
 def validate(troops: dict, supply: dict | None, list_name: str = "") -> tuple[bool, str]:
     if not supply or not ledger.clean(supply.get("total") or {}):
         return False, "troop_snapshot_missing"
@@ -521,6 +636,22 @@ def execute(
             final = corrected
             ok, why = validate(final, supply, list_name)
 
+    floor_refused = ""
+    if ok and supply and final:
+        floored, floor_note = enforce_attack_floor(final, supply, list_name)
+        if floored is None:
+            floor_refused = floor_note
+            ok, why = False, floor_note
+        elif floored != final:
+            detail = (detail + "; " if detail else "") + f"attack_floor {floor_note}"
+            final = floored
+            ok, why = validate(final, supply, list_name)
+            if not ok and str(why).startswith("over_affordable"):
+                # The floor may exceed an allocation budget while staying within owned troops.
+                owned = ledger.clean(supply.get("total") or {})
+                if all(n <= int(owned.get(u, 0)) for u, n in final.items()) and not below_attack_floor(final, supply.get("tribe")):
+                    ok, why = True, "ok"
+
     wid = _insert(
         village_id=vid, list_id=list_id, slot_id=slot_id if slot_id is not None else row.get("slot_id"),
         x=rx, y=ry, operation=operation, before=before, requested=requested,
@@ -703,10 +834,16 @@ def activation_allowed(page, list_id, slot_id) -> bool:
     supply = supply_for(page, row.get("village_id"))
     if supply is None:
         return False
-    ok, why = validate(ledger.clean(row.get("troops")), supply, str(row.get("list_name") or ""))
+    current = ledger.clean(row.get("troops"))
+    ok, why = validate(current, supply, str(row.get("list_name") or ""))
+    if ok and below_attack_floor(current, supply.get("tribe")):
+        ok, why = False, "below_attack_floor"
     if ok:
         return True
     fixed = normalize(ledger.clean(row.get("troops")), supply, str(row.get("list_name") or ""))
+    if fixed:
+        lifted, _note = enforce_attack_floor(fixed, supply, str(row.get("list_name") or ""))
+        fixed = lifted or {}
     if not fixed:
         print(f"troop gateway denied activation list={list_id} slot={slot_id}: {why}", flush=True)
         return False

@@ -1162,3 +1162,12 @@ def send_clear_wave(page, *, village_id, x: int, y: int, decide, dry_run: bool =
         "player": village["player"],
         "duration": duration,
     }
+
+
+def low_attack_single_active_rows(farm_lists: list, tribes: dict) -> list[dict]:
+    """Patrol invariant: active rows with a low-attack unit (attack < 60) at count 1 must be 0."""
+    from travian.modules.troop_gateway import low_attack_single_violations
+    return [
+        row for row in low_attack_single_violations(farm_lists, tribes)
+        if row.get("active") is not False
+    ]
