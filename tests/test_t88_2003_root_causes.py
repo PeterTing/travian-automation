@@ -239,5 +239,61 @@ class TestAdmitPolicyCallSignature(unittest.TestCase):
         self.assertIn('operation="add"', src)
 
 
+class TestGreedyBudgetNoOverClosing(unittest.TestCase):
+    def test_large_unfitting_list_does_not_block_smaller_later_lists_and_home_fits_opens(self):
+        # Reproduces village 17314: next_round t1=667; #708 needs 402 (fits, rem=265);
+        # #2238 needs 378 (does not fit -> close); #2236 needs 167 (fits, rem=98 -> open);
+        # #1691 needs 60 (fits, rem=38 -> open); #2284 needs 131 (does not fit -> close).
+        # Even if theoretical steady_demand is huge (300 waves), next_round_budget governs.
+        farm_lists = {
+            "708": [{"list_id": "708", "slot_id": "a", "troops": {"t1": 402}, "active": True}],
+            "2238": [{"list_id": "2238", "slot_id": "b", "troops": {"t1": 378}, "active": False}],
+            "2236": [{"list_id": "2236", "slot_id": "c", "troops": {"t1": 167}, "active": False}],
+            "1691": [{"list_id": "1691", "slot_id": "d", "troops": {"t1": 60}, "active": False}],
+            "2284": [{"list_id": "2284", "slot_id": "e", "troops": {"t1": 131}, "active": False}],
+        }
+        plan = farm_manager.plan_unified_village_budget(
+            farm_lists,
+            [],
+            eff_by_list={"708": 500.0, "2238": 400.0, "2236": 300.0, "1691": 200.0, "2284": 100.0},
+            eff_by_oasis={},
+            steady_demand_fn=lambda sl: {u: n * 300 for u, n in sl["troops"].items()},
+            total_budget={"t1": 29747},
+            next_round_budget={"t1": 667},
+        )
+        self.assertEqual(plan["farm_decisions"]["708"], "open")
+        self.assertEqual(plan["farm_decisions"]["2238"], "close")
+        self.assertEqual(plan["farm_decisions"]["2236"], "open")
+        self.assertEqual(plan["farm_decisions"]["1691"], "open")
+        self.assertEqual(plan["farm_decisions"]["2284"], "close")
+        self.assertEqual(plan["remaining_round"]["t1"], 38)
+
+
+class TestClearJobFastBatching(unittest.TestCase):
+    def test_batch_size_2_reaches_898_within_first_four_batches(self):
+        lists = [
+            {"id": 707, "name": "oasis-2", "village_id": 17314},
+            {"id": 1398, "name": "oasis-wood-crop", "village_id": 18818},
+            {"id": 483, "name": "oasis-1", "village_id": 17314},
+            {"id": 898, "name": "oasis-wood-crop", "village_id": 18059},
+        ]
+        by_list = {
+            str(fl["id"]): [
+                {"list_id": str(fl["id"]), "x": i, "y": fl["id"], "distance": 10.0 + i}
+                for i in range(1, 5)
+            ]
+            for fl in lists
+        }
+        queue = {
+            f"{fl['id']}:{i}:{fl['id']}": {"list_id": str(fl["id"]), "queued_at": 1000.0 + idx, "attempted_at": 0.0, "was_active": True}
+            for idx, fl in enumerate(lists)
+            for i in range(1, 5)
+        }
+        batches = farm_list.plan_clear_queue_batches(lists, by_list, queue, batch_size=2)
+        first_four = [str(fl["id"]) for fl, _ in batches[:4]]
+        self.assertEqual(first_four, ["707", "1398", "483", "898"])
+        self.assertTrue(all(len(b) == 2 for _, b in batches[:4]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -374,32 +374,38 @@ def plan_unified_village_budget(
     farm_decisions: dict[str, str] = {}
     oasis_keep: list[dict] = []
     oasis_close: list[dict] = []
-    blocked_farm_units: set[str] = set()
 
     for it in items:
         steady_need = it["steady"]
         round_need = it["round"]
-        fits_steady = all(rem_steady.get(u, 0) >= n for u, n in steady_need.items())
-        fits_round = True if rem_round is None else all(rem_round.get(u, 0) >= n for u, n in round_need.items())
+        if rem_round is not None:
+            # Home + returning before next Start all already reflects all troops in flight.
+            # Gate on real next-round capacity (and owned total >= 1 wave) so inflated
+            # theoretical steady-state estimates never close lists while troops sit idle at home.
+            fits = (
+                all(rem_round.get(u, 0) >= n for u, n in round_need.items())
+                and all(int((total_budget or {}).get(u, 0)) >= n for u, n in round_need.items())
+            )
+        else:
+            fits = all(rem_steady.get(u, 0) >= n for u, n in steady_need.items())
+
         if it["kind"] == "farm_list":
-            unit_blocked = any(u in blocked_farm_units for u in steady_need)
-            if (not unit_blocked) and fits_steady and fits_round:
+            # Never block a unit type for later lists: skip only lists that don't fit,
+            # and greedily open smaller later lists that do fit.
+            if fits:
                 farm_decisions[it["id"]] = "open"
                 for u, n in steady_need.items():
-                    rem_steady[u] = rem_steady.get(u, 0) - n
+                    rem_steady[u] = max(0, rem_steady.get(u, 0) - n)
                 if rem_round is not None:
                     for u, n in round_need.items():
                         rem_round[u] = rem_round.get(u, 0) - n
             else:
                 farm_decisions[it["id"]] = "close"
-                for u, n in steady_need.items():
-                    if rem_steady.get(u, 0) < n or (rem_round is not None and rem_round.get(u, 0) < round_need.get(u, 0)):
-                        blocked_farm_units.add(u)
         else:
-            if fits_steady and fits_round:
+            if fits:
                 oasis_keep.append(it["slot"])
                 for u, n in steady_need.items():
-                    rem_steady[u] = rem_steady.get(u, 0) - n
+                    rem_steady[u] = max(0, rem_steady.get(u, 0) - n)
                 if rem_round is not None:
                     for u, n in round_need.items():
                         rem_round[u] = rem_round.get(u, 0) - n
@@ -1309,10 +1315,11 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                 world_speed=_ws, art_factor=art, ts_level=ts_lv,
             )
             affordable_cap = {}
+            total_u = troop_ledger.clean(supply.get("total") or {})
             for u, n in cur.items():
-                add_st = max(0, int(rem_st.get(u, 0)) // max(1, waves))
                 add_hm = max(0, int(rem_hm.get(u, 0)))
-                affordable_cap[u] = int(n) + min(add_st, add_hm)
+                cap_u = min(int(total_u.get(u, 0)), int(n) + add_hm)
+                affordable_cap[u] = cap_u
             new = upsized_troops(cur, affordable_cap, tribe)
             if not new:
                 continue

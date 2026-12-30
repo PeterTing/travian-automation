@@ -1535,7 +1535,15 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     player = read_player(page)
     remember_villages(patrol_state, player)
     slots = red_sword_slots(page)
-    slots = fill_missing_rows(page, lists, slots)
+    if job == "clear":
+        queued_lids = {
+            str((v or {}).get("list_id") or str(k).split(":", 1)[0])
+            for k, v in (state.get("clear_queue") or {}).items()
+        }
+        fill_lists = [fl for fl in lists if str(fl.get("id")) in queued_lids]
+        slots = fill_missing_rows(page, fill_lists, slots)
+    else:
+        slots = fill_missing_rows(page, lists, slots)
     _log_sample(slots)
     world_speed = _world_speed()
 
@@ -3502,7 +3510,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         # Round-robin across lists in small batches, prioritizing unattempted red-sword
         # (was_active=True) entries first so no single list can starve other villages.
         for fl, batch in plan_clear_queue_batches(
-            lists, by_list, queue, batch_size=min(REOPEN_BATCH_SIZE, 4),
+            lists, by_list, queue, batch_size=min(REOPEN_BATCH_SIZE, 2),
         ):
             if clear_budget_exhausted():
                 break
