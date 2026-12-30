@@ -1005,6 +1005,9 @@ def _create_cranny_list(page, village_id: int) -> bool:
 @_multi_add_troop_gateway
 def _add_row(page, list_id: int, x: int, y: int, troops: dict) -> bool:
     """Add (x|y) to a list. The new row is switched off right away (Travian adds rows active)."""
+    from travian.modules.farm_manager import writer_allowed
+    if not writer_allowed("add"):
+        return False
     from travian.automations.dead_farm import _dismiss_open_dialogs
     from travian.modules.farm_list import _ensure_farm_list_expanded, _farm_list_wrapper, deactivate_slot
     from travian.modules.patrol import _click_locator, _set_input

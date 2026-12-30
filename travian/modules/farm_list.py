@@ -811,6 +811,9 @@ def _ensure_farm_list_expanded(page, list_id: int) -> bool:
 @_scheduled_ui_operation
 def activate_slot(page, list_id: int, slot_id) -> bool:
     """Turn one switched-off farm-list row back on if the central admission policy allows it."""
+    from travian.modules.farm_manager import writer_allowed
+    if not writer_allowed("activate"):
+        return False
     from travian.modules import target_admission
     if not target_admission.slot_write_allowed(page, list_id, slot_id, "open"):
         return False
@@ -913,6 +916,9 @@ def deactivate_slot(page, list_id: int, slot_id) -> str:
     Returns "closed" when this call switched it off, "already" when the row was
     already off, and "" when it could not be switched off.
     """
+    from travian.modules.farm_manager import writer_allowed
+    if not writer_allowed("deactivate"):
+        return ""
     global LAST_CLOSE_FAIL
     LAST_CLOSE_FAIL = ""
     if not _ensure_farm_list_expanded(page, int(list_id)):
@@ -2129,6 +2135,11 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     disabled_lists: set[str] = disabled_farm_list_ids(lists)
 
     def enforce_disabled_villages(disabled: set[str]) -> None:
+        from travian.modules.farm_manager import role as _manager_role
+        with _manager_role("manager"):
+            return _enforce_disabled_villages_impl(disabled)
+
+    def _enforce_disabled_villages_impl(disabled: set[str]) -> None:
         """Switch off active rows of disabled villages and forget their pending follow/grace state."""
         changed = False
         for bucket in ("follow_after", "grace", "clear_meta"):
@@ -2369,6 +2380,11 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
 
     @_batched_oasis
     def oasis_rows(farm_list, rows, *, closes_only: bool = False, phase: str = "open") -> None:
+        from travian.modules.farm_manager import role as _manager_role
+        with _manager_role("manager"):
+            return _oasis_rows_impl(farm_list, rows, closes_only=closes_only, phase=phase)
+
+    def _oasis_rows_impl(farm_list, rows, *, closes_only: bool = False, phase: str = "open") -> None:
         """Apply the oasis rules to one list."""
         list_id = str(farm_list["id"])
         village_id = farm_list.get("village_id")

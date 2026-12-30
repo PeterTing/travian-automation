@@ -158,9 +158,11 @@ class AddTargetDiagOrderingTest(unittest.TestCase):
             st.enter_context(contextlib.redirect_stdout(buf))
             # UI diagnostic behavior below the troop validation gateway.
             import inspect
-            ok = inspect.unwrap(dead_farm._add_slot_to_managed_list_ui)(
-                page, 2279, "auto-dead-probe", x=134, y=-83, unit="t1", troops=5, active=active
-            )
+            from travian.modules.farm_manager import role
+            with role("manager"):
+                ok = inspect.unwrap(dead_farm._add_slot_to_managed_list_ui)(
+                    page, 2279, "auto-dead-probe", x=134, y=-83, unit="t1", troops=5, active=active
+                )
         return page, ok, buf.getvalue()
 
     def _diag_line(self, out):

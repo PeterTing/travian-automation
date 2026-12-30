@@ -902,6 +902,9 @@ def _add_slot_to_managed_list_ui(
     """Add a single target row to a bot-managed auto-dead-* farm list via the game dialog."""
     if not is_managed_dead_farm_list(list_name, prefix=list_prefix):
         raise ValueError(f"Refusing to add slot to non-managed farm list: {list_name!r}")
+    from travian.modules.farm_manager import writer_allowed
+    if not writer_allowed("add", list_name):
+        return False
     from travian.modules.target_admission import write_decision
     if write_decision(page, x, y, operation="add", list_id=list_id, list_name=list_name).blocked:
         return False
@@ -1317,6 +1320,9 @@ def _delete_slot_ui(
     2. Travian T4.6 Edit-slot dialog delete button (open Edit -> click button.delete -> confirm)
     Callers MUST enforce list allowlist and running==0 safety invariants before calling.
     """
+    from travian.modules.farm_manager import writer_allowed
+    if not writer_allowed("delete"):
+        return False
     from travian.modules.farm_list import _dismiss_context_menu, _ensure_farm_list_expanded
     from travian.modules.manual_farm_optimizer import _dom_click, _scroll_slot_into_dom
 
@@ -2707,6 +2713,19 @@ def _dedupe_active_managed_slots(
     return done
 
 
+def _finder_role(fn):
+    import functools
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        from travian.modules.farm_manager import role
+        with role("finder"):
+            return fn(*args, **kwargs)
+    wrapped.__name__ = fn.__name__
+    wrapped.__doc__ = fn.__doc__
+    return wrapped
+
+
+@_finder_role
 def run_dead_farm_cycle(
     page,
     config: dict,
@@ -5371,7 +5390,7 @@ def run_dead_farm_cycle(
                     _waiting_rows.setdefault(_xy, []).append(_sl)
             _probe_lid = {}
             for _fl in _lists_now:
-                if str(_fl.get("name") or "").strip() == _probe and _fl.get("village_id") is not None and _fl.get("id") is not None:
+                if str(_fl.get("name") or "").strip() == "auto-dead-pending" and _fl.get("village_id") is not None and _fl.get("id") is not None:
                     _probe_lid[int(_fl["village_id"])] = int(_fl["id"])
             _raiders_now = [v for v in villages_list if int(v.village_id) in _probe_lid]
             from travian.modules.farm_list import open_farm_lists as _dir_open_fl
@@ -5422,7 +5441,7 @@ def run_dead_farm_cycle(
                 if _unit is None:
                     continue
                 ok = _add_slot_to_managed_list_ui(
-                    page, _lid, _probe, x=_xy[0], y=_xy[1], unit=_unit, troops=2, active=True,
+                    page, _lid, "auto-dead-pending", x=_xy[0], y=_xy[1], unit=_unit, troops=2, active=False,
                 )
                 if ok:
                     _present_now.add(_xy)

@@ -204,7 +204,9 @@ class EditClickDomFirstTests(unittest.TestCase):
              patch.object(fl, "_ensure_farm_list_expanded", lambda p, lid: True), \
              patch.object(_dfa, "_dismiss_open_dialogs", lambda p: None), \
              patch.object(fl, "open_farm_lists", lambda p, fresh=False: None):
-            return mfo._edit_manual_slot_troops_ui(page, 1, 55, unit="t1", troops=3)
+            from travian.modules.farm_manager import role
+            with role("manager"):
+                return mfo._edit_manual_slot_troops_ui(page, 1, 55, unit="t1", troops=3)
 
     def test_edit_entry_clicked_from_live_dom_without_playwright_click(self):
         page = _EditPage()
@@ -223,7 +225,9 @@ class EditClickDomFirstTests(unittest.TestCase):
              patch.object(_dfa, "_dismiss_open_dialogs", lambda p: None), \
              patch.object(fl, "open_farm_lists", lambda p, fresh=False: calls.append(fresh)), \
              patch.object(mfo, "_scroll_slot_into_dom", lambda *a, **k: False):
-            ok, why = mfo._edit_manual_slot_troops_ui(page, 1, 55, unit="t1", troops=3)
+            from travian.modules.farm_manager import role
+            with role("manager"):
+                ok, why = mfo._edit_manual_slot_troops_ui(page, 1, 55, unit="t1", troops=3)
         self.assertFalse(ok)
         self.assertTrue(why.startswith("menu_click:"))
         self.assertEqual(calls, [True])

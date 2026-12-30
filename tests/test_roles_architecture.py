@@ -49,12 +49,34 @@ class RoleArchitectureTests(unittest.TestCase):
                 self.assertTrue(farm_manager.writer_allowed("deactivate"))
             self.assertFalse(farm_manager.writer_allowed("deactivate"))
         finally:
-            farm_manager.enable_guard(False)
+            farm_manager.enable_guard(True)
 
     def test_duplicate_keeps_higher_efficiency(self):
         rows = [{"id": 1, "eff": 1.0}, {"id": 2, "eff": 3.0}]
         keep = farm_manager.choose_duplicate_keep(rows, lambda r: r["eff"])
         self.assertEqual(keep["id"], 2)
+
+
+    def test_guard_is_on_and_blocks_other_roles(self):
+        self.assertTrue(farm_manager._ENFORCE)
+        self.assertFalse(farm_manager.writer_allowed("deactivate"))
+        with farm_manager.role("finder"):
+            self.assertFalse(farm_manager.writer_allowed("deactivate"))
+            self.assertFalse(farm_manager.writer_allowed("add", "auto-dead-probe"))
+            self.assertTrue(farm_manager.writer_allowed("add", "auto-dead-pending"))
+        with farm_manager.role("manager"):
+            self.assertTrue(farm_manager.writer_allowed("move"))
+
+    def test_troop_budget_closes_whole_lists_from_the_end(self):
+        rows = {
+            "high": [{"active": True, "troops": {"t1": 10}}],
+            "mid": [{"active": False, "troops": {"t1": 10}}],
+            "low": [{"active": True, "troops": {"t1": 10}}],
+        }
+        got = farm_manager.plan_lists_by_troops(rows, ["high", "mid", "low"], {"t1": 15})
+        self.assertEqual(got, {"high": "open", "mid": "close", "low": "close"})
+        got = farm_manager.plan_lists_by_troops(rows, ["high", "mid", "low"], {"t1": 40})
+        self.assertEqual(got, {"high": "open", "mid": "open", "low": "open"})
 
 
 if __name__ == "__main__":

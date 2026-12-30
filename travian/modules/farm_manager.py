@@ -21,7 +21,7 @@ DISABLED_VILLAGES = {11607}
 NATAR_NAMES = ("natars", "natar")
 
 _local = threading.local()
-_ENFORCE = False
+_ENFORCE = True
 
 
 def enable_guard(enabled: bool = True) -> None:
@@ -43,14 +43,28 @@ def role(name: str):
         _local.role = prev
 
 
-def writer_allowed(action: str = "") -> bool:
-    """Farm-list writes are allowed for the village manager (and when the guard is off)."""
+def writer_allowed(action: str = "", list_name: str | None = None) -> bool:
+    """Farm-list writes belong to the village manager.
+
+    The dead-farm finder may only add a row to that village's 待偵查 list
+    (auto-dead-pending). Every other role is refused while the guard is on.
+    """
     if not _ENFORCE:
         return True
-    ok = current_role() == "manager"
-    if not ok:
-        print(f"farm manager refused write action={action} role={current_role() or '-'}", flush=True)
-    return ok
+    role_name = current_role()
+    if role_name == "manager":
+        return True
+    if (
+        role_name == "finder"
+        and action == "add"
+        and "pending" in str(list_name or "").lower()
+    ):
+        return True
+    print(
+        f"farm manager refused write action={action} role={role_name or '-'} list={list_name or '-'}",
+        flush=True,
+    )
+    return False
 
 
 def _is_natar_label(text: Any) -> bool:
@@ -76,8 +90,8 @@ def _xy(slot: dict) -> tuple[int, int] | None:
 def plan_uniform_lists(lists_rows: dict[str, list[dict]], order: list[str], shortage_closed: set[str]) -> dict[str, str]:
     """Decide open/close per non-oasis raid list so no list mixes active and inactive rows.
 
-    A list closed for troop shortage stays fully closed. Otherwise a list that has any
-    active row is opened fully; a list with no active row stays fully closed.
+    Kept for callers that only know recorded shortage closes. Prefer
+    plan_lists_by_troops, which uses the village's owned troops.
     """
     decision = {}
     for lid in order:
@@ -89,6 +103,44 @@ def plan_uniform_lists(lists_rows: dict[str, list[dict]], order: list[str], shor
         elif any(r.get("active") for r in rows):
             decision[lid] = "open"
         else:
+            decision[lid] = "close"
+    return decision
+
+
+def _row_cost(rows: list[dict]) -> dict[str, int]:
+    cost: dict[str, int] = {}
+    for row in rows:
+        for unit, count in _troops(row).items():
+            cost[unit] = cost.get(unit, 0) + int(count or 0)
+    return cost
+
+
+def plan_lists_by_troops(
+    lists_rows: dict[str, list[dict]],
+    order: list[str],
+    budget: dict[str, int],
+) -> dict[str, str]:
+    """Open lists from the front while owned troops cover them; close the rest as whole lists.
+
+    ``order`` is oasis-first already removed, then higher efficiency first, low-efficiency last.
+    Once a list does not fit, it and every later list are closed, so a village never keeps a
+    low-efficiency list open while a higher one is closed, and no list mixes states.
+    """
+    remaining = {u: int(n or 0) for u, n in (budget or {}).items()}
+    decision: dict[str, str] = {}
+    blocked = False
+    for lid in order:
+        rows = lists_rows.get(lid) or []
+        if not rows:
+            continue
+        cost = _row_cost(rows)
+        fits = (not blocked) and all(remaining.get(u, 0) >= n for u, n in cost.items())
+        if fits:
+            decision[lid] = "open"
+            for u, n in cost.items():
+                remaining[u] = remaining.get(u, 0) - n
+        else:
+            blocked = True
             decision[lid] = "close"
     return decision
 
@@ -282,12 +334,70 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
         # 4. Waiting rows whose wall and residence/palace are gone leave waiting.
         _release_waiting(page, lists, slots, info, summary, move_slot_via_edit, disabled_row)
 
-        # 5. Uniform non-oasis raid lists.
-        closed_lists = state.get("closed_lists") or {}
-        by_village: dict[int, list[str]] = {}
-        rows_by_list: dict[str, list[dict]] = {}
+        # 5. Low-efficiency rows move with the Edit dropdown, then whole lists are
+        # opened or closed from the owned-troop budget. No per-row shortage closes.
+        try:
+            ledgers = troop_ledger.load_ledgers()
+        except Exception as exc:
+            ledgers = {}
+            summary["errors"].append(f"ledgers:{type(exc).__name__}")
+        try:
+            from travian.modules.farm_tier import plan_village_tiers, atomic_move_slot
+            from travian.config import SERVER as _SERVER
+            from travian.modules import dead_farm_map as _df_map
+            hauls, lootable = {}, {}
+            try:
+                from travian.modules.farm_tier import load_efficiency_intel
+                hauls, lootable = load_efficiency_intel(_df_map.DEFAULT_DB_PATH, str(_SERVER).rstrip("/"), now=time.time())
+            except Exception:
+                pass
+            low_lid = {}
+            for lid, fl in info.items():
+                if is_low_efficiency_list_name(fl.get("name")) and fl.get("village_id") is not None:
+                    low_lid[int(fl["village_id"])] = int(lid)
+            for vid, led in (ledgers or {}).items():
+                if int(vid) in DISABLED_VILLAGES:
+                    continue
+                try:
+                    plan = plan_village_tiers(
+                        int(vid), led, lists, slots, kinds, state,
+                        tribe=getattr(led, "tribe", None),
+                        raid_hauls=hauls, target_lootable=lootable,
+                        disabled_lids=disabled,
+                    )
+                except Exception as exc:
+                    summary["errors"].append(f"tier_plan:{vid}:{type(exc).__name__}")
+                    continue
+                dest = low_lid.get(int(vid))
+                if dest is None:
+                    continue
+                for mv in list(plan.moves or [])[:12]:
+                    if str(mv.from_list_id) == str(dest):
+                        continue
+                    res = atomic_move_slot(
+                        page,
+                        from_list_id=mv.from_list_id,
+                        from_list_name=mv.from_list_name,
+                        to_list_id=dest,
+                        to_list_name=mv.to_list_name,
+                        slot=mv.slot,
+                        target_active=mv.target_active,
+                    )
+                    if res.get("moved"):
+                        mv.slot["list_id"] = str(dest)
+                        summary["moved"].append(f"{mv.slot.get('x')}|{mv.slot.get('y')}")
+                        print(
+                            f"farm manager moved {mv.from_list_name}->auto-tier-low "
+                            f"{mv.slot.get('x')}|{mv.slot.get('y')}",
+                            flush=True,
+                        )
+        except Exception as exc:
+            summary["errors"].append(f"tier_moves:{type(exc).__name__}")
+
+        rows_by_list = {}
         for sl in slots or []:
             rows_by_list.setdefault(str(sl.get("list_id")), []).append(sl)
+        by_village = {}
         for lid, fl in info.items():
             vid = village_of(lid)
             if vid is None or vid in DISABLED_VILLAGES or lid in disabled:
@@ -299,25 +409,60 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             by_village.setdefault(vid, []).append(lid)
 
         for vid, lids in by_village.items():
-            lids.sort(key=lambda lid: int((info.get(lid) or {}).get("sortIndex") or 0))
-            shortage = {
-                lid for lid in lids
-                if str(((closed_lists.get(lid) or {}) if isinstance(closed_lists.get(lid), dict) else {}).get("reason") or "")
-                == "troop_shortage_tier"
-                and not any(r.get("active") for r in rows_by_list.get(lid) or [])
-            }
-            decision = plan_uniform_lists(rows_by_list, lids, shortage)
+            lids.sort(key=lambda lid: (
+                1 if is_low_efficiency_list_name((info.get(lid) or {}).get("name")) else 0,
+                int((info.get(lid) or {}).get("sortIndex") or 0),
+            ))
+            supply = troop_ledger.village_supply(vid) or {}
+            budget = troop_ledger.clean(supply.get("total") or {})
+            for sl in slots or []:
+                if village_of(sl.get("list_id")) != vid:
+                    continue
+                if kinds.get(str(sl.get("list_id"))) != "oasis" or not sl.get("active"):
+                    continue
+                for unit, count in _troops(sl).items():
+                    budget[unit] = max(0, int(budget.get(unit, 0)) - int(count or 0))
+            decision = plan_lists_by_troops(rows_by_list, lids, budget)
             for lid, action in decision.items():
                 for sl in rows_by_list.get(lid) or []:
                     if action == "open" and not sl.get("active"):
-                        if owner_is_natar(sl) or True:
-                            if flmod.activate_slot(page, int(lid), sl.get("slot_id")):
-                                sl["active"] = True
-                                summary["opened"].append(f"{lid} {sl.get('x')}|{sl.get('y')}")
+                        if flmod.activate_slot(page, int(lid), sl.get("slot_id")):
+                            sl["active"] = True
+                            summary["opened"].append(f"{lid} {sl.get('x')}|{sl.get('y')}")
                     elif action == "close" and sl.get("active"):
                         if flmod.deactivate_slot(page, int(lid), sl.get("slot_id")):
                             sl["active"] = False
                             summary["closed"].append(f"{lid} {sl.get('x')}|{sl.get('y')}")
+
+        # Attack floor: a low-attack unit is never left at 1.
+        from travian.modules.troop_gateway import unit_attack_floor
+        for sl in slots or []:
+            if disabled_row(sl) or not sl.get("active"):
+                continue
+            vid = village_of(sl.get("list_id"))
+            supply = troop_ledger.village_supply(vid) if vid else None
+            tribe = (supply or {}).get("tribe")
+            cur = _troops(sl)
+            fixed = dict(cur)
+            changed = False
+            for unit, count in cur.items():
+                floor = unit_attack_floor(tribe, unit)
+                if count < floor:
+                    fixed[unit] = floor
+                    changed = True
+            if not changed:
+                continue
+            try:
+                from travian.modules.farm_list_ui import edit_slot_troops_ui
+                from travian.modules import troop_gateway
+                with troop_gateway.write_reason("manager_attack_floor"):
+                    ok, why = edit_slot_troops_ui(page, int(sl.get("list_id")), sl.get("slot_id"), target_map=fixed)
+            except Exception as exc:
+                ok, why = False, type(exc).__name__
+            if ok:
+                sl["troops"] = fixed
+            else:
+                summary["errors"].append(f"floor:{sl.get('list_id')}:{why}")
 
         # 6. Full-bag upsize within owned troops.
         for sl in slots or []:

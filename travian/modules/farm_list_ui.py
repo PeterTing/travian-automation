@@ -677,6 +677,9 @@ def open_slot_context_menu_and_click(
 
 
 def edit_slot_troops_ui(page, list_id: int, slot_id: Any, *, target_map: dict[str, int], **kwargs) -> tuple[bool, str]:
+    from travian.modules.farm_manager import writer_allowed
+    if not writer_allowed("edit"):
+        return False, "writer_not_manager"
     from travian.modules.troop_gateway import execute
 
     def write(final):
@@ -1404,6 +1407,9 @@ def move_slot_via_edit(page, from_list_id: int, slot_id, to_list_id: int) -> tup
     """
     from travian.modules.farm_list import open_farm_lists, _ensure_farm_list_expanded
 
+    from travian.modules.farm_manager import writer_allowed
+    if not writer_allowed("move"):
+        return False, "writer_not_manager"
     if int(from_list_id) == int(to_list_id):
         return True, "same_list"
     dismiss_open_dialogs(page)
