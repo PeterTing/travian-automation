@@ -24,7 +24,8 @@ from typing import Any, Callable
 LOW_EFFICIENCY_LIST_NAME = "auto-tier-low"
 SHORTAGE_CLOSE_REASON = "troop_shortage_tier"
 REOPEN_HYSTERESIS = 1.05
-MAX_TIER_MOVES_PER_ROUND = 20
+MAX_TIER_MOVES_PER_ROUND = 8
+MAX_TIER_MOVE_SECONDS = 90.0
 MAX_TIER_TOGGLES_PER_ROUND = 80
 
 
@@ -667,50 +668,7 @@ def apply_tier_plans(
                 if not any(str(x.get("id")) == str(fl["id"]) for x in lists):
                     lists.append(fl)
 
-    # 2. Execute atomic moves into auto-tier-low (bounded per round).
-    moves_done = 0
-    for vid, plan in plans.items():
-        to_lid = low_lid_by_vid.get(int(vid))
-        if to_lid is None:
-            continue
-        for mv in plan.moves:
-            if moves_done >= max_moves:
-                break
-            if lane is not None:
-                lane.yield_to_send()
-            res = atomic_move_slot(
-                page,
-                from_list_id=mv.from_list_id,
-                from_list_name=mv.from_list_name,
-                to_list_id=to_lid,
-                to_list_name=mv.to_list_name,
-                slot=mv.slot,
-                target_active=mv.target_active,
-            )
-            if res.get("moved"):
-                stats["moved"] += 1
-                moves_done += 1
-                mv.slot["list_id"] = str(to_lid)
-                mv.slot["active"] = bool(mv.target_active)
-                if res.get("new_slot_id"):
-                    mv.slot["slot_id"] = res["new_slot_id"]
-                if not mv.target_active:
-                    closed_rows[_row_key(mv.slot)] = {
-                        "reason": SHORTAGE_CLOSE_REASON,
-                        "closed_at": now,
-                        "list_id": str(to_lid),
-                    }
-                print(
-                    f"farm tier moved {mv.from_list_name}->{mv.to_list_name} "
-                    f"{mv.slot.get('x')}|{mv.slot.get('y')} eff={mv.efficiency:.2f}",
-                    flush=True,
-                )
-            elif res.get("deferred_running"):
-                stats["deferred_running"] += 1
-            else:
-                stats["move_failed"] += 1
-
-    # 3. Reorder lists per village: oasis first, then non-oasis by efficiency descending.
+    # 2. Reorder lists per village first: oasis first, then non-oasis by efficiency descending.
     desired_by_vid = {
         int(vid): list(plan.desired_list_order)
         for vid, plan in plans.items()
@@ -727,7 +685,7 @@ def apply_tier_plans(
         except Exception as exc:
             print(f"farm tier reorder error: {type(exc).__name__}: {exc}", flush=True)
 
-    # 4. Whole-list close/open toggles.
+    # 3. Whole-list close/open toggles immediately so near high-efficiency lists stop starving.
     toggles_done = 0
     for vid, plan in plans.items():
         for tg in plan.toggles:
@@ -789,4 +747,50 @@ def apply_tier_plans(
                         f"village={vid} rows={opened_in_list}",
                         flush=True,
                     )
+
+    # 4. Execute bounded atomic moves into auto-tier-low (capped by count & wall time).
+    moves_done = 0
+    move_started = time.monotonic()
+    for vid, plan in plans.items():
+        if moves_done >= max_moves or (time.monotonic() - move_started) >= MAX_TIER_MOVE_SECONDS:
+            break
+        to_lid = low_lid_by_vid.get(int(vid))
+        if to_lid is None:
+            continue
+        for mv in plan.moves:
+            if moves_done >= max_moves or (time.monotonic() - move_started) >= MAX_TIER_MOVE_SECONDS:
+                break
+            if lane is not None:
+                lane.yield_to_send()
+            res = atomic_move_slot(
+                page,
+                from_list_id=mv.from_list_id,
+                from_list_name=mv.from_list_name,
+                to_list_id=to_lid,
+                to_list_name=mv.to_list_name,
+                slot=mv.slot,
+                target_active=mv.target_active,
+            )
+            if res.get("moved"):
+                stats["moved"] += 1
+                moves_done += 1
+                mv.slot["list_id"] = str(to_lid)
+                mv.slot["active"] = bool(mv.target_active)
+                if res.get("new_slot_id"):
+                    mv.slot["slot_id"] = res["new_slot_id"]
+                if not mv.target_active:
+                    closed_rows[_row_key(mv.slot)] = {
+                        "reason": SHORTAGE_CLOSE_REASON,
+                        "closed_at": now,
+                        "list_id": str(to_lid),
+                    }
+                print(
+                    f"farm tier moved {mv.from_list_name}->{mv.to_list_name} "
+                    f"{mv.slot.get('x')}|{mv.slot.get('y')} eff={mv.efficiency:.2f}",
+                    flush=True,
+                )
+            elif res.get("deferred_running"):
+                stats["deferred_running"] += 1
+            else:
+                stats["move_failed"] += 1
     return stats
