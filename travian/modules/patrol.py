@@ -836,16 +836,25 @@ def outgoing_raid_to(page, village_id, x: int, y: int) -> bool | None:
     try:
         _goto(page, f"{SERVER}/building?id=16&tt=1&newdid={int(village_id)}")
         try:
-            page.locator("#movements, table.movements, .troopMovements").first.wait_for(timeout=8_000)
+            page.locator("table.troop_details, #movements, table.movements, .troopMovements, #build").first.wait_for(timeout=8_000)
         except Exception:
             page.wait_for_timeout(1_000)
         raw = page.evaluate(
-            """() => {
+            r"""() => {
+                const details = [...document.querySelectorAll("table.troop_details")];
+                if (details.length) {
+                    return details.map((el) => el.innerText.replace(/\s+/g, " ").trim());
+                }
                 const root = document.querySelector("#movements")
                     || document.querySelector("table.movements")
                     || document.querySelector(".troopMovements");
-                if (!root) return null;
-                return [...root.querySelectorAll("tbody")].map((el) => el.innerText.replace(/\\s+/g, " ").trim());
+                if (root) {
+                    return [...root.querySelectorAll("tbody")].map((el) => el.innerText.replace(/\s+/g, " ").trim());
+                }
+                if (document.querySelector("#build, .rallyPoint")) {
+                    return [];
+                }
+                return null;
             }"""
         )
     except Exception:

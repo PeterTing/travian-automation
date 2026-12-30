@@ -239,8 +239,9 @@ def plan_lists_by_troops(
     return decision
 
 
-MAX_UPSIZES_PER_PASS = 32
-MAX_ADMITS_PER_PASS = 20
+MAX_WHOLE_LIST_TOGGLES_PER_PASS = 2
+MAX_UPSIZES_PER_PASS = 16
+MAX_ADMITS_PER_PASS = 10
 
 
 def _safe_checkpoint(label: str) -> None:
@@ -1165,6 +1166,8 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
         village_surplus_steady: dict[int, dict[str, int]] = {}
         village_surplus_home: dict[int, dict[str, int]] = {}
         village_speed_meta: dict[int, tuple[int | None, float, int]] = {}
+        planned_list_toggles: list[tuple[int, int, str, str]] = []
+        planned_oasis_closes: list[dict] = []
 
         for vid, lids in by_village.items():
             supply = troop_ledger.village_supply(vid) or {}
@@ -1237,38 +1240,49 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             village_surplus_steady[vid] = dict(plan_u["remaining_steady"])
             village_surplus_home[vid] = dict(plan_u["remaining_round"] if plan_u["remaining_round"] is not None else home_budget)
 
-            # Converge already-mixed lists first, completing each whole list before checkpointing.
-            decision_items = sorted(
-                plan_u["farm_decisions"].items(),
-                key=lambda kv: (
-                    0 if (any(r.get("active") for r in (rows_by_list.get(kv[0]) or []))
-                          and any(not r.get("active") for r in (rows_by_list.get(kv[0]) or []))) else 1,
-                    0 if kv[1] == "close" else 1,
-                    str(kv[0]),
-                ),
-            )
-            for lid, action in decision_items:
+            for lid, action in plan_u["farm_decisions"].items():
                 rows_l = rows_by_list.get(lid) or []
                 need_change = any(bool(r.get("active")) != (action == "open") for r in rows_l)
                 if not need_change:
                     if isinstance(state, dict) and action == "open":
                         (state.get("closed_lists") or {}).pop(str(lid), None)
                     continue
-                _apply_whole_list_state(page, str(lid), rows_l, action, summary, flmod, state=state)
-                _safe_checkpoint(f"farm_manager:{action}:{lid}")
+                is_mixed = (
+                    any(r.get("active") for r in rows_l)
+                    and any(not r.get("active") for r in rows_l)
+                )
+                planned_list_toggles.append((0 if is_mixed else 1, 0 if action == "close" else 1, str(lid), action))
 
-            for sl in plan_u["oasis_close"]:
-                lid = str(sl.get("list_id"))
-                if sl.get("active") and sl.get("slot_id") is not None:
-                    if flmod.deactivate_slot(page, int(lid), sl.get("slot_id")):
-                        sl["active"] = False
-                        summary["closed"].append(f"oasis_shortage {lid} {sl.get('x')}|{sl.get('y')}")
-                        print(
-                            f"farm manager closed low-eff oasis for troop coverage list={lid} "
-                            f"{sl.get('x')}|{sl.get('y')}",
-                            flush=True,
-                        )
-                        _safe_checkpoint(f"farm_manager:close_oasis:{lid}")
+            planned_oasis_closes.extend(plan_u["oasis_close"])
+
+        # Execute whole-list toggles with starvation protection:
+        # 1) Always converge EVERY mixed non-oasis list first (uncapped) so mixed=0.
+        # 2) Bound non-mixed whole-list open/close to MAX_WHOLE_LIST_TOGGLES_PER_PASS
+        #    so Steps 6 (upsize) and 7 (admission) run every single pass without starvation.
+        # 3) Never checkpoint inside a list — only at whole-list boundaries.
+        planned_list_toggles.sort()
+        non_mixed_toggles = 0
+        for mixed_rank, _act_rank, lid, action in planned_list_toggles:
+            if mixed_rank != 0 and non_mixed_toggles >= MAX_WHOLE_LIST_TOGGLES_PER_PASS:
+                continue
+            rows_l = rows_by_list.get(lid) or []
+            _apply_whole_list_state(page, str(lid), rows_l, action, summary, flmod, state=state)
+            if mixed_rank != 0:
+                non_mixed_toggles += 1
+            _safe_checkpoint(f"farm_manager:{action}:{lid}")
+
+        for sl in planned_oasis_closes:
+            lid = str(sl.get("list_id"))
+            if sl.get("active") and sl.get("slot_id") is not None:
+                if flmod.deactivate_slot(page, int(lid), sl.get("slot_id")):
+                    sl["active"] = False
+                    summary["closed"].append(f"oasis_shortage {lid} {sl.get('x')}|{sl.get('y')}")
+                    print(
+                        f"farm manager closed low-eff oasis for troop coverage list={lid} "
+                        f"{sl.get('x')}|{sl.get('y')}",
+                        flush=True,
+                    )
+                    _safe_checkpoint(f"farm_manager:close_oasis:{lid}")
 
         # Attack floor: a low-attack unit is never left at 1.
         from travian.modules.troop_gateway import unit_attack_floor

@@ -3018,6 +3018,16 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 )
                 earlier = None
             if earlier is None and key in unrecorded_clear_attempts:
+                _u_rec = unrecorded_clear_attempts.get(key)
+                _u_at = float((_u_rec.get("at") if isinstance(_u_rec, dict) else _u_rec) or 0)
+                if _u_at > 0 and (_now_clear - _u_at) > 3600.0:
+                    unrecorded_clear_attempts.pop(key, None)
+                    print(
+                        f"farm clear expired stale unconfirmed attempt {farm_list.get('name')} "
+                        f"{slot['x']}|{slot['y']} age={int(_now_clear - _u_at)}s",
+                        flush=True,
+                    )
+            if earlier is None and key in unrecorded_clear_attempts:
                 # An earlier attempt on this row reported "confirm click missed" but the rally point
                 # could not confirm whether the wave left. Check the movements before sending again.
                 on_way = outgoing_raid_to(page, village_id, int(slot["x"]), int(slot["y"]))
