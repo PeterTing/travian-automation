@@ -667,6 +667,19 @@ def classify_rows(
                     decisions.append({**d, "disposition": "delete", "reason": "duplicate_pending_delete",
                                       "detail": f"kept list {best.get('list_id')}"})
                     continue
+        if not oasis_list:
+            _tkey = f"{lid}:{int(sl['x'])}:{int(sl['y'])}"
+            _closed_lists_map = (rules_state or {}).get("closed_lists") or {}
+            _l_reason = str((_closed_lists_map.get(str(lid)) or {}).get("reason") or "")
+            _r_reason = str((closed.get(_tkey) or {}).get("reason") or "")
+            if _l_reason == "troop_shortage_tier" or _r_reason == "troop_shortage_tier":
+                decisions.append({
+                    **d,
+                    "disposition": "special",
+                    "reason": "troop_shortage_tier",
+                    "detail": f"whole-list closed by Policy A (list={lid})",
+                })
+                continue
         if oasis_list:
             key = f"{lid}:{int(sl['x'])}:{int(sl['y'])}"
             rec = closed.get(key) or {}

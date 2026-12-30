@@ -1065,6 +1065,143 @@ def ensure_oasis_lists_first_ui(
     return {"ok": len(errors) == 0 and moved > 0, "moved": moved, "errors": errors}
 
 
+
+def plan_village_list_order(
+    desired_by_vid: dict[int, list[str]],
+    lists: list[dict],
+) -> tuple[bool, list[dict]]:
+    """Compute drag moves so each village's lists match desired_by_vid[vid] in sortIndex order.
+
+    Returns (already_ordered, moves). Each move drags source_list_id onto target_list_id.
+    """
+    by_vid: dict[int, list[dict]] = {}
+    for fl in lists or []:
+        lid = fl.get("id")
+        vid = fl.get("village_id")
+        si = fl.get("sort_index")
+        if lid is None or vid is None or si is None:
+            continue
+        by_vid.setdefault(int(vid), []).append({
+            "id": str(lid),
+            "sort_index": int(si),
+            "name": str(fl.get("name") or lid),
+        })
+
+    moves: list[dict] = []
+    for vid, desired_ids in (desired_by_vid or {}).items():
+        items = sorted(by_vid.get(int(vid)) or [], key=lambda x: x["sort_index"])
+        if len(items) < 2:
+            continue
+        present = {x["id"] for x in items}
+        desired = [str(lid) for lid in desired_ids if str(lid) in present]
+        for x in items:
+            if x["id"] not in desired:
+                desired.append(x["id"])
+        cur_ids = [x["id"] for x in items]
+        if cur_ids == desired:
+            continue
+        # Move out-of-order lists to the top in reverse desired order from the last misplaced index.
+        last_bad = -1
+        for idx, lid in enumerate(desired):
+            if cur_ids[idx] != lid:
+                last_bad = idx
+        if last_bad < 0:
+            continue
+        top_id = cur_ids[0]
+        for lid in reversed(desired[:last_bad + 1]):
+            if lid == top_id:
+                continue
+            moves.append({
+                "village_id": int(vid),
+                "source_list_id": lid,
+                "target_list_id": top_id,
+            })
+            top_id = lid
+    return (len(moves) == 0), moves
+
+
+def ensure_village_list_order_ui(
+    page,
+    desired_by_vid: dict[int, list[str]],
+    lists: list[dict],
+    *,
+    max_drags: int = 12,
+) -> dict[str, Any]:
+    """Drag farm lists per village into desired_by_vid sortIndex order using native drag handles."""
+    ok, moves = plan_village_list_order(desired_by_vid, lists)
+    if ok:
+        return {"ok": True, "moved": 0, "errors": []}
+
+    dismiss_open_dialogs(page)
+    try:
+        collapsed_cnt = page.evaluate(
+            """() => {
+                let n = 0;
+                for (const wrap of document.querySelectorAll('.farmListWrapper, .dropContainer')) {
+                    const slots = wrap.querySelector('.slotsWrapper');
+                    const btn = wrap.querySelector('.farmListHeader a.expandCollapse');
+                    if (slots && btn && slots.offsetHeight > 0) {
+                        btn.click();
+                        n += 1;
+                    }
+                }
+                return n;
+            }"""
+        )
+        if collapsed_cnt:
+            page.wait_for_timeout(250)
+    except Exception:
+        pass
+
+    moved = 0
+    errors: list[str] = []
+    for mv in moves[:max(1, int(max_drags))]:
+        oid = str(mv["source_list_id"])
+        tid = str(mv["target_list_id"])
+        if not oid or not tid or oid == tid:
+            continue
+        try:
+            src = page.locator(f'div.dragAndDrop[data-list="{oid}"]').first
+            dst = page.locator(f'div.dragAndDrop[data-list="{tid}"]').first
+            if src.count() == 0 or dst.count() == 0:
+                errors.append(f"handle_missing:{oid}->{tid}")
+                continue
+            dst.scroll_into_view_if_needed(timeout=2_000)
+            src.scroll_into_view_if_needed(timeout=2_000)
+            try:
+                src.hover(timeout=1_500, force=True)
+                page.wait_for_timeout(120)
+            except Exception:
+                pass
+            sbox = src.bounding_box(timeout=2_000)
+            dbox_now = dst.bounding_box(timeout=2_000)
+            if not sbox or not dbox_now:
+                errors.append(f"no_bbox:{oid}->{tid}")
+                continue
+            sx = sbox["x"] + 3.0
+            sy = sbox["y"] + 3.0
+            dx = dbox_now["x"] + dbox_now["width"] / 2.0
+            dy = max(10.0, dbox_now["y"] + dbox_now["height"] / 2.0)
+            page.mouse.move(sx, sy)
+            page.wait_for_timeout(60)
+            page.mouse.down()
+            page.wait_for_timeout(80)
+            for step in range(1, 9):
+                frac = step / 8.0
+                page.mouse.move(sx + (dx - sx) * frac, sy + (dy - sy) * frac)
+                page.wait_for_timeout(25)
+            page.mouse.up()
+            page.wait_for_timeout(500)
+            moved += 1
+        except Exception as exc:
+            try:
+                page.mouse.up()
+            except Exception:
+                pass
+            errors.append(f"drag_error:{oid}:{type(exc).__name__}")
+    return {"ok": len(errors) == 0 and moved > 0, "moved": moved, "errors": errors}
+
+
 def _parse_start_all_send_payload(body: dict) -> tuple[str | None, dict]:
     """Parse a single `POST /api/v1/farm-list/send` JSON response captured during Start All."""
     lists_arr = body.get("lists")

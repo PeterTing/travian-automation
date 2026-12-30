@@ -2646,7 +2646,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             try:
                 for item in batch:
                     k = row_key(item)
-                    if item.get("active"):
+                    if item.get("active") or k not in direct_reopen_keys:
                         continue
                     lane.yield_to_send()
                     ok_open = activate_slot(page, int(item["list_id"]), item["slot_id"])
@@ -3653,7 +3653,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             was_closed = not sl.get("active")
             already_valid = was_closed and bool(fixed) and troop_ledger.clean(fixed) == current
             ok = already_valid or (bool(fixed) and write(sl, fixed, "repair_unsendable_row"))
-            if ok and was_closed and kinds.get(lid) == "farm" and slot_color(sl) not in ("red", "yellow"):
+            _tier_closed = str(((state.get("closed_lists") or {}).get(lid) or {}).get("reason") or "") == "troop_shortage_tier"
+            if ok and was_closed and not _tier_closed and kinds.get(lid) == "farm" and slot_color(sl) not in ("red", "yellow"):
                 from travian.modules.target_admission import write_decision
                 decision = write_decision(
                     page, sl["x"], sl["y"], operation="open", list_id=int(lid),
@@ -3755,77 +3756,51 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     switched += 1
                     led.home[u] = max(0, int(led.home.get(u, 0)) - size)
 
-        # Apply far-row reductions farthest first. Persist remaining work for the separate trim job.
+        # Policy A: efficiency-tiered non-oasis farm lists & whole-list troop-shortage toggle.
+        # Replaces the old per-row far-trim queue.
+        state["trim_queue"] = {}
         trim_queue = []
-        for led in ledgers.values():
-            for sl, new in led.trimmed:
-                trim_queue.append((troop_ledger.distance_of(sl), sl, new))
-        trim_queue.sort(key=lambda item: -item[0] if item[0] != float("inf") else float("-inf"))
-        previous_trim = state.get("trim_queue") or {}
-        trim_state = {
-            row_key(sl): {
-                "troops": dict(new),
-                "attempts": int((previous_trim.get(row_key(sl)) or {}).get("attempts") or 0),
-            }
-            for _, sl, new in trim_queue
-        }
-        if separate_jobs:
-            # A deferred reduction remains pending until it is written or is no longer needed.
-            current_slots = {row_key(sl): sl for sl in slots}
-            village_lists = {str(fl["id"]): fl.get("village_id") for fl in lists}
-            for k, pending in previous_trim.items():
-                if k in trim_state:
-                    continue
-                sl = current_slots.get(k)
-                if sl is None or not sl.get("active"):
-                    continue
-                lid = str(sl.get("list_id"))
-                if lid in disabled:
-                    continue
-                vid = village_lists.get(lid)
-                led = ledgers.get(int(vid)) if vid is not None else None
-                troops = troop_ledger.clean(sl.get("troops"))
-                target = dict(troops)
-                for u, cap in troop_ledger.clean((pending or {}).get("troops")).items():
-                    if (led is not None and u in troops and troops[u] > cap
-                            and int(led.non_oasis_need.get(u, 0)) > int(led.non_oasis_budget.get(u, 0))):
-                        target[u] = cap
-                if target and target != troops:
-                    trim_state[k] = dict(pending, troops=target)
-            # Recover reductions whose queue entry was lost, using the persisted allocation caps.
-            for vid, led in ledgers.items():
-                for k, caps in (led.row_caps or {}).items():
-                    if k in trim_state:
-                        continue
-                    sl = current_slots.get(k)
-                    if sl is None or not sl.get("active") or str(sl.get("list_id")) in disabled:
-                        continue
-                    if kinds.get(str(sl.get("list_id"))) != "farm":
-                        continue
-                    troops = troop_ledger.clean(sl.get("troops"))
-                    target = dict(troops)
-                    for u, cap in troop_ledger.clean(caps).items():
-                        if (u in troops and troops[u] > cap
-                                and int(led.non_oasis_need.get(u, 0)) > int(led.non_oasis_budget.get(u, 0))):
-                            target[u] = cap
-                    if target and target != troops:
-                        trim_state[k] = {"troops": target, "attempts": 0}
-        state["trim_queue"] = trim_state
-        if separate_jobs:
-            _save_rules(state)
-        trim_started = time.monotonic()
-        trim_paused = _paused_total()
-        trim_limit = TRIM_INITIAL_SECONDS if separate_jobs else 120
         trimmed_count = 0
-        for index, (_, sl, new) in enumerate(trim_queue):
-            elapsed = _active_elapsed(trim_started, trim_paused)
-            if elapsed > trim_limit and (index > 0 or not separate_jobs):
-                break
-            if write(sl, new, "ledger_trim_far_non_oasis"):
-                trimmed_count += 1
-                trim_state.pop(row_key(sl), None)
-        if separate_jobs:
-            _save_rules(state)
+        try:
+            from travian.config import SERVER as _TIER_SERVER
+            from travian.modules import dead_farm_map as _df_map, farm_tier as _farm_tier
+            _hauls, _lootable = _farm_tier.load_efficiency_intel(
+                _df_map.DEFAULT_DB_PATH, str(_TIER_SERVER).rstrip("/"), now=now
+            )
+            _tier_plans = {}
+            for _vid, _led in sorted(ledgers.items()):
+                if not _led.total:
+                    continue
+                _tr = troop_snap.tribe_for(_vid) or ((patrol_state.get("villages") or {}).get(str(_vid)) or {}).get("tribe")
+                _art, _ts = speed_inputs(state, str(_vid), now)
+                _tp = _farm_tier.plan_village_tiers(
+                    _vid, _led, lists, slots, kinds, state,
+                    tribe=_tr,
+                    raid_hauls=_hauls,
+                    target_lootable=_lootable,
+                    world_speed=world_speed,
+                    art_factor=_art,
+                    ts_level=_ts,
+                    disabled_lids=disabled,
+                )
+                if _tp.moves or _tp.toggles or _tp.desired_list_order:
+                    _tier_plans[_vid] = _tp
+            if _tier_plans:
+                _tstats = _farm_tier.apply_tier_plans(
+                    page, _tier_plans, lists, slots, state, lane=lane, now=now
+                )
+                if (
+                    _tstats.get("moved")
+                    or _tstats.get("rows_closed")
+                    or _tstats.get("rows_opened")
+                    or _tstats.get("created_lists")
+                    or _tstats.get("reordered")
+                ):
+                    changed += int(_tstats.get("moved", 0)) + int(_tstats.get("rows_closed", 0)) + int(_tstats.get("rows_opened", 0))
+                    _save_rules(state)
+                print(f"farm tier summary {_tstats}", flush=True)
+        except Exception as _tier_exc:
+            print(f"farm tier error: {type(_tier_exc).__name__}: {_tier_exc}", flush=True)
 
         if changed:
             ledgers = build()

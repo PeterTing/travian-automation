@@ -125,11 +125,11 @@ class StandbyDuplicateMoveTests(unittest.TestCase):
             existing_coords={(-139, -61)},
             del_ok=False,
         )
+        # Atomic move: adds destination first, then on delete failure deactivates source so it cannot double-send.
         self.assertEqual(deact, [(2241, "s1")])
         self.assertEqual(deleted, [])
-        self.assertEqual(added, [])
-        self.assertEqual(summary["skipped_dedupe"], 1)
-        self.assertEqual(updates, [("https://rog.x1.asia.travian.com", 18023, {"farm_list_name": "auto-dead-1-10", "slot_active": 0})])
+        self.assertEqual(added, [(2259, "auto-dead-waiting", -139, -61)])
+        self.assertEqual(summary["added"], 1)
 
     def test_idle_source_moves_cleanly_to_waiting(self):
         farm_lists = [

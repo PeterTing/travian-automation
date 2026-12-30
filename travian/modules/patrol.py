@@ -1171,3 +1171,195 @@ def low_attack_single_active_rows(farm_lists: list, tribes: dict) -> list[dict]:
         row for row in low_attack_single_violations(farm_lists, tribes)
         if row.get("active") is not False
     ]
+
+
+def tier_mixed_active_inactive_lists(
+    farm_lists: list,
+    slots: list,
+    *,
+    kinds: dict | None = None,
+    rules_state: dict | None = None,
+) -> list[dict]:
+    """Patrol invariant: no non-oasis raidable list may have mixed active/inactive rows due to tiering."""
+    from travian.modules.farm_rules import disabled_farm_list_ids, is_holding_list_name, is_oasis_list, row_key
+    from travian.modules.farm_tier import SHORTAGE_CLOSE_REASON
+
+    disabled = {str(x) for x in disabled_farm_list_ids(farm_lists or [])}
+    closed_lists = (rules_state or {}).get("closed_lists") or {}
+    closed_rows = (rules_state or {}).get("closed") or {}
+    rows_by_lid: dict[str, list[dict]] = {}
+    for sl in slots or []:
+        if sl.get("list_id") is not None:
+            rows_by_lid.setdefault(str(sl["list_id"]), []).append(sl)
+
+    violations: list[dict] = []
+    for fl in farm_lists or []:
+        lid = str(fl.get("id"))
+        if lid in disabled or is_holding_list_name(fl.get("name")):
+            continue
+        rs = rows_by_lid.get(lid) or []
+        if not rs:
+            continue
+        if ((kinds[lid] == "oasis") if (kinds and lid in kinds) else is_oasis_list(fl, rs)):
+            continue
+        active_rows = [s for s in rs if s.get("active")]
+        shortage_inactive = [
+            s for s in rs
+            if not s.get("active")
+            and (
+                str((closed_lists.get(lid) or {}).get("reason") or "") == SHORTAGE_CLOSE_REASON
+                or str((closed_rows.get(row_key(s)) or {}).get("reason") or "") == SHORTAGE_CLOSE_REASON
+            )
+        ]
+        if active_rows and shortage_inactive:
+            violations.append({
+                "list_id": lid,
+                "list_name": str(fl.get("name") or lid),
+                "village_id": fl.get("village_id"),
+                "active_count": len(active_rows),
+                "shortage_inactive_count": len(shortage_inactive),
+            })
+    return violations
+
+
+def conquered_active_farm_rows(
+    farm_lists: list,
+    slots: list,
+    *,
+    policy=None,
+    kinds: dict | None = None,
+) -> list[dict]:
+    """Patrol invariant: no conquered-active target may be active on any farm list."""
+    from travian.modules.target_admission import load_policy, non_oasis_lists
+
+    pol = policy if policy is not None else load_policy()
+    managed = non_oasis_lists(farm_lists or [], slots or [], kinds)
+    violations: list[dict] = []
+    for sl in slots or []:
+        if not sl.get("active"):
+            continue
+        lid = sl.get("list_id")
+        try:
+            lid_i = int(lid)
+        except (TypeError, ValueError):
+            continue
+        if lid_i not in managed:
+            continue
+        d = pol.slot(sl, "keep")
+        if d.blocked and d.reason == "conquered_active_owner":
+            violations.append({
+                "list_id": str(lid_i),
+                "list_name": str(managed[lid_i].get("name") or lid_i),
+                "x": sl.get("x"),
+                "y": sl.get("y"),
+                "reason": d.reason,
+                "detail": d.detail,
+            })
+    return violations
+
+
+def oasis_animals_active_without_clear(
+    farm_lists: list,
+    slots: list,
+    *,
+    oasis_cache_db=None,
+    rules_state: dict | None = None,
+    kinds: dict | None = None,
+    now: float | None = None,
+) -> list[dict]:
+    """Patrol invariant: no active oasis row with animals in oasis_cache may lack a clearing record."""
+    import json as _json
+    import sqlite3 as _sqlite3
+    from pathlib import Path as _Path
+    from travian.config import SERVER as _PATROL_SERVER
+    from travian.modules import oasis_cache as _oc
+    from travian.modules.farm_rules import (
+        _clearing_wave_row_key, disabled_farm_list_ids, is_oasis_list, row_key,
+    )
+
+    import time as _time
+    now = _time.time() if now is None else float(now)
+    db_path = _Path(oasis_cache_db) if oasis_cache_db is not None else _oc.DB_PATH
+    if not db_path.exists():
+        return []
+    animals_by_xy: dict[tuple[int, int], dict] = {}
+    conn = _sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+    try:
+        for x, y, data_json in conn.execute(
+            "SELECT x, y, data_json FROM oasis_cache WHERE server=?",
+            (str(_PATROL_SERVER),),
+        ):
+            try:
+                data = _json.loads(data_json) if isinstance(data_json, str) else {}
+            except Exception:
+                data = {}
+            anim = {k: int(v or 0) for k, v in (data.get("animals") or {}).items() if int(v or 0) > 0}
+            if anim:
+                animals_by_xy[(int(x), int(y))] = anim
+    finally:
+        conn.close()
+
+    if not animals_by_xy:
+        return []
+
+    clearing_coords: set[tuple[int, int]] = set()
+    clearing_keys: set[str] = set()
+    for wk, wave in ((rules_state or {}).get("clearing_waves") or {}).items():
+        if not isinstance(wave, dict):
+            continue
+        rk = _clearing_wave_row_key(wk, wave) or str(wk or "")
+        for cand in (rk, str(wk or "")):
+            if not cand:
+                continue
+            clearing_keys.add(str(cand))
+            parts = str(cand).split(":")
+            if len(parts) == 3:
+                try:
+                    clearing_coords.add((int(parts[1]), int(parts[2])))
+                except ValueError:
+                    pass
+        if False:
+            parts = []
+            if len(parts) == 3:
+                try:
+                    clearing_coords.add((int(parts[1]), int(parts[2])))
+                except ValueError:
+                    pass
+
+    disabled = {str(x) for x in disabled_farm_list_ids(farm_lists or [])}
+    rows_by_lid: dict[str, list[dict]] = {}
+    for sl in slots or []:
+        if sl.get("list_id") is not None:
+            rows_by_lid.setdefault(str(sl["list_id"]), []).append(sl)
+    oasis_lids: set[str] = set()
+    list_names: dict[str, str] = {}
+    for fl in farm_lists or []:
+        lid = str(fl.get("id"))
+        list_names[lid] = str(fl.get("name") or lid)
+        if lid in disabled:
+            continue
+        if ((kinds[lid] == "oasis") if (kinds and lid in kinds) else is_oasis_list(fl, rows_by_lid.get(lid) or [])):
+            oasis_lids.add(lid)
+
+    violations: list[dict] = []
+    for sl in slots or []:
+        if not sl.get("active"):
+            continue
+        lid = str(sl.get("list_id"))
+        if lid not in oasis_lids or sl.get("x") is None or sl.get("y") is None:
+            continue
+        xy = (int(sl["x"]), int(sl["y"]))
+        anim = animals_by_xy.get(xy)
+        if not anim:
+            continue
+        rk = row_key(sl)
+        if rk in clearing_keys or xy in clearing_coords:
+            continue
+        violations.append({
+            "list_id": lid,
+            "list_name": list_names.get(lid, lid),
+            "x": xy[0],
+            "y": xy[1],
+            "animals": anim,
+        })
+    return violations

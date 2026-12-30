@@ -410,91 +410,27 @@ def build_ledgers(
                 pressured.add(u)
         led.pressured = sorted(pressured)
 
-        # Closest non-oasis rows keep their size. Farther rows share what remains.
-        planned: dict[str, dict[str, int]] = {}
-        plans: dict[str, dict] = {}
-        for s in farms:
-            troops = clean(s.get("troops"))
-            p = need(s, troops) if troops else None
-            planned[row_key(s)] = dict(troops)
-            if p is not None:
-                plans[row_key(s)] = p
-
-        for u in sorted(set(total) | set(led.non_oasis_need)):
-            cap = int(led.non_oasis_budget.get(u, 0))
-            demand = int(led.non_oasis_need.get(u, 0))
-            if demand <= cap:
-                continue
-            # Villages without oases have no competing oasis queue. Their rows are still
-            # bounded by the write gateway; do not shrink every farm in those villages.
-            if not has_oasis:
-                continue
-            # Alternate units unused by oases keep a budget, but only trim them when oases
-            # actually need that unit. This preserves carrying capacity of distant farms.
-            if not led.oasis_need.get(u, 0):
-                continue
-
-            used = 0.0
-            overflow: list[tuple[dict, float, int]] = []
-            for s in farms:
-                k = row_key(s)
-                n = planned[k].get(u, 0)
-                p = plans.get(k)
-                if not n or p is None:
-                    continue
-                waves = max(1.0, float(p["trip"]) / gap)
-                cost = n * waves
-                if not overflow and used + cost <= cap:
-                    used += cost
-                else:
-                    overflow.append((s, waves, n))
-            if not overflow:
-                continue
-            remaining = max(0.0, cap - used)
-            overflow_cost = sum(n * waves for _, waves, n in overflow)
-            ratio = remaining / overflow_cost if overflow_cost > 0 else 0.0
-            for s, waves, n in overflow:
-                k = row_key(s)
-                current = planned[k].get(u, n)
-                previous_cap = (old_caps.get(k) or {}).get(u)
-                floor = _attack_floor(tribe, u)
-                if previous_cap is not None:
-                    # Already trimmed: keep the cap until capacity returns, avoiding repeated decay.
-                    planned[k][u] = min(current, max(floor, int(previous_cap)))
-                    if current < floor:
-                        planned[k][u] = floor
-                    continue
-                if u not in pressured:
-                    continue
-                # Apply the steady-state reduction in bounded steps so rich targets retain
-                # carrying capacity. A later shortage can trim again after the cooldown below.
-                # Never trim a low-attack unit (attack < 60) below 2.
-                target = max(floor, int(math.floor(current * max(ratio, MIN_TRIM_FACTOR))))
-                planned[k][u] = min(current, target) if current >= floor else floor
-
+        # Policy A (farm_tier.py) owns non-oasis troop-shortage handling via efficiency-tiered
+        # lists and whole-list closing/reopening, replacing per-row far shrinking.
+        # Retain affordability row_caps only when still needed and never below the attack<60 floor.
         for s in farms:
             k = row_key(s)
             troops = clean(s.get("troops"))
-            new = clean(planned.get(k) or {})
-            if new != troops and new:
-                led.trimmed.append((s, new))
-                led.row_caps[k] = dict(new)
-            elif k in old_caps:
+            if k in old_caps:
                 retained = {
                     u: max(int(n), _attack_floor(tribe, u)) for u, n in old_caps[k].items()
                     if u in troops and int(led.non_oasis_need.get(u, 0)) > int(led.non_oasis_budget.get(u, 0))
                 }
                 if retained:
                     led.row_caps[k] = retained
-            # Invalid rows are repaired separately by the write gateway.
 
         # Return capacity that non-oasis rows no longer require to the oasis allocation.
         for u, owned in total.items():
             if has_oasis:
                 committed_items = []
                 for s in farms:
-                    k = row_key(s)
-                    p = need(s, planned[k]) if planned.get(k) else None
+                    troops_s = clean(s.get("troops"))
+                    p = need(s, troops_s) if troops_s else None
                     if p is not None:
                         committed_items.append((s, p))
                 committed = int(steady_troop_need(committed_items, gap=gap).get(u, 0)) if committed_items else 0

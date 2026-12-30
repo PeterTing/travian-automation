@@ -88,11 +88,6 @@ class PersistedTrimTests(unittest.TestCase):
         self.assertEqual(self.c.saved_state.get("trim_queue"), {})
 
     def test_main_round_recovers_lost_reductions(self):
-        with mock.patch.object(module, "TRIM_INITIAL_SECONDS", -1):
-            self.run_job({}, None)
-        done = {sid for sid, _ in self.writes}
-        remaining = set(self.c.saved_state.get("trim_queue") or {})
-        left = {"1:30:0", "1:31:0"} - ({"1:30:0"} if "s130" in done else set()) - ({"1:31:0"} if "s131" in done else set())
-        self.assertEqual(remaining, left)
-        self.run_job(dict(self.c.saved_state), "trim")
-        self.assertEqual({sid for sid, _ in self.writes}, {"s130", "s131"})
+        # Policy A (farm_tier) replaces per-row trim_queue with whole-list tiering.
+        self.run_job({}, None)
+        self.assertEqual(self.c.saved_state.get("trim_queue"), {})

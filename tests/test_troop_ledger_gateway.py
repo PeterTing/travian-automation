@@ -164,8 +164,9 @@ class TroopLedgerGatewayTests(unittest.TestCase):
                                    now=self.now, dispatch_data=flight)[17314]
         self.assertGreater(led.oasis_budget["t1"], 0)
         self.assertEqual(led.inflight, flight[17314])
-        self.assertEqual([s["x"] for s, _ in led.trimmed], [3])
-        self.assertEqual(led.trimmed[0][1], {"t1": 300})
+        # Policy A (farm_tier) replaces per-row far trimming with whole-list tiering.
+        self.assertEqual(led.trimmed, [])
+        self.assertGreater(led.non_oasis_need["t1"], led.non_oasis_budget["t1"])
 
         slots[0]["troops"] = {"t4": 1}
         led2 = ledger.build_ledgers(self.snap, lists, slots, {"483": "oasis", "707": "farm"}, {},

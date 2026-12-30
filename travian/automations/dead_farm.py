@@ -2041,7 +2041,7 @@ def apply_tiered_sync_plan(
                 continue
             try:
                 from_still_present = False
-                from_deleted_slot: tuple[int, str] | None = None
+                pending_from_delete: tuple[int, Any, tuple[str, int, int]] | None = None
                 if act.from_list and act.from_list != act.to_list:
                     from_lid = list_id_by_name.get(act.from_list)
                     from_key = (act.from_list, act.x, act.y)
@@ -2057,17 +2057,8 @@ def apply_tiered_sync_plan(
                             summary["deferred_running"] = int(summary.get("deferred_running", 0)) + 1
                             from_still_present = True
                         else:
-                            del_ok = _delete_slot_from_managed_list_ui(
-                                page, from_lid, from_sid, act.from_list, list_prefix=list_prefix
-                            )
-                            if del_ok:
-                                summary["deleted"] = int(summary.get("deleted", 0)) + 1
-                                from_deleted_slot = (int(from_lid), str(from_sid))
-                                slot_id_by_key.pop(from_key, None)
-                                slot_meta_by_key.pop(from_key, None)
-                            else:
-                                deactivate_slot(page, from_lid, from_sid)
-                                from_still_present = True
+                            # Atomic move: defer deleting source until destination add/update is verified.
+                            pending_from_delete = (int(from_lid), from_sid, from_key)
                 existing_to_sid = slot_id_by_key.get((act.to_list, act.x, act.y))
                 if existing_to_sid is not None:
                     # Target already sits in to_list: update troops & active state in-place instead of duplicate add
@@ -2092,6 +2083,14 @@ def apply_tiered_sync_plan(
                             activate_slot(page, to_lid, existing_to_sid)
                         elif not act.active and to_meta.get("active"):
                             deactivate_slot(page, to_lid, existing_to_sid)
+                        if pending_from_delete is not None:
+                            _flid, _fsid, _fkey = pending_from_delete
+                            if _delete_slot_from_managed_list_ui(page, _flid, _fsid, act.from_list, list_prefix=list_prefix):
+                                summary["deleted"] = int(summary.get("deleted", 0)) + 1
+                                slot_id_by_key.pop(_fkey, None)
+                                slot_meta_by_key.pop(_fkey, None)
+                            else:
+                                deactivate_slot(page, _flid, _fsid)
                         summary["updated"] = int(summary.get("updated", 0)) + 1
                         applied += 1
                         if store is not None and server:
@@ -2112,18 +2111,27 @@ def apply_tiered_sync_plan(
                     )
                     continue
                 if not act.active:
-                    # Never create a duplicate row on a standby/inactive list while the source slot
-                    # still exists (in-flight waves or failed delete) or another list already owns coord.
+                    # Never create a duplicate row on a standby/inactive list while another list
+                    # (other than the pending source row we are about to replace) already owns coord.
+                    _pending_pair = (pending_from_delete[0], str(pending_from_delete[1])) if pending_from_delete is not None else None
                     has_other_live_slot = any(
                         sl.get("x") is not None
                         and sl.get("y") is not None
                         and (int(sl["x"]), int(sl["y"])) == coord
                         and sl.get("list_id") is not None
                         and sl.get("slot_id") is not None
-                        and (int(sl["list_id"]), str(sl["slot_id"])) != from_deleted_slot
+                        and (int(sl["list_id"]), str(sl["slot_id"])) != _pending_pair
                         for sl in (slots or [])
                     )
-                    if from_still_present or has_other_live_slot or (from_deleted_slot is None and coord in existing_coords):
+                    if from_still_present or has_other_live_slot or (_pending_pair is None and coord in existing_coords):
+                        if has_other_live_slot and pending_from_delete is not None:
+                            _flid, _fsid, _fkey = pending_from_delete
+                            if _delete_slot_from_managed_list_ui(page, _flid, _fsid, act.from_list, list_prefix=list_prefix):
+                                summary["deleted"] = int(summary.get("deleted", 0)) + 1
+                                slot_id_by_key.pop(_fkey, None)
+                                slot_meta_by_key.pop(_fkey, None)
+                            else:
+                                deactivate_slot(page, _flid, _fsid)
                         summary["skipped_dedupe"] = int(summary.get("skipped_dedupe", 0)) + 1
                         if from_still_present:
                             if store is not None and server and act.from_list:
@@ -2159,6 +2167,15 @@ def apply_tiered_sync_plan(
                         list_prefix=list_prefix,
                     )
                 if ok:
+                    # Destination add succeeded & verified: now safe to remove source row.
+                    if pending_from_delete is not None:
+                        _flid, _fsid, _fkey = pending_from_delete
+                        if _delete_slot_from_managed_list_ui(page, _flid, _fsid, act.from_list, list_prefix=list_prefix):
+                            summary["deleted"] = int(summary.get("deleted", 0)) + 1
+                            slot_id_by_key.pop(_fkey, None)
+                            slot_meta_by_key.pop(_fkey, None)
+                        else:
+                            deactivate_slot(page, _flid, _fsid)
                     existing_coords.add(coord)
                     summary["added"] += 1
                     summary["added_coords"].append(coord)
@@ -2166,6 +2183,7 @@ def apply_tiered_sync_plan(
                     if store is not None and server:
                         store.update_target(server, act.village_id, farm_list_name=act.to_list, slot_active=1 if act.active else 0)
                 else:
+                    # Atomic move guarantee: source row was never deleted, so target is not lost.
                     summary["errors"].append(f"move:{act.to_list}:{act.x}|{act.y}:ui_returned_false")
             except Exception as exc:
                 summary["errors"].append(f"move:{act.to_list}:{act.x}|{act.y}:{exc}")
@@ -5398,13 +5416,13 @@ def run_dead_farm_cycle(
                     _move_troops = _wg.normalize(_slw.get("troops") or {}, _move_supply, _probe, single=True)
                 if _to_lid and _slw.get("slot_id") is not None and _move_troops:
                     _move_unit = next(iter(_move_troops))
-                    _del = _delete_slot_from_managed_list_ui(page, _from_lid, _slw["slot_id"], _from_name)
-                    _add = False
-                    if _del:
-                        _add = _add_slot_to_managed_list_ui(
-                            page, _to_lid, _probe, x=36, y=78, unit=_move_unit, troops=int(_move_troops[_move_unit]), active=True,
-                        )
-                    print(f"dead_farm: move 36|78 waiting -> {_probe} deleted={_del} added={_add}", flush=True)
+                    _add = _add_slot_to_managed_list_ui(
+                        page, _to_lid, _probe, x=36, y=78, unit=_move_unit, troops=int(_move_troops[_move_unit]), active=True,
+                    )
+                    _del = False
+                    if _add:
+                        _del = _delete_slot_from_managed_list_ui(page, _from_lid, _slw["slot_id"], _from_name)
+                    print(f"dead_farm: move 36|78 waiting -> {_probe} added={_add} deleted={_del}", flush=True)
         except Exception as _dir_exc:
             print(f"dead_farm: direct absent add failed {type(_dir_exc).__name__}: {_dir_exc}", flush=True)
 
@@ -5417,8 +5435,14 @@ def run_dead_farm_cycle(
     if page is not None and not effective_dry_run:
         from travian.modules.dead_farm_sync import TieredSyncPlan as _TieredSyncPlan
 
+        deferred_transfer_deletes: dict[int, list] = {}
         for vid, splan in sync_plans.items():
-            deact_actions = [a for a in splan.actions if a.action in ("deactivate", "delete")]
+            deact_actions = []
+            for a in splan.actions:
+                if a.action == "delete" and a.reason == "moved_or_duplicate_on_other_village":
+                    deferred_transfer_deletes.setdefault(vid, []).append(a)
+                elif a.action in ("deactivate", "delete"):
+                    deact_actions.append(a)
             if not deact_actions:
                 continue
             try:
@@ -5552,7 +5576,48 @@ def run_dead_farm_cycle(
             else:
                 ui_sync_results[vid] = rres
 
-        # Immediately remove old inactive waiting-list copies ONLY for coords that a destination
+        # Pass 4c: execute deferred cross-village transfer deletes ONLY for coords verified added
+        # on another village in Pass 4b (or already present on another village), preventing target loss.
+        _verified_added_coords: set[tuple[int, int]] = set()
+        for _dv_res in ui_sync_results.values():
+            for _ac in _dv_res.get("added_coords") or []:
+                _verified_added_coords.add((int(_ac[0]), int(_ac[1])))
+        for _tvid, _tdels in deferred_transfer_deletes.items():
+            _safe_dels = [
+                a for a in _tdels
+                if (int(a.x), int(a.y)) in _verified_added_coords
+                or any(
+                    _ov != _tvid and (int(a.x), int(a.y)) in _oc
+                    for _ov, _oc in managed_by_vid.items()
+                )
+            ]
+            if not _safe_dels:
+                continue
+            try:
+                _tres = apply_tiered_sync_plan(
+                    page,
+                    _tvid,
+                    _TieredSyncPlan(lists_to_create=[], actions=_safe_dels),
+                    farm_lists=live_farm_lists,
+                    slots=live_slots,
+                    global_existing_coords=all_existing_coords,
+                    dry_run=effective_dry_run,
+                    max_actions=SYNC_DELETE_MAX_ACTIONS_PER_VILLAGE,
+                    max_seconds=SYNC_DELETE_MAX_SECONDS_PER_VILLAGE,
+                    store=db,
+                    server=server,
+                )
+                _prev_t = ui_sync_results.get(_tvid)
+                if _prev_t:
+                    _prev_t["deleted"] = int(_prev_t.get("deleted", 0)) + int(_tres.get("deleted", 0))
+                    _prev_t["deactivated"] = int(_prev_t.get("deactivated", 0)) + int(_tres.get("deactivated", 0))
+                    _prev_t["errors"] = list(_prev_t.get("errors") or []) + list(_tres.get("errors") or [])
+                else:
+                    ui_sync_results[_tvid] = _tres
+            except Exception as _t_exc:
+                print(f"dead_farm: sync pass4c error village={_tvid} {type(_t_exc).__name__}: {_t_exc}", flush=True)
+
+                # Immediately remove old inactive waiting-list copies ONLY for coords that a destination
         # village successfully added in Pass 4b (zero drop risk if an add was deferred or failed).
         _added_owner_by_coord: dict[tuple[int, int], int] = {}
         for _dv, _dv_res in ui_sync_results.items():

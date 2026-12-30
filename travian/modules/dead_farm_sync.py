@@ -345,6 +345,23 @@ def build_tiered_sync_plan(
                 ))
                 continue
 
+            from travian.modules.farm_tier import is_low_efficiency_list_name
+            if cur_list and is_low_efficiency_list_name(cur_list):
+                # Owned by Policy A tiering (farm_tier): do not fight by moving back or reopening.
+                actions.append(TieredSlotAction(
+                    action="noop",
+                    village_id=vid,
+                    x=x,
+                    y=y,
+                    from_list=cur_list,
+                    to_list=cur_list,
+                    unit=cur_unit or opt.unit,
+                    troops=cur_troops or opt.wave_troops,
+                    active=cur_active,
+                    efficiency_ratio=opt.efficiency_ratio,
+                    reason="tier_low_owned",
+                ))
+                continue
             needed_lists.add(tier_list)
             if cur_list is None:
                 act = "add"

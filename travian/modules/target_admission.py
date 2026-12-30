@@ -63,6 +63,8 @@ class TargetAdmissionPolicy:
     catapult_excluded: set[str] = field(default_factory=set)
     exclude_natars: bool = True
     observe_players: set[str] = field(default_factory=set)
+    conquered_active: set[int] = field(default_factory=set)
+    conquered_active_xy: set[tuple[int, int]] = field(default_factory=set)
     by_xy: dict[tuple[int, int], dict] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -120,6 +122,14 @@ class TargetAdmissionPolicy:
         if (pid is not None and str(pid) in self.excluded_players) or (pname and pname.upper() in self.excluded_players):
             return deny("excluded_player")
 
+        vid_eff = _int(o.get("village_id")) or _int(target_id)
+        xi_eff = _int(x) if x is not None else _int(o.get("x"))
+        yi_eff = _int(y) if y is not None else _int(o.get("y"))
+        if (vid_eff is not None and vid_eff in self.conquered_active) or (
+            xi_eff is not None and yi_eff is not None and (xi_eff, yi_eff) in self.conquered_active_xy
+        ):
+            return deny("conquered_active_owner")
+
         koala = aid == KOALA_ID or aname == "KOALA"
         no_cata = koala or (aid is not None and str(aid) in self.catapult_excluded) or bool(aname and aname in self.catapult_excluded)
         if operation == "catapult" and no_cata:
@@ -163,6 +173,141 @@ def default_db() -> Path:
     return Path(dead_farm_map.DEFAULT_DB_PATH)
 
 
+
+def _detect_conquered_active(
+    conn: sqlite3.Connection,
+    server: str,
+    owners: dict[int, dict],
+    dft_players: dict[int, int],
+    *,
+    inactive_days: int = 3,
+    require_player_inactive: bool = True,
+) -> tuple[set[int], set[tuple[int, int]]]:
+    """Identify villages whose owner changed (conquered) and whose new owner is NOT dead/inactive.
+
+    A conquered village stays blocked regardless of alliance (KOALA included) until the new
+    owner satisfies the existing inactive/dead criteria across >= inactive_days map.sql snapshots:
+      - same player_id on the village for all snapshots in the latest inactive_days window
+      - constant village population across the window
+      - constant total player population across the window (when require_player_inactive=True)
+    """
+    needed = max(2, int(inactive_days))
+    dates = [
+        str(r[0]) for r in conn.execute(
+            "SELECT DISTINCT snapshot_date FROM village_snapshots WHERE server=? ORDER BY snapshot_date ASC",
+            (server,),
+        ).fetchall()
+    ]
+    if not dates:
+        return set(), set()
+    latest_date = dates[-1]
+
+    # 1. Villages whose player_id changed across map.sql snapshots.
+    conquered_vids: set[int] = {
+        int(r[0]) for r in conn.execute(
+            "SELECT village_id FROM village_snapshots WHERE server=? GROUP BY village_id HAVING COUNT(DISTINCT player_id) > 1",
+            (server,),
+        ).fetchall()
+    }
+
+    # Latest snapshot owner per village for comparison against report overlay & dead_farm_targets.
+    latest_snap_pid: dict[int, int] = {}
+    for vid, pid in conn.execute(
+        "SELECT village_id, player_id FROM village_snapshots WHERE server=? AND snapshot_date=?",
+        (server, latest_date),
+    ).fetchall():
+        if pid is not None:
+            latest_snap_pid[int(vid)] = int(pid)
+
+    # 2. Villages whose effective owner (from newer raid report) differs from latest snapshot,
+    #    or differs from the player_id recorded in dead_farm_targets.
+    for vid, o in owners.items():
+        cur_pid = _int(o.get("player_id"))
+        if cur_pid is None or cur_pid == 1:
+            continue
+        snap_pid = latest_snap_pid.get(vid)
+        if snap_pid is not None and snap_pid != cur_pid:
+            conquered_vids.add(vid)
+        elif vid in dft_players and dft_players[vid] != cur_pid:
+            conquered_vids.add(vid)
+
+    if not conquered_vids:
+        return set(), set()
+
+    # Determine which conquered villages now qualify as dead under the new owner.
+    qualified_dead: set[int] = set()
+    if len(dates) >= needed:
+        window_dates = dates[-needed:]
+        placeholders = ",".join("?" for _ in window_dates)
+        v_placeholders = ",".join("?" for _ in conquered_vids)
+        v_hist: dict[int, dict[str, tuple[int, int]]] = {}
+        candidate_pids: set[int] = set()
+        for snap_date, vid, pid, pop in conn.execute(
+            f"""
+            SELECT snapshot_date, village_id, player_id, population
+            FROM village_snapshots
+            WHERE server=? AND snapshot_date IN ({placeholders}) AND village_id IN ({v_placeholders})
+            """,
+            [server, *window_dates, *sorted(conquered_vids)],
+        ).fetchall():
+            vid_i = int(vid)
+            pid_i = int(pid)
+            v_hist.setdefault(vid_i, {})[str(snap_date)] = (pid_i, int(pop))
+            if str(snap_date) == latest_date:
+                candidate_pids.add(pid_i)
+
+        player_date_pop: dict[int, dict[str, int]] = {}
+        if require_player_inactive and candidate_pids:
+            p_placeholders = ",".join("?" for _ in candidate_pids)
+            for snap_date, pid, total_pop in conn.execute(
+                f"""
+                SELECT snapshot_date, player_id, SUM(population)
+                FROM village_snapshots
+                WHERE server=? AND snapshot_date IN ({placeholders}) AND player_id IN ({p_placeholders})
+                GROUP BY snapshot_date, player_id
+                """,
+                [server, *window_dates, *sorted(candidate_pids)],
+            ).fetchall():
+                player_date_pop.setdefault(int(pid), {})[str(snap_date)] = int(total_pop)
+
+        for vid in conquered_vids:
+            o = owners.get(vid) or {}
+            cur_pid = _int(o.get("player_id"))
+            if cur_pid is None or cur_pid == 1:
+                continue
+            # If effective owner came from a newer report than latest snapshot and differs from snapshot, not dead.
+            if latest_snap_pid.get(vid) != cur_pid:
+                continue
+            hist = v_hist.get(vid) or {}
+            if len(hist) < needed:
+                continue
+            pids = {hist[d][0] for d in window_dates if d in hist}
+            pops = {hist[d][1] for d in window_dates if d in hist}
+            if pids != {cur_pid} or len(pops) != 1:
+                continue
+            if require_player_inactive:
+                ph = player_date_pop.get(cur_pid) or {}
+                if len(ph) < needed or len({ph[d] for d in window_dates if d in ph}) != 1:
+                    continue
+            qualified_dead.add(vid)
+
+    blocked_vids: set[int] = set()
+    blocked_xy: set[tuple[int, int]] = set()
+    for vid in conquered_vids:
+        if vid in qualified_dead:
+            continue
+        o = owners.get(vid) or {}
+        cur_pid = _int(o.get("player_id"))
+        if cur_pid is None or cur_pid == 1:
+            # Natars ownership is governed by exclude_natars, not conquered_active.
+            continue
+        blocked_vids.add(vid)
+        x, y = _int(o.get("x")), _int(o.get("y"))
+        if x is not None and y is not None:
+            blocked_xy.add((x, y))
+    return blocked_vids, blocked_xy
+
+
 def load_policy(db_path=None, server: str | None = None, config: dict | None = None,
                 own_village_ids=()) -> TargetAdmissionPolicy:
     from travian.config import SERVER
@@ -201,14 +346,28 @@ def load_policy(db_path=None, server: str | None = None, config: dict | None = N
                 (server,))}
         if "village_snapshots" in tables:
             p.owners = effective_owners(path, server)
+        dft_players: dict[int, int] = {}
         if "dead_farm_targets" in tables:
             conn.row_factory = sqlite3.Row
             for r in conn.execute(
                 "SELECT village_id,x,y,player_id,player_name,alliance_id,alliance_name,tribe_id "
                 "FROM dead_farm_targets WHERE server=?", (server,)):
-                if int(r["village_id"]) not in p.owners and r["player_id"] is not None:
-                    p.owners[int(r["village_id"])] = dict(r, owner_source="target")
+                vid = int(r["village_id"])
+                if r["player_id"] is not None:
+                    dft_players[vid] = int(r["player_id"])
+                if vid not in p.owners and r["player_id"] is not None:
+                    p.owners[vid] = dict(r, owner_source="target")
             conn.row_factory = None
+        if "village_snapshots" in tables:
+            needed_days = max(2, int(params.get("inactive_days") or 3))
+            require_player_inactive = _bool(params.get("require_player_inactive"), True)
+            ca_vids, ca_xy = _detect_conquered_active(
+                conn, server, p.owners, dft_players,
+                inactive_days=needed_days,
+                require_player_inactive=require_player_inactive,
+            )
+            p.conquered_active = ca_vids
+            p.conquered_active_xy = ca_xy
     finally:
         conn.close()
     p.__post_init__()
@@ -342,7 +501,7 @@ def non_oasis_lists(lists: list[dict], slots: list[dict], kinds: dict | None = N
             continue
         rs = rows.get(str(lid), [])
         if not is_holding_list_name(fl.get("name")) and (
-            (kinds or {}).get(str(lid)) == "oasis" or is_oasis_list(fl, rs)
+            (kinds[str(lid)] == "oasis") if (kinds and str(lid) in kinds) else is_oasis_list(fl, rs)
         ):
             continue
         out[lid] = fl
