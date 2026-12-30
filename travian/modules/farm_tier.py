@@ -563,7 +563,7 @@ def atomic_move_slot(
 
     if verify_fn is None:
         def _default_verify(p, lid, tx, ty):
-            cur = troop_gateway._read(p, int(lid), x=int(tx), y=int(ty))
+            cur = troop_gateway.read_row(p, int(lid), x=int(tx), y=int(ty))
             return cur.get("slot_id") if cur and cur.get("found") else None
         verify_fn = _default_verify
 
