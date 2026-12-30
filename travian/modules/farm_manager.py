@@ -1176,10 +1176,21 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             try:
                 from travian.modules.troop_snapshot import read_viewdata_home_troops
                 _vh = read_viewdata_home_troops(page)
+                if not _vh:
+                    try:
+                        flmod.open_farm_lists(page, fresh=True)
+                        _vh = read_viewdata_home_troops(page)
+                    except Exception:
+                        _vh = {}
                 if isinstance(_vh, dict):
                     live_home_by_vid = {int(k): troop_ledger.clean(v) for k, v in _vh.items() if isinstance(v, dict)}
             except Exception:
                 live_home_by_vid = {}
+            print(
+                "farm manager live home "
+                + " ".join(f"{v}={live_home_by_vid[v]}" for v in sorted(live_home_by_vid)),
+                flush=True,
+            )
 
         for vid, lids in by_village.items():
             supply = troop_ledger.village_supply(vid) or {}
@@ -1275,11 +1286,15 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
         planned_list_toggles.sort()
         non_mixed_toggles = 0
         for mixed_rank, _act_rank, lid, action in planned_list_toggles:
-            if mixed_rank != 0 and non_mixed_toggles >= MAX_WHOLE_LIST_TOGGLES_PER_PASS:
+            # Closes (and mixed-list convergence) are never rate-limited: an unaffordable
+            # open list left open makes Start all refuse rows and can starve oasis rows.
+            # Only whole-list OPENS are capped so steps 6/7 still run every pass.
+            capped_open = mixed_rank != 0 and action == "open"
+            if capped_open and non_mixed_toggles >= MAX_WHOLE_LIST_TOGGLES_PER_PASS:
                 continue
             rows_l = rows_by_list.get(lid) or []
             _apply_whole_list_state(page, str(lid), rows_l, action, summary, flmod, state=state)
-            if mixed_rank != 0:
+            if capped_open:
                 non_mixed_toggles += 1
             _safe_checkpoint(f"farm_manager:{action}:{lid}")
 
