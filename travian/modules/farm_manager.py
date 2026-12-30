@@ -29,18 +29,34 @@ def enable_guard(enabled: bool = True) -> None:
     _ENFORCE = bool(enabled)
 
 
+def _role_slot():
+    """Role lives on the scheduler slice when one is running.
+
+    Browser tasks are greenlets on one thread, so threading.local leaks a role
+    into whichever task resumes next. The slice context is per greenlet.
+    """
+    try:
+        from travian import browser_scheduler
+        ctx = browser_scheduler.current_context()
+    except Exception:
+        ctx = None
+    return ctx if ctx is not None else _local
+
+
 def current_role() -> str:
-    return getattr(_local, "role", "") or ""
+    return getattr(_role_slot(), "farm_role", "") or getattr(_role_slot(), "role", "") or ""
 
 
 @contextlib.contextmanager
 def role(name: str):
-    prev = getattr(_local, "role", "")
-    _local.role = name
+    slot = _role_slot()
+    attr = "farm_role" if slot is not _local else "role"
+    prev = getattr(slot, attr, "")
+    setattr(slot, attr, name)
     try:
         yield
     finally:
-        _local.role = prev
+        setattr(slot, attr, prev)
 
 
 def writer_allowed(action: str = "", list_name: str | None = None) -> bool:
