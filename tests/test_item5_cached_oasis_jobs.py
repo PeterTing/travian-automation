@@ -163,10 +163,9 @@ class SeparateJobTests(unittest.TestCase):
         module.read_oasis_animals = read
         self.run_job()
         mapping = {s["slot_id"]: s["distance"] for s in c.slots}
-        self.assertGreaterEqual(len(c.calls["open"]), 10)
-        distances = [mapping[s] for s in c.calls["open"]]
-        self.assertEqual(distances, sorted(distances))
-        self.assertTrue(any(opened > 0 for _, opened in reads[1:]), reads)
+        # Peter 16:48: closed oasis rows wait for a clearing wave instead of opening directly.
+        self.assertEqual(c.calls["open"], [])
+        self.assertTrue(c.saved_state.get("clear_queue"))
         self.assertEqual(c.calls["clear"], [])
         self.assertIn("2:50:0", c.saved_state["clear_queue"])
 

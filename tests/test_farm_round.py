@@ -736,9 +736,8 @@ class DynamicOasisClearing(RoundCase):
         self.assertGreaterEqual(by_x[11]["t4"], 5)
         # Active red row uses fast clear (pure t4, no slow t6 escort): min_n=69 -> ceil(69*1.15)=80
         self.assertEqual(by_x[11], {"t4": 80})
-        # x=12 is closed, green, and has 0 animals -> directly reopened without a clear wave.
-        self.assertNotIn(12, by_x)
-        self.assertIn("s212", self.calls["open"])
+        # Peter 16:48: even a closed green oasis with 0 animals gets a clearing wave before opening.
+        self.assertIn(12, by_x)
         self.assertEqual(by_x[13], {"t4": 17, "t6": 1})
         # Smithy read once and cached in state["smithy"]["500"]
         self.assertEqual(self.smithy_calls, 1)
@@ -839,10 +838,11 @@ class DynamicOasisClearing(RoundCase):
             (13, 0): {"status": "ok", "animals": {}},
         }
         res = self.run_round()
-        # x=12 and x=13 are closed green oases with 0 animals -> directly reopened without clear waves.
-        self.assertEqual(self.calls["clear"], [])
-        self.assertIn("s212", self.calls["open"])
-        self.assertIn("s213", self.calls["open"])
+        # Peter 16:48: closed green oases with 0 animals still get a clearing wave before opening.
+        cleared_xs = [x for x, _ in self.calls["clear"]]
+        self.assertIn(12, cleared_xs)
+        self.assertIn(13, cleared_xs)
+        self.assertNotIn(11, cleared_xs)
         self.assertIn("s211", self.calls["close"])
         self.assertIn(rules.row_key(self.slots[1]), self.saved_state["ownership"])
         self.assertIn("綠洲已被佔領", res["alert_text"])

@@ -95,5 +95,26 @@ class RoleArchitectureTests(unittest.TestCase):
         self.assertEqual([(b["x"], b["y"]) for b in bad], [(-146, 149)])
 
 
+    def test_direct_oasis_reopen_without_clearing_is_disabled(self):
+        from pathlib import Path
+        src = Path("travian/modules/farm_list.py").read_text()
+        self.assertIn("if False and not slot.get(\"active\") and slot_color(slot) == \"green\" and oasis_status", src)
+        self.assertNotIn("\n                if not slot.get(\"active\") and slot_color(slot) == \"green\" and oasis_status == \"ok\" and not _live_animals:", src)
+
+    def test_oasis_sword_with_clearing_in_flight_is_not_violation(self):
+        now = 1_800_000_000.0
+        lists = [{
+            "id": 483, "name": "oasis-1",
+            "slots": [{"isActive": True, "lastRaid": {"icon": 3}, "target": {"x": -146, "y": 149}}],
+        }]
+        self.assertEqual(len(farm_manager.oasis_sword_violations(lists, {}, now)), 1)
+        state = {"clearing_waves": {"17314:483:-146:149:1": {
+            "row_key": "483:-146:149",
+            "sent_at": now - 60,
+            "return_at": now + 600,
+        }}}
+        self.assertEqual(farm_manager.oasis_sword_violations(lists, state, now), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -172,14 +172,16 @@ class SafeOasisRound(unittest.TestCase):
             with self.subTest(startup=startup):
                 c, events, log = self.run_case(startup=startup)
                 self.assertNotIn("s210", c.calls["close"], log)
+                # Peter 16:48: closed oasis rows are queued for a clearing wave, not opened directly.
+                queued = c.saved_state.get("clear_queue") or {}
+                self.assertTrue(queued, log)
                 for slot in ("s212", "s213", "s214"):
-                    self.assertIn(slot, c.calls["open"], log)
+                    self.assertNotIn(slot, c.calls["open"], log)
                 self.assertNotIn("s211", c.calls["open"], log)
                 writes = [e for e in events if e[0] == "write"]
                 self.assertEqual(len(writes), 1, log)
                 self.assertEqual(writes[0][2], {"t4": 4})
-                self.assertLess(events.index(writes[0]), events.index(("open", writes[0][1])))
-                self.assertNotIn("2:12:0", c.saved_state.get("closed") or {})
+                self.assertEqual(writes[0][2], {"t4": 4})
 
     def test_failed_conversion_leaves_that_row_closed(self):
         c, events, log = self.run_case(write_ok=False)

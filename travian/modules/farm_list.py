@@ -2441,7 +2441,13 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                                 state["follow_after"][wkey] = wait_item
                                 hold([wkey])
                     if isinstance(wait_item, dict) and now_wait < float(wait_item.get("not_before") or 0):
-                        if close_row(farm_list, slot, "clearing_wait", None):
+                        # Peter 16:48: do not close an active red/yellow oasis while clearing is in transit.
+                        _in_transit = False
+                        _w = outbound_clearing_wave(state, wkey, now_wait)
+                        if slot.get("active") and slot_color(slot) in ("red", "yellow") and _w and now_wait < float(_w.get("lands_at") or 0):
+                            _in_transit = True
+                            wait_item["reactivate"] = False
+                        if not _in_transit and close_row(farm_list, slot, "clearing_wait", None):
                             wait_item["reactivate"] = True
                             _save_rules(state)
                             print(
@@ -2458,6 +2464,22 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             for slot in rows:
                 if actions[row_key(slot)] == "close_red":
                     ckey = row_key(slot)
+                    # Peter 16:48: a red/yellow oasis stays open while its clearing wave is still in transit.
+                    _wave = outbound_clearing_wave(state, ckey, time.time())
+                    if slot.get("active") and _wave and time.time() < float(_wave.get("lands_at") or 0):
+                        lands = float(_wave["lands_at"])
+                        state.setdefault("follow_after", {})[ckey] = {
+                            "not_before": lands,
+                            "list_id": str(slot["list_id"]),
+                            "slot_id": str(slot["slot_id"]),
+                            "reactivate": False,
+                        }
+                        print(
+                            f"farm kept oasis sword open {farm_list.get('name')} {slot['x']}|{slot['y']} "
+                            f"clearing_in_flight lands_in={int(lands - time.time())}s",
+                            flush=True,
+                        )
+                        continue
                     col = slot_color(slot) if slot_color(slot) in ("red", "yellow") else "red"
                     meta = (state.get("clear_meta") or {}).pop(ckey, None)
                     if isinstance(meta, dict):
@@ -3016,7 +3038,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 if not oasis_cache.enabled or oasis_cache.stats["fallback"] != before_nav:
                     left_page = True
                 safe_animals = [v for v in (safe_info.get("animals") or {}).values() if int(v or 0) > 0]
-                if not slot.get("active") and slot_color(slot) == "green" and safe_info.get("status") == "ok" and not safe_animals:
+                if False and not slot.get("active") and slot_color(slot) == "green" and safe_info.get("status") == "ok" and not safe_animals:
                     direct_reopen_keys.add(key)
                     opened.append(slot)
                     direct_pending.append(slot)
@@ -3062,7 +3084,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     elif key in substitute_ids:
                         queue_substitute(slot)
                     continue
-                if not slot.get("active") and slot_color(slot) == "green" and oasis_status == "ok" and not _live_animals:
+                if False and not slot.get("active") and slot_color(slot) == "green" and oasis_status == "ok" and not _live_animals:
                     direct_reopen_keys.add(key)
                     opened.append(slot)
                     direct_pending.append(slot)

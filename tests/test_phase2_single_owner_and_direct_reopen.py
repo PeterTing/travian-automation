@@ -206,17 +206,13 @@ class TestPhase2DirectReopenAndInTransitDefer(DynamicOasisClearing):
         self.run_round()
 
         cleared_xs = [x for x, _ in self.calls["clear"]]
-        # Empty green rows (10, 11, 14) were NOT cleared despite travel respawn buffer!
-        self.assertEqual(sorted(cleared_xs), [12, 13])
-        # Direct reopened rows are activated in closest-first order and do not enter grace or single-send.
-        self.assertIn("s48310", self.calls["open"])
-        self.assertIn("s48311", self.calls["open"])
-        self.assertIn("s48314", self.calls["open"])
-        self.assertLess(self.calls["open"].index("s48310"), self.calls["open"].index("s48311"))
-        self.assertLess(self.calls["open"].index("s48311"), self.calls["open"].index("s48314"))
-        self.assertNotIn("483:10:0", self.saved_state.get("grace") or {})
-        self.assertNotIn("483:11:0", self.saved_state.get("grace") or {})
-        self.assertNotIn("483:14:0", self.saved_state.get("grace") or {})
+        # Peter 16:48: empty green oases are cleared too, not opened directly.
+        self.assertEqual(sorted(set(cleared_xs)), [10, 11, 12, 13, 14])
+        # Opening is allowed only after the clearing wave was dispatched.
+        self.assertTrue(cleared_xs)
+        grace = self.saved_state.get("grace") or {}
+        for key in ("483:10:0", "483:11:0", "483:14:0"):
+            self.assertTrue((grace.get(key) or {}).get("pending"), grace)
 
     def test_in_transit_defers_without_alert_or_floor_short(self):
         self.slots = [

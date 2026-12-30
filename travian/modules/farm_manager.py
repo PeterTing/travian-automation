@@ -228,6 +228,27 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                     continue
                 if slot_color(sl) not in ("red", "yellow"):
                     continue
+                from travian.modules.farm_rules import outbound_clearing_wave
+                key = row_key(sl)
+                wave = outbound_clearing_wave(state, key, time.time())
+                in_flight = bool(wave) and time.time() < float(wave.get("lands_at") or 0)
+                if in_flight:
+                    # Clearing wave is still on the way: keep the row open and resend
+                    # it as soon as that wave lands, so it stays in the cycle.
+                    lands = float(wave["lands_at"])
+                    state.setdefault("follow_after", {})[key] = {
+                        "not_before": lands,
+                        "list_id": lid,
+                        "slot_id": str(sl.get("slot_id")),
+                        "reactivate": False,
+                    }
+                    summary.setdefault("kept_open", []).append(f"{lid} {sl.get('x')}|{sl.get('y')}")
+                    print(
+                        f"farm manager kept oasis sword open list={lid} {sl.get('x')}|{sl.get('y')} "
+                        f"clearing_in_flight lands_in={int(lands - time.time())}s",
+                        flush=True,
+                    )
+                    continue
                 if flmod.deactivate_slot(page, int(lid), sl.get("slot_id")):
                     sl["active"] = False
                     key = row_key(sl)
@@ -604,8 +625,10 @@ def _release_waiting(page, lists, slots, info, summary, move_fn, disabled_row) -
         db.close()
 
 
-def oasis_sword_violations(farm_lists: list[dict]) -> list[dict]:
-    """Active oasis rows whose latest raid is red or yellow. Patrol invariant."""
+def oasis_sword_violations(farm_lists: list[dict], state: dict | None = None, now: float | None = None) -> list[dict]:
+    """Active oasis rows with a red/yellow last raid and no clearing wave still in flight."""
+    from travian.modules.farm_rules import outbound_clearing_wave, row_key
+    now = time.time() if now is None else float(now)
     bad = []
     for fl in farm_lists or []:
         name = str(fl.get("name") or "")
@@ -623,6 +646,11 @@ def oasis_sword_violations(farm_lists: list[dict]) -> list[dict]:
                 continue
             if icon in (2, 3):
                 target = slot.get("target") or {}
+                if state is not None and target.get("x") is not None:
+                    probe = {"list_id": fl.get("id"), "x": target.get("x"), "y": target.get("y")}
+                    wave = outbound_clearing_wave(state, row_key(probe), now)
+                    if wave and now < float(wave.get("lands_at") or 0):
+                        continue
                 bad.append({
                     "list_id": fl.get("id"),
                     "list_name": name,
