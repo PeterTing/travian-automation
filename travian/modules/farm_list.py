@@ -3463,7 +3463,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 queue.pop(key, None)
                 continue
             closed = (state.get("closed") or {}).get(key) or {}
-            if not slot.get("active") and closed.get("reason") in ("ownership", "admission", "troops_unavailable"):
+            if not slot.get("active") and closed.get("reason") in ("ownership", "admission", "troops_unavailable", "oasis_coverage"):
                 queue.pop(key, None)
 
         # Process by list, nearest pending oasis first across lists.

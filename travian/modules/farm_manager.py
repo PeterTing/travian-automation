@@ -83,6 +83,68 @@ def writer_allowed(action: str = "", list_name: str | None = None) -> bool:
     return False
 
 
+def oasis_send_coverage(active_rows: list[dict], available: dict[str, int]) -> tuple[list[dict], list[dict]]:
+    """Keep nearest active oasis rows whose troops fit; close the farthest rest.
+
+    Every kept active oasis row must be sendable on the next Start all.
+    """
+    budget = {u: int(n or 0) for u, n in (available or {}).items()}
+    ordered = sorted(
+        active_rows,
+        key=lambda sl: (float(sl.get("distance") or 0), str(sl.get("list_id")), str(sl.get("slot_id"))),
+    )
+    keep, close = [], []
+    for sl in ordered:
+        need = _troops(sl)
+        if not need or all(budget.get(u, 0) >= n for u, n in need.items()):
+            for u, n in need.items():
+                budget[u] = budget.get(u, 0) - n
+            keep.append(sl)
+        else:
+            close.append(sl)
+    return keep, close
+
+
+def returning_before(village_id: int, horizon: float, now: float) -> dict[str, int]:
+    """Troops that come home after now and no later than horizon."""
+    from travian.modules import troop_ledger
+    out: dict[str, int] = {}
+    try:
+        with troop_ledger.connect() as c:
+            rows = c.execute(
+                "SELECT troops_json FROM dispatches WHERE village_id=? AND return_at>? AND return_at<=?",
+                (int(village_id), float(now), float(horizon)),
+            ).fetchall()
+    except Exception:
+        return out
+    import json
+    for r in rows:
+        for u, n in json.loads(r["troops_json"]).items():
+            out[u] = out.get(u, 0) + int(n or 0)
+    return out
+
+
+def oasis_unsent_violations(detail_lines: list[str], oasis_list_ids: set[str]) -> list[str]:
+    """Active oasis rows missing from a Start all detail line."""
+    bad = []
+    for line in detail_lines:
+        if "send start_all detail" not in line:
+            continue
+        parts = dict(
+            bit.split("=", 1) for bit in line.split() if "=" in bit and bit.split("=", 1)[0] in ("list", "sent", "unsent_rows")
+        )
+        lid = str(parts.get("list") or "")
+        if lid not in oasis_list_ids:
+            continue
+        sent = parts.get("sent") or ""
+        if "/" not in sent:
+            continue
+        done, total = sent.split("/", 1)
+        if done != total:
+            bad.append(f"{lid} {sent} unsent={parts.get('unsent_rows') or ''}")
+    return bad
+
+
 def _is_natar_label(text: Any) -> bool:
     low = str(text or "").strip().lower()
     return low.startswith(NATAR_NAMES) or "納塔" in low or "纳塔" in low
@@ -291,6 +353,119 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                     summary["errors"].append(f"oasis_sword:{lid}:{sl.get('x')}|{sl.get('y')}")
         except Exception as exc:
             summary["errors"].append(f"oasis_sword:{type(exc).__name__}")
+
+
+        # Holding lists must have no active rows, or Start all is skipped entirely.
+        for sl in slots or []:
+            if not sl.get("active") or disabled_row(sl):
+                continue
+            lid = str(sl.get("list_id"))
+            fl = info.get(lid) or {}
+            if kinds.get(lid) != "holding" and not is_holding_list_name(fl.get("name")):
+                continue
+            if flmod.deactivate_slot(page, int(lid), sl.get("slot_id")):
+                sl["active"] = False
+                summary["closed"].append(f"holding {lid} {sl.get('x')}|{sl.get('y')}")
+                print(
+                    f"farm manager closed holding row list={lid} {sl.get('x')}|{sl.get('y')} "
+                    f"name={fl.get('name')}",
+                    flush=True,
+                )
+            else:
+                summary["errors"].append(f"holding_close:{lid}:{sl.get('x')}|{sl.get('y')}")
+
+        # Oasis send coverage: every active oasis row must fit in troops available
+        # for the next Start all. Close the farthest rows that do not fit.
+        try:
+            now_cov = time.time()
+            started = []
+            for fl in lists or []:
+                raw = fl.get("last_started")
+                try:
+                    val = float(raw)
+                except (TypeError, ValueError):
+                    continue
+                if val > 1e12:
+                    val /= 1000.0
+                if val > 0:
+                    started.append(val)
+            if started:
+                nxt = max(started) + 600.0
+                horizon = now_cov if nxt <= now_cov else nxt
+            else:
+                horizon = now_cov + 600.0
+            by_vid: dict[int, list[dict]] = {}
+            for sl in slots or []:
+                if disabled_row(sl):
+                    continue
+                lid = str(sl.get("list_id"))
+                if kinds.get(lid) != "oasis":
+                    continue
+                vid = village_of(lid)
+                if vid is None:
+                    continue
+                by_vid.setdefault(vid, []).append(sl)
+            for vid, rows in by_vid.items():
+                supply = troop_ledger.village_supply(vid) or {}
+                home = troop_ledger.clean(supply.get("home") or {})
+                if not home and not supply:
+                    continue
+                avail = dict(home)
+                for u, n in returning_before(vid, horizon, now_cov).items():
+                    avail[u] = avail.get(u, 0) + int(n or 0)
+                active = [sl for sl in rows if sl.get("active")]
+                _keep, close = oasis_send_coverage(active, avail)
+                for sl in close:
+                    lid = str(sl.get("list_id"))
+                    if flmod.deactivate_slot(page, int(lid), sl.get("slot_id")):
+                        sl["active"] = False
+                        key = row_key(sl)
+                        state.setdefault("closed", {})[key] = {"reason": "oasis_coverage", "at": now_cov}
+                        summary["closed"].append(f"oasis_coverage {lid} {sl.get('x')}|{sl.get('y')}")
+                        print(
+                            f"farm manager closed oasis coverage list={lid} {sl.get('x')}|{sl.get('y')} "
+                            f"distance={sl.get('distance')} home={home}",
+                            flush=True,
+                        )
+                    else:
+                        summary["errors"].append(f"oasis_coverage:{lid}")
+                # Reopen coverage-closed rows only when they fit, and only by queueing a clearing wave.
+                remain = dict(avail)
+                for sl in _keep:
+                    for u, n in _troops(sl).items():
+                        remain[u] = remain.get(u, 0) - n
+                closed_cov = []
+                for sl in rows:
+                    if sl.get("active"):
+                        continue
+                    key = row_key(sl)
+                    if ((state.get("closed") or {}).get(key) or {}).get("reason") != "oasis_coverage":
+                        continue
+                    closed_cov.append(sl)
+                closed_cov.sort(key=lambda sl: float(sl.get("distance") or 0))
+                queue = state.setdefault("clear_queue", {})
+                for sl in closed_cov:
+                    need = _troops(sl)
+                    if not need or not all(remain.get(u, 0) >= n for u, n in need.items()):
+                        continue
+                    for u, n in need.items():
+                        remain[u] = remain.get(u, 0) - n
+                    key = row_key(sl)
+                    state.setdefault("closed", {})[key] = {"reason": "clear_pending", "at": now_cov}
+                    queue[key] = {
+                        "list_id": str(sl.get("list_id")),
+                        "queued_at": now_cov,
+                        "attempted_at": 0,
+                        "planned": True,
+                        "was_active": False,
+                    }
+                    print(
+                        f"farm manager queued oasis coverage reopen list={sl.get('list_id')} "
+                        f"{sl.get('x')}|{sl.get('y')}",
+                        flush=True,
+                    )
+        except Exception as exc:
+            summary["errors"].append(f"oasis_coverage:{type(exc).__name__}")
 
         # 1. Ownership-change banner.
         try:

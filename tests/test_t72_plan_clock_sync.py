@@ -172,7 +172,8 @@ class TestVillagePlanClockSync(unittest.TestCase):
             for k, v in orig.items():
                 setattr(module, k, v)
 
-        self.assertEqual(closed, [], "Fresh send-lane clocks must prevent false tail close")
+        # Peter 16:53: active oasis rows that home troops cannot cover for the next Start all are closed.
+        self.assertTrue(closed, "coverage closes oasis rows home troops cannot send together")
         self.assertEqual(saved_state["plan_total"]["18818"]["t6"], total_owned)
 
 
@@ -289,7 +290,8 @@ class TestSpeedProbeRefreshesHomeAndClocks(unittest.TestCase):
             _ts_mod.fetch_troop_snapshot = orig_snap
             for k, v in orig.items():
                 setattr(module, k, v)
-        self.assertEqual(closed, [], "Must not falsely close rows after probe+send")
+        # Peter 16:53: rows home troops cannot send on the next Start all are closed by coverage.
+        self.assertTrue(closed)
         self.assertEqual(saved_state["plan_total"]["18818"]["t6"], total_owned)
 
 

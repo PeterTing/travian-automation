@@ -118,3 +118,27 @@ class RoleArchitectureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOasisSendCoverage(unittest.TestCase):
+    def test_farthest_active_oasis_closes_when_troops_cannot_cover_all(self):
+        from travian.modules.farm_manager import oasis_send_coverage
+        rows = [
+            {"list_id": 483, "slot_id": 1, "distance": 2, "troops": {"t5": 4}},
+            {"list_id": 483, "slot_id": 2, "distance": 9, "troops": {"t5": 4}},
+            {"list_id": 483, "slot_id": 3, "distance": 5, "troops": {"t5": 4}},
+        ]
+        keep, close = oasis_send_coverage(rows, {"t5": 8})
+        self.assertEqual([r["slot_id"] for r in keep], [1, 3])
+        self.assertEqual([r["slot_id"] for r in close], [2])
+
+    def test_oasis_unsent_start_all_detail_is_violation(self):
+        from travian.modules.farm_manager import oasis_unsent_violations
+        lines = [
+            "send start_all detail list=483 sent=80/83 sent_rows=1|1 unsent_rows=-146|149,1|2,3|4",
+            "send start_all detail list=898 sent=10/10 sent_rows=1|1 unsent_rows=",
+            "send start_all detail list=2241 sent=1/2 sent_rows=1|1 unsent_rows=2|2",
+        ]
+        bad = oasis_unsent_violations(lines, {"483", "898"})
+        self.assertEqual(len(bad), 1)
+        self.assertIn("483", bad[0])
