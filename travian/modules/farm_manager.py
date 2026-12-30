@@ -76,6 +76,14 @@ def writer_allowed(action: str = "", list_name: str | None = None) -> bool:
         and "pending" in str(list_name or "").lower()
     ):
         return True
+    # Adding to 待偵查 creates an active row. The finder may switch off only
+    # that newly added pending row, so Start all is not blocked.
+    if (
+        role_name == "finder"
+        and action == "deactivate"
+        and getattr(_role_slot(), "pending_add_disable", False)
+    ):
+        return True
     print(
         f"farm manager refused write action={action} role={role_name or '-'} list={list_name or '-'}",
         flush=True,

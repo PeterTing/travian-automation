@@ -963,6 +963,11 @@ def _add_slot_to_managed_list_ui(
     if _diag is not None:
         _diag.capture_after_save()
     if not active:
+        from travian.modules import farm_manager as _fm
+        _slot = _fm._role_slot()
+        _prev_disable = getattr(_slot, "pending_add_disable", False)
+        if "pending" in str(list_name or "").lower():
+            _slot.pending_add_disable = True
         try:
             from travian.modules.farm_list import (
                 deactivate_slot,
@@ -1002,6 +1007,8 @@ def _add_slot_to_managed_list_ui(
                     break
         except Exception as exc:
             print(f"dead_farm: failed post-add deactivate for {list_name} {x}|{y}: {exc}", flush=True)
+        finally:
+            _slot.pending_add_disable = _prev_disable
     # Saving the dialog is not proof the row exists. A false success counted ui_added
     # while lootable targets such as -3|53 stayed absent, and the DB name was later cleared.
     try:
