@@ -121,6 +121,31 @@ def oasis_send_coverage(active_rows: list[dict], available: dict[str, int]) -> t
     return keep, close
 
 
+RETURN_HORIZON_BUFFER_SECONDS = 90.0
+RETURN_SAFETY_FACTOR = 0.85
+
+
+def compute_next_round_budget(
+    home_budget: dict[str, int],
+    returning: dict[str, int],
+    total_budget: dict[str, int],
+    *,
+    safety_factor: float = RETURN_SAFETY_FACTOR,
+) -> dict[str, int] | None:
+    """Actual troops expected home at Start all: live home + conservative returning waves."""
+    if not home_budget and not returning:
+        return None
+    out = {u: int(n or 0) for u, n in (home_budget or {}).items()}
+    for u, n in (returning or {}).items():
+        safe_ret = int(int(n or 0) * float(safety_factor))
+        if safe_ret <= 0:
+            continue
+        cap = int((total_budget or {}).get(u, 0))
+        val = out.get(u, 0) + safe_ret
+        out[u] = min(cap, val) if cap > 0 else val
+    return out
+
+
 def returning_before(village_id: int, horizon: float, now: float) -> dict[str, int]:
     """Troops that come home after now and no later than horizon."""
     from travian.modules import troop_ledger
@@ -327,6 +352,7 @@ def plan_unified_village_budget(
     total_budget: dict[str, int],
     next_round_budget: dict[str, int] | None = None,
     low_list_ids: set[str] | None = None,
+    reserve_oasis_first: bool = False,
 ) -> dict[str, Any]:
     """Rank non-oasis farm lists and active oasis rows on ONE unified efficiency scale.
 
@@ -375,7 +401,10 @@ def plan_unified_village_budget(
             "round": _troops(sl),
         })
 
-    items.sort(key=lambda it: (-it["eff"], it["is_low"], it["dist"], it["id"]))
+    if reserve_oasis_first:
+        items.sort(key=lambda it: (0 if it["kind"] == "oasis_row" else 1, -it["eff"], it["is_low"], it["dist"], it["id"]))
+    else:
+        items.sort(key=lambda it: (-it["eff"], it["is_low"], it["dist"], it["id"]))
 
     rem_steady = {u: int(n or 0) for u, n in (total_budget or {}).items()}
     rem_round = None if next_round_budget is None else {u: int(n or 0) for u, n in next_round_budget.items()}
@@ -863,14 +892,23 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                 if vid is None:
                     continue
                 by_vid.setdefault(vid, []).append(sl)
+            _cov_live_home: dict[int, dict[str, int]] = {}
+            if page is not None:
+                try:
+                    from travian.modules.troop_snapshot import read_viewdata_home_troops
+                    _vh0 = read_viewdata_home_troops(page) or {}
+                    if isinstance(_vh0, dict):
+                        _cov_live_home = {int(k): troop_ledger.clean(v) for k, v in _vh0.items() if isinstance(v, dict)}
+                except Exception:
+                    _cov_live_home = {}
             for vid, rows in by_vid.items():
                 supply = troop_ledger.village_supply(vid) or {}
-                home = troop_ledger.clean(supply.get("home") or {})
+                home = dict(_cov_live_home[vid]) if vid in _cov_live_home else troop_ledger.clean(supply.get("home") or {})
                 if not home and not supply:
                     continue
-                avail = dict(home)
-                for u, n in returning_before(vid, horizon, now_cov).items():
-                    avail[u] = avail.get(u, 0) + int(n or 0)
+                total_cov = troop_ledger.clean(supply.get("total") or {})
+                ret_cov = returning_before(vid, max(now_cov, horizon - RETURN_HORIZON_BUFFER_SECONDS), now_cov)
+                avail = compute_next_round_budget(home, ret_cov, total_cov) or dict(home)
                 active = [sl for sl in rows if sl.get("active")]
                 _keep, close = oasis_send_coverage(active, avail)
                 for sl in close:
@@ -1166,8 +1204,9 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
         village_surplus_steady: dict[int, dict[str, int]] = {}
         village_surplus_home: dict[int, dict[str, int]] = {}
         village_speed_meta: dict[int, tuple[int | None, float, int]] = {}
-        planned_list_toggles: list[tuple[int, int, str, str]] = []
+        planned_list_toggles: list[tuple[int, int, int, str, str]] = []
         planned_oasis_closes: list[dict] = []
+        planned_farm_decisions: dict[str, str] = {}
 
         # Read fresh per-village home troops directly from the loaded farm-list viewData
         # so Step 5 planning and Step 6 upsize never use stale troop_ledger home snapshots.
@@ -1203,15 +1242,10 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                 art, ts_lv = 1.0, 0
             village_speed_meta[vid] = (tribe, art, ts_lv)
 
-            ret_next = returning_before(vid, _horizon, now_ts)
-            next_round_budget = dict(home_budget)
-            for u, n in ret_next.items():
-                next_round_budget[u] = min(
-                    int(total_budget.get(u, 0)),
-                    int(next_round_budget.get(u, 0)) + int(n or 0),
-                )
+            safe_horizon = max(now_ts, _horizon - RETURN_HORIZON_BUFFER_SECONDS)
+            ret_next = returning_before(vid, safe_horizon, now_ts)
             # If snapshot has no home data (e.g. unit test with total only), don't choke on empty home.
-            use_next_round = next_round_budget if (home_budget or ret_next) else None
+            use_next_round = compute_next_round_budget(home_budget, ret_next, total_budget)
 
             eff_by_list: dict[str, float] = {}
             low_ids: set[str] = set()
@@ -1259,7 +1293,10 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                 total_budget=total_budget,
                 next_round_budget=use_next_round,
                 low_list_ids=low_ids,
+                reserve_oasis_first=True,
             )
+            for _lid, _act in plan_u["farm_decisions"].items():
+                planned_farm_decisions[str(_lid)] = _act
             village_surplus_steady[vid] = dict(plan_u["remaining_steady"])
             village_surplus_home[vid] = dict(plan_u["remaining_round"] if plan_u["remaining_round"] is not None else home_budget)
 
@@ -1274,7 +1311,8 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                     any(r.get("active") for r in rows_l)
                     and any(not r.get("active") for r in rows_l)
                 )
-                planned_list_toggles.append((0 if is_mixed else 1, 0 if action == "close" else 1, str(lid), action))
+                act_cnt = sum(1 for r in rows_l if r.get("active"))
+                planned_list_toggles.append((0 if is_mixed else 1, 0 if action == "close" else 1, -act_cnt, str(lid), action))
 
             planned_oasis_closes.extend(plan_u["oasis_close"])
             print(
@@ -1289,15 +1327,7 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
         # 2) Bound non-mixed whole-list open/close to MAX_WHOLE_LIST_TOGGLES_PER_PASS
         #    so Steps 6 (upsize) and 7 (admission) run every single pass without starvation.
         # 3) Never checkpoint inside a list — only at whole-list boundaries.
-        planned_list_toggles.sort()
-        non_mixed_toggles = 0
-        for mixed_rank, _act_rank, lid, action in planned_list_toggles:
-            # Closes (and mixed-list convergence) are never rate-limited: an unaffordable
-            # open list left open makes Start all refuse rows and can starve oasis rows.
-            # Only whole-list OPENS are capped so steps 6/7 still run every pass.
-            capped_open = mixed_rank != 0 and action == "open"
-            if capped_open and non_mixed_toggles >= MAX_WHOLE_LIST_TOGGLES_PER_PASS:
-                continue
+        def _run_toggle(lid: str, action: str) -> None:
             rows_l = rows_by_list.get(lid) or []
             _before_err = len(summary.get("errors") or [])
             _mem_active = sum(1 for r in rows_l if r.get("active"))
@@ -1318,14 +1348,21 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                 f"new_errors={(summary.get('errors') or [])[_before_err:]}",
                 flush=True,
             )
-            if capped_open:
-                non_mixed_toggles += 1
-            _safe_checkpoint(f"farm_manager:{action}:{lid}")
 
+        planned_list_toggles.sort()
+        close_toggles = [t for t in planned_list_toggles if t[4] == "close"]
+        open_toggles = [t for t in planned_list_toggles if t[4] == "open"]
+
+        # 5a. Execute ALL shortage closes (farm lists + oasis rows) WITHOUT yielding mid-batch
+        #     so unaffordable lists never stay open across the next Start all.
+        for _mixed_rank, _act_rank, _neg_act, lid, action in close_toggles:
+            _run_toggle(lid, action)
+
+        _deact_unwrapped = getattr(flmod.deactivate_slot, "__wrapped__", flmod.deactivate_slot)
         for sl in planned_oasis_closes:
             lid = str(sl.get("list_id"))
             if sl.get("active") and sl.get("slot_id") is not None:
-                if flmod.deactivate_slot(page, int(lid), sl.get("slot_id")):
+                if _deact_unwrapped(page, int(lid), sl.get("slot_id")):
                     sl["active"] = False
                     summary["closed"].append(f"oasis_shortage {lid} {sl.get('x')}|{sl.get('y')}")
                     print(
@@ -1333,7 +1370,20 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                         f"{sl.get('x')}|{sl.get('y')}",
                         flush=True,
                     )
-                    _safe_checkpoint(f"farm_manager:close_oasis:{lid}")
+
+        if close_toggles or planned_oasis_closes:
+            _safe_checkpoint("farm_manager:closes_done")
+
+        # 5b. Execute whole-list OPENS (mixed convergence uncapped; non-mixed capped at 2/pass).
+        non_mixed_toggles = 0
+        for mixed_rank, _act_rank, _neg_act, lid, action in open_toggles:
+            capped_open = mixed_rank != 0 and action == "open"
+            if capped_open and non_mixed_toggles >= MAX_WHOLE_LIST_TOGGLES_PER_PASS:
+                continue
+            _run_toggle(lid, action)
+            if capped_open:
+                non_mixed_toggles += 1
+            _safe_checkpoint(f"farm_manager:{action}:{lid}")
 
         # Attack floor: a low-attack unit is never left at 1.
         from travian.modules.troop_gateway import unit_attack_floor
@@ -1375,6 +1425,8 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             if upsize_done >= MAX_UPSIZES_PER_PASS:
                 break
             lid = str(sl.get("list_id"))
+            if lid in planned_farm_decisions and planned_farm_decisions[lid] != "open":
+                continue
             vid = village_of(lid)
             supply = troop_ledger.village_supply(vid) if vid else None
             if not supply or vid is None:
