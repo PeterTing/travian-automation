@@ -1592,10 +1592,12 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
     # reached, so the manager cannot wait there. Check-round tests call this
     # function without a job, and they keep the older sword rules.
     from travian import browser_scheduler as _mgr_bs
+    _ran_managers = False
     if (job == "check" or not job) and _mgr_bs.current_context() is not None:
         try:
             from travian.modules.farm_manager import run_managers
             run_managers(page, lists, slots, kinds, state)
+            _ran_managers = True
         except Exception as error:
             print(f"farm manager failed: {type(error).__name__}: {error}", flush=True)
 
@@ -1625,7 +1627,9 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         admission_changed = False
         try:
             from travian.modules import target_admission
-            admission_result = target_admission.enforce(page, lists, slots, kinds, state)
+            from travian.modules.farm_manager import role as _manager_role
+            with _manager_role("manager"):
+                admission_result = target_admission.enforce(page, lists, slots, kinds, state)
             by_list = {}
             for slot in slots:
                 by_list.setdefault(str(slot.get("list_id")), []).append(slot)
@@ -3861,7 +3865,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         state["trim_queue"] = {}
         trim_queue = []
         trimmed_count = 0
-        try:
+        if not _ran_managers:
+         try:
             from travian.config import SERVER as _TIER_SERVER
             from travian.modules import dead_farm_map as _df_map, farm_tier as _farm_tier
             _hauls, _lootable = _farm_tier.load_efficiency_intel(
@@ -3899,7 +3904,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     changed += int(_tstats.get("moved", 0)) + int(_tstats.get("rows_closed", 0)) + int(_tstats.get("rows_opened", 0))
                     _save_rules(state)
                 print(f"farm tier summary {_tstats}", flush=True)
-        except Exception as _tier_exc:
+         except Exception as _tier_exc:
             print(f"farm tier error: {type(_tier_exc).__name__}: {_tier_exc}", flush=True)
 
         if changed:
@@ -3929,10 +3934,14 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         disabled_lists = disabled_farm_list_ids(lists)
         run_clearing_job()
     elif job == "trim":
-        run_trim_job()
+        from travian.modules.farm_manager import role as _manager_role
+        with _manager_role("manager"):
+            run_trim_job()
     else:
         try:
-            apply_troop_ledger()
+            from travian.modules.farm_manager import role as _manager_role
+            with _manager_role("manager"):
+                apply_troop_ledger()
         except Exception as error:
             import traceback
             print(f"farm ledger failed: {type(error).__name__}: {error}", flush=True)

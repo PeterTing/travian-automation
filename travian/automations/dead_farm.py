@@ -1824,6 +1824,18 @@ def apply_tiered_sync_plan(
     if dry_run or page is None:
         return summary
 
+    from travian.modules.farm_manager import is_finder_role as _is_finder_role
+    if _is_finder_role():
+        _pending_lists = [l for l in (sync_plan.lists_to_create or []) if "pending" in str(l or "").lower()]
+        _pending_acts = [
+            a for a in (sync_plan.actions or [])
+            if getattr(a, "action", None) == "add"
+            and "pending" in str(getattr(a, "to_list", "") or "").lower()
+        ]
+        if not _pending_lists and not _pending_acts:
+            return summary
+        sync_plan = TieredSyncPlan(lists_to_create=_pending_lists, actions=_pending_acts)
+
     from travian.modules.farm_list import activate_slot, deactivate_slot, list_farm_lists, open_farm_lists
 
     existing_coords = global_existing_coords if global_existing_coords is not None else set()
@@ -4835,7 +4847,11 @@ def run_dead_farm_cycle(
     manual_opt_summary: dict[str, Any] = {"skipped": True}
     _bs_checkpoint('dead_farm:Try')
     try:
-        if bool(get_param(config, "dead_farm.optimize_manual_lists")) and page is not None:
+        from travian.modules.farm_manager import is_finder_role as _df_is_finder_mopt
+        if _df_is_finder_mopt():
+            manual_opt_summary = {"skipped": True, "reason": "delegated_to_farm_manager", "ingested_raids": 0}
+            print("dead_farm: manual_opt delegated to farm_manager", flush=True)
+        elif bool(get_param(config, "dead_farm.optimize_manual_lists")) and page is not None:
             from travian.modules.manual_farm_optimizer import (
                 apply_manual_optimization_plan,
                 build_manual_optimization_plan,
@@ -5458,7 +5474,8 @@ def run_dead_farm_cycle(
             if _direct_added or _direct_failed:
                 print(f"dead_farm: direct absent adds added={_direct_added} failed={_direct_failed}", flush=True)
 
-            _slw = (_waiting_rows.get((36, 78)) or [None])[0]
+            from travian.modules.farm_manager import is_finder_role as _df_is_finder_3678
+            _slw = None if _df_is_finder_3678() else (_waiting_rows.get((36, 78)) or [None])[0]
             from travian.modules.target_admission import write_decision
             _move_3678 = write_decision(page, 36, 78, operation="move") if _slw is not None else None
             if _move_3678 is not None and _move_3678.blocked:
@@ -5494,8 +5511,10 @@ def run_dead_farm_cycle(
     if page is not None and not effective_dry_run:
         from travian.modules.dead_farm_sync import TieredSyncPlan as _TieredSyncPlan
 
+        from travian.modules.farm_manager import is_finder_role as _df_is_finder_sync
+        _finder_only_pending = _df_is_finder_sync()
         deferred_transfer_deletes: dict[int, list] = {}
-        for vid, splan in sync_plans.items():
+        for vid, splan in ([] if _finder_only_pending else sync_plans.items()):
             deact_actions = []
             for a in splan.actions:
                 if a.action == "delete" and a.reason == "moved_or_duplicate_on_other_village":
@@ -5641,7 +5660,7 @@ def run_dead_farm_cycle(
         for _dv_res in ui_sync_results.values():
             for _ac in _dv_res.get("added_coords") or []:
                 _verified_added_coords.add((int(_ac[0]), int(_ac[1])))
-        for _tvid, _tdels in deferred_transfer_deletes.items():
+        for _tvid, _tdels in ([] if _finder_only_pending else deferred_transfer_deletes.items()):
             _safe_dels = [
                 a for a in _tdels
                 if (int(a.x), int(a.y)) in _verified_added_coords
@@ -5747,7 +5766,8 @@ def run_dead_farm_cycle(
                 for fl in after_lists
                 if fl.get("id") is not None and fl.get("village_id") is not None
             }
-            deduped = _dedupe_active_managed_slots(
+            from travian.modules.farm_manager import is_finder_role as _df_is_finder_post
+            deduped = 0 if _df_is_finder_post() else _dedupe_active_managed_slots(
                 page,
                 after.get("slots") or [],
                 after_lists,
@@ -5795,7 +5815,8 @@ def run_dead_farm_cycle(
                 }
                 locked_closed = []
                 waiting_lists = {pending_list_name.lower(), failed_list_name.lower()}
-                lock_candidates = [
+                from travian.modules.farm_manager import is_finder_role as _df_is_finder_lock
+                lock_candidates = [] if _df_is_finder_lock() else [
                     sl
                     for sl in (after.get("slots") or [])
                     if sl.get("x") is not None
@@ -5880,7 +5901,8 @@ def run_dead_farm_cycle(
     # Inactive auto-dead tier/probe rows whose latest report is green with loot, and whose
     # sync plan does not keep them off, must be switched on. The troop-update path can leave
     # them off (live auto-dead-1-10@02 XAGUSD -139|-61 stayed off after a completed sync).
-    if page is not None and not effective_dry_run:
+    from travian.modules.farm_manager import is_finder_role as _df_is_finder_reopen
+    if page is not None and not effective_dry_run and not _df_is_finder_reopen():
         try:
             from travian.modules.farm_list import activate_slot as _reopen_activate, open_farm_lists as _reopen_open
             _keep_off = set()
@@ -5947,7 +5969,8 @@ def run_dead_farm_cycle(
     # lists and legacy auto-dead-failed/pending without ever blocking player_pause, manual_opt, or oasis sends.
     clutter_cleanup_summary: dict[str, Any] = {"deleted": 0, "by_list": {}, "errors": []}
     _bs_checkpoint('dead_farm:If')
-    if page is not None and not effective_dry_run:
+    from travian.modules.farm_manager import is_finder_role as _df_is_finder_clutter
+    if page is not None and not effective_dry_run and not _df_is_finder_clutter():
         try:
             _cl_ctx = after if "after" in locals() and isinstance(after, dict) else load_live_dead_farm_context(page, config, db, server)
             clutter_cleanup_summary = cleanup_managed_inactive_clutter(
@@ -5971,7 +5994,8 @@ def run_dead_farm_cycle(
 
     _bs_checkpoint('dead_farm:4d2. Standby invariant every row on auto-dead-waiting  pendi')
     # 4d2. Standby invariant: every row on auto-dead-waiting / pending / failed must be inactive.
-    if page is not None and not effective_dry_run:
+    from travian.modules.farm_manager import is_finder_role as _df_is_finder_standby
+    if page is not None and not effective_dry_run and not _df_is_finder_standby():
         try:
             _sb_ctx = load_live_dead_farm_context(page, config, db, server)
             standby_summary = enforce_standby_lists_inactive(

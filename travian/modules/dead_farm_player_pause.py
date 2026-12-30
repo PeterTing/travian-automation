@@ -797,11 +797,12 @@ def find_active_locked_rows(
 
 def pause_rows(page, rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:
     from travian.modules.farm_list import deactivate_slot, open_farm_lists
+    from travian.modules.farm_manager import is_finder_role
     from travian.modules.manual_farm_optimizer import _scroll_slot_into_dom
 
     paused: list[dict[str, Any]] = []
     errors: list[str] = []
-    if not rows:
+    if not rows or is_finder_role():
         return paused, errors
     open_farm_lists(page, fresh=True)
     for r in rows:

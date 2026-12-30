@@ -47,6 +47,14 @@ def current_role() -> str:
     return getattr(_role_slot(), "farm_role", "") or getattr(_role_slot(), "role", "") or ""
 
 
+def is_enforced() -> bool:
+    return bool(_ENFORCE)
+
+
+def is_finder_role() -> bool:
+    return bool(_ENFORCE) and current_role() == "finder"
+
+
 @contextlib.contextmanager
 def role(name: str):
     slot = _role_slot()
@@ -957,16 +965,22 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                 continue
             lid, sid = sl.get("list_id"), sl.get("slot_id")
             if owner_is_natar(sl):
+                state.get("ownership", {}).pop(row_key(sl), None)
                 if not sl.get("active"):
-                    if flmod.activate_slot(page, int(lid), sid):
-                        sl["active"] = True
-                        state.get("ownership", {}).pop(row_key(sl), None)
-                        summary["opened"].append(f"natar {lid} {xy[0]}|{xy[1]}")
-                        print(f"farm manager reactivated Natar dead farm list={lid} {xy[0]}|{xy[1]}", flush=True)
-                    else:
-                        summary["errors"].append(f"natar_open:{lid}:{xy}")
-                else:
-                    state.get("ownership", {}).pop(row_key(sl), None)
+                    # Never reactivate a single row on a closed non-oasis list; Step 5
+                    # opens/closes whole non-oasis lists atomically so lists never stay mixed.
+                    _lid_s = str(lid)
+                    _is_oasis_l = kinds.get(_lid_s) == "oasis"
+                    _list_closed = _lid_s in (state.get("closed_lists") or {})
+                    _siblings = [r for r in (slots or []) if str(r.get("list_id")) == _lid_s and r is not sl]
+                    _has_inactive_sib = any(not r.get("active") for r in _siblings)
+                    if _is_oasis_l or (not _list_closed and not _has_inactive_sib):
+                        if flmod.activate_slot(page, int(lid), sid):
+                            sl["active"] = True
+                            summary["opened"].append(f"natar {lid} {xy[0]}|{xy[1]}")
+                            print(f"farm manager reactivated Natar dead farm list={lid} {xy[0]}|{xy[1]}", flush=True)
+                        else:
+                            summary["errors"].append(f"natar_open:{lid}:{xy}")
                 continue
             if _delete(page, int(lid), sid):
                 sl["manager_deleted"] = True
@@ -1365,10 +1379,12 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
 def _release_waiting(page, lists, slots, info, summary, move_fn, disabled_row) -> None:
     import sqlite3
     from travian.modules.dead_farm_map import DEFAULT_DB_PATH
+    from travian.modules.target_admission import load_policy
 
     waiting_lists = {
         str(fl.get("id")): fl for fl in lists or []
         if "waiting" in str(fl.get("name") or "").lower()
+        or "pending" in str(fl.get("name") or "").lower()
     }
     if not waiting_lists:
         return
@@ -1378,6 +1394,10 @@ def _release_waiting(page, lists, slots, info, summary, move_fn, disabled_row) -
     except Exception:
         return
     try:
+        policy = load_policy()
+    except Exception:
+        policy = None
+    try:
         for sl in list(slots or []):
             lid = str(sl.get("list_id"))
             if lid not in waiting_lists or disabled_row(sl):
@@ -1385,8 +1405,13 @@ def _release_waiting(page, lists, slots, info, summary, move_fn, disabled_row) -
             xy = _xy(sl)
             if xy is None:
                 continue
+            src_name = str((waiting_lists[lid] or {}).get("name") or "").lower()
+            is_pending = "pending" in src_name
             row = db.execute(
-                "SELECT wall_level, residence_level, palace_level FROM dead_farm_targets WHERE x=? AND y=?",
+                "SELECT village_id, wall_level, residence_level, palace_level, "
+                "last_scout_wood, last_scout_clay, last_scout_iron, last_scout_crop, "
+                "cranny_capacity, state, fail_reason "
+                "FROM dead_farm_targets WHERE x=? AND y=?",
                 xy,
             ).fetchone()
             if row is None:
@@ -1398,6 +1423,23 @@ def _release_waiting(page, lists, slots, info, summary, move_fn, disabled_row) -
                 continue
             if int(res or 0) != 0 or int(pal or 0) != 0:
                 continue
+            if is_pending:
+                max_res = max(
+                    int(row["last_scout_wood"] or 0),
+                    int(row["last_scout_clay"] or 0),
+                    int(row["last_scout_iron"] or 0),
+                    int(row["last_scout_crop"] or 0),
+                )
+                cranny = int(row["cranny_capacity"] or 0)
+                if max_res <= cranny:
+                    continue
+                if policy is not None:
+                    try:
+                        dec = policy.decide(xy[0], xy[1], row["village_id"], operation="move")
+                        if dec.blocked and dec.reason != "natars_excluded":
+                            continue
+                    except Exception:
+                        pass
             vid = (waiting_lists[lid] or {}).get("village_id")
             dest = None
             for fl in lists or []:
