@@ -6,6 +6,7 @@ so no real scouts or farm-list edits happen in-game until explicitly enabled.
 
 from __future__ import annotations
 
+import math
 import time
 from datetime import datetime, timezone
 from pathlib import Path
