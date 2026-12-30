@@ -1579,3 +1579,60 @@ def unadmitted_scouted_lootable_targets(
             "lootable": loot,
         })
     return violations
+
+
+def fitting_closed_non_oasis_lists(
+    farm_lists: list,
+    slots: list,
+    home_by_vid: dict[int, dict[str, int]],
+    *,
+    kinds: dict | None = None,
+) -> list[dict]:
+    """Patrol invariant: no closed non-oasis raidable list should stay closed when spare home troops cover it."""
+    from travian.modules.farm_rules import disabled_farm_list_ids, is_holding_list_name, is_oasis_list
+
+    disabled = {str(x) for x in disabled_farm_list_ids(farm_lists or [])}
+    rows_by_lid: dict[str, list[dict]] = {}
+    for sl in slots or []:
+        if sl.get("list_id") is not None:
+            rows_by_lid.setdefault(str(sl["list_id"]), []).append(sl)
+
+    used_by_vid: dict[int, dict[str, int]] = {}
+    closed_candidates: list[tuple[int, dict, dict[str, int]]] = []
+    for fl in farm_lists or []:
+        lid = str(fl.get("id"))
+        vid = fl.get("village_id")
+        if lid in disabled or vid is None or is_holding_list_name(fl.get("name")):
+            continue
+        rs = rows_by_lid.get(lid) or []
+        if not rs:
+            continue
+        is_oa = (kinds[lid] == "oasis") if (kinds and lid in kinds) else is_oasis_list(fl, rs)
+        dem: dict[str, int] = {}
+        act = 0
+        for s in rs:
+            if s.get("active"):
+                act += 1
+            for u, n in (s.get("troops") or {}).items():
+                if int(n or 0) > 0:
+                    dem[u] = dem.get(u, 0) + int(n)
+                    if s.get("active"):
+                        u_map = used_by_vid.setdefault(int(vid), {})
+                        u_map[u] = u_map.get(u, 0) + int(n)
+        if (not is_oa) and act == 0 and dem:
+            closed_candidates.append((int(vid), fl, dem))
+
+    violations: list[dict] = []
+    for vid, fl, dem in closed_candidates:
+        home = home_by_vid.get(vid) or {}
+        used = used_by_vid.get(vid) or {}
+        spare = {u: max(0, int(home.get(u, 0)) - int(used.get(u, 0))) for u in dem}
+        if all(spare.get(u, 0) >= n for u, n in dem.items()):
+            violations.append({
+                "list_id": str(fl.get("id")),
+                "list_name": str(fl.get("name") or fl.get("id")),
+                "village_id": vid,
+                "round_demand": dem,
+                "spare_home": spare,
+            })
+    return violations

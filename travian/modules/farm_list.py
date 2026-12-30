@@ -2374,7 +2374,10 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 follow_left_page = False
             if not slot.get("active"):
                 lane.yield_to_send()
-                if not activate_slot(page, int(slot["list_id"]), slot["slot_id"]):
+                from travian.modules.farm_manager import role as _manager_role
+                with _manager_role("manager"):
+                    _react_ok = activate_slot(page, int(slot["list_id"]), slot["slot_id"])
+                if not _react_ok:
                     print(f"farm follow reactivate failed {farm_list.get('name')} {slot['x']}|{slot['y']}", flush=True)
                     continue
                 slot["active"] = True
@@ -2740,12 +2743,15 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     if item.get("active") or k not in direct_reopen_keys:
                         continue
                     lane.yield_to_send()
-                    ok_open = activate_slot(page, int(item["list_id"]), item["slot_id"])
+                    from travian.modules.farm_manager import role as _manager_role
+                    with _manager_role("manager"):
+                        ok_open = activate_slot(page, int(item["list_id"]), item["slot_id"])
                     if not ok_open:
                         try:
                             from travian.modules.farm_list_ui import scroll_slot_into_dom
                             scroll_slot_into_dom(page, int(item["list_id"]), item["slot_id"])
-                            ok_open = activate_slot(page, int(item["list_id"]), item["slot_id"])
+                            with _manager_role("manager"):
+                                ok_open = activate_slot(page, int(item["list_id"]), item["slot_id"])
                         except Exception:
                             ok_open = False
                     if not ok_open:
@@ -3459,7 +3465,10 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                 continue
             if not slot.get("active"):
                 lane.yield_to_send()
-                if not activate_slot(page, int(slot["list_id"]), slot["slot_id"]):
+                from travian.modules.farm_manager import role as _manager_role
+                with _manager_role("manager"):
+                    _open_ok = activate_slot(page, int(slot["list_id"]), slot["slot_id"])
+                if not _open_ok:
                     alerts.every("close_failed", key, f"清兵後打不開：{_describe(farm_list, slot)}")
                     continue
                 slot["active"] = True

@@ -851,6 +851,49 @@ def verify_invariants(
         "violations": clear_queue_stalled[:20],
     }
 
+    # 20. No closed non-oasis raidable list should remain closed when spare home troops easily cover its 1-round demand.
+    fitting_closed = []
+    used_by_vid: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    closed_non_oasis = []
+    for fl in fls:
+        vid = (fl.get("ownerVillage") or {}).get("id")
+        if vid is None or _is_disabled_village(vid) or _is_holding_list(fl):
+            continue
+        slots_l = fl.get("slots") or []
+        if not slots_l:
+            continue
+        is_oa = _is_oasis_list(fl)
+        dem: dict[str, int] = {}
+        act = 0
+        for s in slots_l:
+            if s.get("isActive"):
+                act += 1
+            for u, n in (s.get("troop") or {}).items():
+                nv = int(n or 0)
+                if nv > 0:
+                    dem[u] = dem.get(u, 0) + nv
+                    if s.get("isActive"):
+                        used_by_vid[int(vid)][u] += nv
+        if (not is_oa) and act == 0 and dem:
+            closed_non_oasis.append((int(vid), fl, dem))
+    for vid, fl, dem in closed_non_oasis:
+        home_here = home_by_vid.get(vid) or {}
+        used_here = used_by_vid.get(vid) or {}
+        spare = {u: max(0, int(home_here.get(u, 0)) - int(used_here.get(u, 0))) for u in dem}
+        if home_here and all(spare.get(u, 0) >= n for u, n in dem.items()):
+            fitting_closed.append({
+                "list_id": fl.get("id"),
+                "name": fl.get("name"),
+                "village_id": vid,
+                "round_demand": dem,
+                "spare_home": spare,
+            })
+    results["20_fitting_closed_lists"] = {
+        "passed": len(fitting_closed) == 0,
+        "count": len(fitting_closed),
+        "violations": fitting_closed[:20],
+    }
+
     db.close()
 
     passed_count = sum(1 for v in results.values() if v["passed"])

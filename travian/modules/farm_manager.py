@@ -1316,9 +1316,12 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             )
             affordable_cap = {}
             total_u = troop_ledger.clean(supply.get("total") or {})
+            home_now_u = troop_ledger.clean(supply.get("home") or {})
             for u, n in cur.items():
                 add_hm = max(0, int(rem_hm.get(u, 0)))
                 cap_u = min(int(total_u.get(u, 0)), int(n) + add_hm)
+                if home_now_u:
+                    cap_u = min(cap_u, int(home_now_u.get(u, 0)))
                 affordable_cap[u] = cap_u
             new = upsized_troops(cur, affordable_cap, tribe)
             if not new:

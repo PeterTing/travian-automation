@@ -223,6 +223,11 @@ class TestPatrolInvariants(unittest.TestCase):
         unadm = patrol.unadmitted_scouted_lootable_targets(lists, slots, targets, [(0, 0)])
         self.assertEqual([v["xy"] for v in unadm], ["-58|78"])
 
+        fc_lists = [{"id": 2279, "name": "auto-dead-probe", "village_id": 7739}]
+        fc_slots = [{"list_id": "2279", "x": 82, "y": -67, "active": False, "troops": {"t4": 34, "t6": 1}}]
+        fc = patrol.fitting_closed_non_oasis_lists(fc_lists, fc_slots, {7739: {"t4": 82, "t6": 22}}, kinds={"2279": "farm"})
+        self.assertEqual([v["list_id"] for v in fc], ["2279"])
+
 
 class TestAdmitPolicyCallSignature(unittest.TestCase):
     def test_policy_decide_accepts_admission_call_and_blocks_conquered_solomon(self):
