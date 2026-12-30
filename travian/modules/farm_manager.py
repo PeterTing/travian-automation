@@ -302,6 +302,61 @@ def close_active_holding_rows(page) -> int:
                     f"name={fl.get('name')} on_resume=1",
                     flush=True,
                 )
+        # Active red/yellow oasis rows that appeared after the manager pass.
+        from travian.modules.farm_rules import is_oasis_list, outbound_clearing_wave, row_key, slot_color
+        from travian.store import load as _load
+        try:
+            state = (((_load() or {}).get("automations") or {}).get("farm_list") or {}).get("rules") or {}
+        except Exception:
+            state = {}
+        by_list = {}
+        for sl in slots or []:
+            by_list.setdefault(str(sl.get("list_id")), []).append(sl)
+        for sl in slots or []:
+            if not sl.get("active"):
+                continue
+            lid = str(sl.get("list_id"))
+            fl = info.get(lid) or {}
+            if not is_oasis_list(fl, by_list.get(lid)):
+                continue
+            if slot_color(sl) not in ("red", "yellow"):
+                continue
+            key = row_key(sl)
+            wave = outbound_clearing_wave(state, key, time.time())
+            if wave and time.time() < float(wave.get("lands_at") or 0):
+                print(
+                    f"farm manager kept oasis sword open list={lid} {sl.get('x')}|{sl.get('y')} "
+                    f"clearing_in_flight on_resume=1",
+                    flush=True,
+                )
+                continue
+            if sl.get("slot_id") is None:
+                continue
+            if flmod.deactivate_slot(page, int(lid), sl.get("slot_id")):
+                sl["active"] = False
+                closed += 1
+                def _queue(data, key=key, lid=lid):
+                    rules = data.setdefault("automations", {}).setdefault("farm_list", {}).setdefault("rules", {})
+                    queue = rules.setdefault("clear_queue", {})
+                    oldq = queue.get(key) if isinstance(queue.get(key), dict) else {}
+                    queue[key] = {
+                        "list_id": lid,
+                        "queued_at": float(oldq.get("queued_at") or time.time()),
+                        "attempted_at": float(oldq.get("attempted_at") or 0),
+                        "planned": bool(oldq.get("planned")),
+                        "was_active": True,
+                    }
+                    rules.setdefault("closed", {})[key] = {"reason": "sword", "at": time.time()}
+                try:
+                    from travian.store import update as _update
+                    _update(_queue)
+                except Exception as exc:
+                    print(f"farm manager queue clear failed {key}: {type(exc).__name__}", flush=True)
+                print(
+                    f"farm manager closed oasis sword list={lid} {sl.get('x')}|{sl.get('y')} "
+                    f"color={slot_color(sl)} queued_clear=1 on_resume=1",
+                    flush=True,
+                )
     return closed
 
 
