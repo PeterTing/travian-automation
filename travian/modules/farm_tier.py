@@ -659,7 +659,8 @@ def apply_tier_plans(
                 created_any = True
                 print(f"farm tier created list={LOW_EFFICIENCY_LIST_NAME} village={vid}", flush=True)
     if created_any:
-        refreshed_lists, _ = list_farm_lists(page)
+        _ref = list_farm_lists(page)
+        refreshed_lists = _ref[0] if isinstance(_ref, tuple) else _ref
         for fl in refreshed_lists or []:
             if fl.get("id") is not None and fl.get("village_id") is not None and is_low_efficiency_list_name(fl.get("name")):
                 low_lid_by_vid[int(fl["village_id"])] = int(fl["id"])
