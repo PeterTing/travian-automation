@@ -1299,7 +1299,25 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             if capped_open and non_mixed_toggles >= MAX_WHOLE_LIST_TOGGLES_PER_PASS:
                 continue
             rows_l = rows_by_list.get(lid) or []
-            _apply_whole_list_state(page, str(lid), rows_l, action, summary, flmod, state=state)
+            _before_err = len(summary.get("errors") or [])
+            _mem_active = sum(1 for r in rows_l if r.get("active"))
+            # Farm-list rows of another village are not in the DOM until that village is open.
+            try:
+                _vid = next((r.get("village_id") for r in rows_l if r.get("village_id")), None)
+                if page is not None and _vid and hasattr(flmod, "_farm_list_wrapper"):
+                    if flmod._farm_list_wrapper(page, int(lid)).count() == 0 and hasattr(flmod, "open_village_lists"):
+                        flmod.open_village_lists(page, int(_vid))
+                        print(f"farm manager switched village={_vid} for list={lid}", flush=True)
+            except Exception as exc:
+                print(f"farm manager village switch failed list={lid} {type(exc).__name__}", flush=True)
+            _ok = _apply_whole_list_state(page, str(lid), rows_l, action, summary, flmod, state=state)
+            _after_active = sum(1 for r in rows_l if r.get("active"))
+            print(
+                f"farm manager toggle list={lid} action={action} ok={_ok} "
+                f"mem_active_before={_mem_active}/{len(rows_l)} after={_after_active}/{len(rows_l)} "
+                f"new_errors={(summary.get('errors') or [])[_before_err:]}",
+                flush=True,
+            )
             if capped_open:
                 non_mixed_toggles += 1
             _safe_checkpoint(f"farm_manager:{action}:{lid}")
