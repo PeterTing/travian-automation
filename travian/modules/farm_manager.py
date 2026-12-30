@@ -517,13 +517,18 @@ def _apply_whole_list_state(
         except Exception:
             pass
 
+    # Bypass per-row @_scheduled_ui_operation checkpointing inside a single whole-list
+    # convergence so one list is never paused half-open / half-closed.
+    _act_fn = getattr(flmod.activate_slot, "__wrapped__", flmod.activate_slot)
+    _deact_fn = getattr(flmod.deactivate_slot, "__wrapped__", flmod.deactivate_slot)
+
     def _toggle_row(sl: dict) -> bool:
         sid = sl.get("slot_id")
         if sid is None:
             return False
         if want_active:
-            return bool(flmod.activate_slot(page, int(lid), sid))
-        return bool(flmod.deactivate_slot(page, int(lid), sid))
+            return bool(_act_fn(page, int(lid), sid))
+        return bool(_deact_fn(page, int(lid), sid))
 
     for sl in rows:
         if bool(sl.get("active")) == want_active:
