@@ -249,6 +249,140 @@ def row_efficiency(
     return expected_loot / (float(troop_count) * round_trip_h)
 
 
+def load_oasis_efficiency_intel(
+    oasis_db_path: Path | str | None,
+    server: str,
+    *,
+    now: float | None = None,
+    lookback_seconds: float = 7 * 86400,
+) -> tuple[dict[tuple[int, int], float], dict[tuple[int, int], dict]]:
+    """Load recent oasis kill-reward averages and cached oasis metadata keyed by (x, y)."""
+    kill_rewards: dict[tuple[int, int], float] = {}
+    cache_meta: dict[tuple[int, int], dict] = {}
+    if oasis_db_path is None:
+        return kill_rewards, cache_meta
+    path = Path(oasis_db_path)
+    if not path.exists():
+        return kill_rewards, cache_meta
+    now = time.time() if now is None else float(now)
+    since = now - float(lookback_seconds)
+    conn = None
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+        conn.row_factory = sqlite3.Row
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "oasis_cache" in tables:
+            for r in conn.execute(
+                "SELECT x, y, data_json FROM oasis_cache WHERE server=?",
+                (server,),
+            ):
+                try:
+                    data = json.loads(r["data_json"]) if r["data_json"] else {}
+                    if isinstance(data, dict):
+                        cache_meta[(int(r["x"]), int(r["y"]))] = data
+                except Exception:
+                    pass
+        if "oasis_kill_history" in tables:
+            sums: dict[tuple[int, int], list[float]] = {}
+            for r in conn.execute(
+                """SELECT x, y, reward_total FROM oasis_kill_history
+                   WHERE server=? AND raided_at>=?
+                   ORDER BY id DESC LIMIT 10000""",
+                (server, since),
+            ):
+                xy = (int(r["x"]), int(r["y"]))
+                bucket = sums.setdefault(xy, [])
+                if len(bucket) < 12:
+                    bucket.append(float(r["reward_total"] or 0.0))
+            for xy, vals in sums.items():
+                if vals:
+                    kill_rewards[xy] = sum(vals) / len(vals)
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            conn.close()
+    return kill_rewards, cache_meta
+
+
+def oasis_row_efficiency(
+    slot: dict,
+    *,
+    tribe: int | None = None,
+    oasis_kill_rewards: dict[tuple[int, int], float] | None = None,
+    oasis_cache_meta: dict[tuple[int, int], dict] | None = None,
+    world_speed: float = 1.0,
+    art_factor: float = 1.0,
+    ts_level: int = 0,
+) -> float:
+    """Expected warehouse resources gained from killing animals per troop per round-trip hour.
+
+    Uses the exact same unit (resources / troop / round-trip hour) as row_efficiency(),
+    so oasis rows and dead-farm lists can be ranked on one unified efficiency scale.
+    """
+    from travian.modules.dead_farm_combat import get_unit_stats
+    from travian.modules.farm_rules import one_way_seconds
+    from travian.modules.oasis_combat import expected_oasis_kill_reward
+    from travian.modules.troop_ledger import distance_of
+
+    troops = _clean_troops(slot.get("troops") if slot.get("troops") is not None else slot.get("troop"))
+    troop_count = max(1, sum(troops.values()))
+    dist = float(distance_of(slot))
+    if not math.isfinite(dist) or dist <= 0:
+        dist = 1.0
+
+    speeds: list[float] = []
+    for u in troops:
+        stats = None
+        if tribe:
+            try:
+                stats = get_unit_stats(int(tribe), str(u))
+            except Exception:
+                stats = None
+        spd = float((stats or {}).get("speed") or 7.0)
+        if spd > 0:
+            speeds.append(spd)
+    slowest = min(speeds) if speeds else 7.0
+
+    try:
+        one_way_s = float(one_way_seconds(dist, slowest, world_speed, art_factor, ts_level) or 0.0)
+    except Exception:
+        one_way_s = 0.0
+    if one_way_s <= 0:
+        one_way_s = (dist / max(1.0, slowest * max(0.5, float(world_speed)))) * 3600.0
+    round_trip_h = max(0.05, (2.0 * one_way_s) / 3600.0)
+
+    xy = None
+    if slot.get("x") is not None and slot.get("y") is not None:
+        try:
+            xy = (int(slot["x"]), int(slot["y"]))
+        except (TypeError, ValueError):
+            xy = None
+
+    avg_reward = oasis_kill_rewards.get(xy) if (xy is not None and oasis_kill_rewards) else None
+    meta = (oasis_cache_meta.get(xy) or {}) if (xy is not None and oasis_cache_meta) else {}
+    expected_res = expected_oasis_kill_reward(
+        oasis_type=meta.get("oasis_type"),
+        cached_animals=meta.get("animals"),
+        avg_reward=avg_reward,
+    )
+    return expected_res / (float(troop_count) * round_trip_h)
+
+
+def list_efficiency(rows: list[dict], eff_fn: Callable[[dict], float]) -> float:
+    """Troop-weighted average efficiency of a farm list's rows."""
+    if not rows:
+        return 0.0
+    num = 0.0
+    den = 0
+    for r in rows:
+        tr = _clean_troops(r.get("troops") if r.get("troops") is not None else r.get("troop"))
+        w = max(1, sum(tr.values()))
+        num += float(eff_fn(r) or 0.0) * w
+        den += w
+    return num / max(1, den)
+
+
 def _fits_budget(cum: dict[str, int], add: dict[str, int], budget: dict[str, int], factor: float = 1.0) -> bool:
     for u, n in add.items():
         if int(n) <= 0:

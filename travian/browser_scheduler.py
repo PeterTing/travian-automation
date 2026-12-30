@@ -17,7 +17,7 @@ DEFAULT_PATH = ROOT / "data" / "browser_scheduler.sqlite3"
 CHUNK_SECONDS = {"farm_list": 120.0, "dead_farm": 180.0, "report_collector": 60.0,
                  "oasis_clear": 120.0, "farm_trim": 90.0}
 # These jobs share the farm planning state, so only one may hold it, including while suspended.
-FARM_STATE_JOBS = ("farm_list", "oasis_clear", "farm_trim")
+FARM_STATE_JOBS = ("farm_list", "farm_trim")
 TZ = ZoneInfo("Asia/Taipei")
 
 
@@ -117,9 +117,10 @@ class PersistentFairQueue:
                 current = c.execute("SELECT group_name FROM browser_tasks WHERE id=?", (exclude_id,)).fetchone()
                 if current is not None and current["group_name"] in FARM_STATE_JOBS:
                     # Other farm-state jobs cannot run while this one holds the farm state.
+                    ph = ",".join("?" for _ in FARM_STATE_JOBS)
                     row = c.execute(
-                        """SELECT 1 FROM browser_tasks WHERE status='queued' AND id<>?
-                           AND group_name NOT IN (?,?,?) LIMIT 1""",
+                        f"""SELECT 1 FROM browser_tasks WHERE status='queued' AND id<>?
+                           AND group_name NOT IN ({ph}) LIMIT 1""",
                         (exclude_id, *FARM_STATE_JOBS),
                     ).fetchone()
                 else:
@@ -142,8 +143,9 @@ class PersistentFairQueue:
                            ORDER BY COALESCE(s.served, 0) ASC, t.id ASC"""
                     ).fetchall()
                     active_owners = set()
+                    ph = ",".join("?" for _ in FARM_STATE_JOBS)
                     for t in c.execute(
-                        "SELECT id,group_name,status,checkpoint_json FROM browser_tasks WHERE group_name IN (?,?,?)",
+                        f"SELECT id,group_name,status,checkpoint_json FROM browser_tasks WHERE group_name IN ({ph})",
                         FARM_STATE_JOBS,
                     ):
                         if t["status"] == "running" or (json.loads(t["checkpoint_json"] or "{}")).get("_suspended"):

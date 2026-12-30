@@ -58,6 +58,78 @@ ANIMAL_ALIASES: dict[str, str] = {
 }
 ANIMAL_ORDER: tuple[str, ...] = tuple(ANIMALS.keys())
 
+# Warehouse resource reward per animal killed, PER RESOURCE (all 4 resources receive
+# this amount, so total warehouse resources gained per animal = 4 * value).
+# Confirmed by Peter 2026-12-30 (bat=40 provisional).
+ANIMAL_KILL_RESOURCE_PER_TYPE: dict[str, int] = {
+    "rat": 40,
+    "spider": 40,
+    "snake": 40,
+    "bat": 40,
+    "boar": 80,
+    "wolf": 80,
+    "bear": 120,
+    "croc": 120,
+    "tiger": 120,
+    "elephant": 120,
+}
+
+# Typical animal pools per oasis type for fallback reward estimation when no recent
+# kill history has been recorded yet.
+OASIS_TYPE_ANIMAL_POOL: dict[str, tuple[str, ...]] = {
+    "wood": ("rat", "boar", "wolf", "bear"),
+    "wood_crop": ("rat", "boar", "wolf", "bear"),
+    "clay": ("rat", "spider", "boar", "wolf"),
+    "clay_crop": ("rat", "spider", "boar", "wolf", "bear"),
+    "iron": ("rat", "spider", "bat", "boar", "wolf"),
+    "iron_crop": ("rat", "spider", "bat", "boar", "wolf", "bear"),
+    "crop": ("rat", "spider", "snake", "croc", "tiger", "elephant"),
+    "crop50": ("rat", "spider", "snake", "croc", "tiger", "elephant"),
+}
+
+
+def animal_kill_reward(animals: dict | None) -> int:
+    """Total warehouse resources (all 4 resources combined) gained from killing animals."""
+    norm = normalize_animals(animals)
+    total = 0
+    for name, count in norm.items():
+        per_res = ANIMAL_KILL_RESOURCE_PER_TYPE.get(name, 40)
+        total += int(count) * 4 * int(per_res)
+    return total
+
+
+def expected_oasis_kill_reward(
+    *,
+    oasis_type: str | None = None,
+    recent_kills: list[dict] | None = None,
+    cached_animals: dict | None = None,
+    avg_reward: float | None = None,
+) -> float:
+    """Expected warehouse resources gained per oasis raid cycle (~11 min).
+
+    Prefers measured average from recent animal kills; otherwise estimates from
+    cached animals or the oasis type's animal pool (~0.35 animals/cycle average).
+    """
+    if avg_reward is not None and float(avg_reward) > 0:
+        return float(avg_reward)
+    if recent_kills:
+        vals = [float(animal_kill_reward(k)) for k in recent_kills if isinstance(k, dict)]
+        if vals:
+            return sum(vals) / len(vals)
+    norm = normalize_animals(cached_animals)
+    if norm:
+        total_animals = sum(norm.values())
+        mean_per_animal = float(animal_kill_reward(norm)) / max(1, total_animals)
+        # On a steady 11-min farm cycle an oasis spawns ~0.35 animals/cycle on average.
+        return mean_per_animal * 0.35
+    key = str(oasis_type or "").strip().lower()
+    pool = OASIS_TYPE_ANIMAL_POOL.get(key)
+    if pool:
+        mean_per_animal = sum(4.0 * ANIMAL_KILL_RESOURCE_PER_TYPE[a] for a in pool) / len(pool)
+        return mean_per_animal * 0.35
+    return 160.0 * 0.35  # 1 small animal (40*4) * 0.35/cycle
+
+
 # Combat stats (attack, upkeep, category) for tribe units t1..t6 (from travian-tools troops.json).
 UNIT_STATS: dict[int, dict[str, dict]] = {
     1: {  # Romans

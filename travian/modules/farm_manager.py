@@ -231,6 +231,191 @@ def plan_lists_by_troops(
     return decision
 
 
+MAX_UPSIZES_PER_PASS = 16
+MAX_ADMITS_PER_PASS = 15
+
+
+def _safe_checkpoint(label: str) -> None:
+    try:
+        from travian import browser_scheduler
+        browser_scheduler.checkpoint(label)
+    except Exception:
+        pass
+
+
+def row_waves_in_flight(
+    slot: dict,
+    tribe: int | None = None,
+    *,
+    gap_seconds: float = 600.0,
+    world_speed: float = 1.0,
+    art_factor: float = 1.0,
+    ts_level: int = 0,
+) -> int:
+    """How many waves of this row are simultaneously in flight at steady state."""
+    import math
+    from travian.modules.dead_farm_combat import get_unit_stats
+    from travian.modules.farm_rules import one_way_seconds
+    from travian.modules.troop_ledger import distance_of
+
+    troops = _troops(slot)
+    dist = float(distance_of(slot))
+    if not math.isfinite(dist) or dist <= 0:
+        return 1
+    speeds = []
+    for u in troops:
+        st = None
+        if tribe:
+            try:
+                st = get_unit_stats(int(tribe), str(u))
+            except Exception:
+                st = None
+        spd = float((st or {}).get("speed") or 7.0)
+        if spd > 0:
+            speeds.append(spd)
+    slowest = min(speeds) if speeds else 7.0
+    try:
+        one_way_s = float(one_way_seconds(dist, slowest, world_speed, art_factor, ts_level) or 0.0)
+    except Exception:
+        one_way_s = 0.0
+    if one_way_s <= 0:
+        one_way_s = (dist / max(1.0, slowest * max(0.5, float(world_speed)))) * 3600.0
+    round_trip_s = 2.0 * one_way_s
+    return max(1, int(math.ceil(round_trip_s / max(60.0, float(gap_seconds)))))
+
+
+def row_steady_demand(
+    slot: dict,
+    tribe: int | None = None,
+    *,
+    gap_seconds: float = 600.0,
+    world_speed: float = 1.0,
+    art_factor: float = 1.0,
+    ts_level: int = 0,
+) -> dict[str, int]:
+    """Steady-state troop demand for one row: per-round troops * waves simultaneously in flight."""
+    troops = _troops(slot)
+    if not troops:
+        return {}
+    waves = row_waves_in_flight(
+        slot,
+        tribe,
+        gap_seconds=gap_seconds,
+        world_speed=world_speed,
+        art_factor=art_factor,
+        ts_level=ts_level,
+    )
+    return {u: int(n) * waves for u, n in troops.items()}
+
+
+def plan_unified_village_budget(
+    farm_lists_rows: dict[str, list[dict]],
+    active_oasis_rows: list[dict],
+    *,
+    eff_by_list: dict[str, float],
+    eff_by_oasis: dict[str, float],
+    steady_demand_fn,
+    total_budget: dict[str, int],
+    next_round_budget: dict[str, int] | None = None,
+    low_list_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Rank non-oasis farm lists and active oasis rows on ONE unified efficiency scale.
+
+    - High-efficiency dead-farm lists rank ahead of lower-efficiency oasis rows.
+    - Troop shortages close from the lowest-efficiency end, which can be oasis rows
+      or whole non-oasis farm lists (never mixing active/inactive rows in a non-oasis list).
+    - Every kept active oasis row and open farm list fits BOTH steady-state owned troops
+      (accounting for waves in flight) AND next_round_budget (home + returning before
+      next Start all) when provided, so Start all sends every active oasis row with
+      near-zero refusals.
+    """
+    from travian.modules.farm_rules import row_key
+    low_ids = set(low_list_ids or set())
+    items: list[dict[str, Any]] = []
+
+    for lid, rows in (farm_lists_rows or {}).items():
+        if not rows:
+            continue
+        steady_cost: dict[str, int] = {}
+        round_cost: dict[str, int] = {}
+        for r in rows:
+            for u, n in (steady_demand_fn(r) or {}).items():
+                steady_cost[u] = steady_cost.get(u, 0) + int(n or 0)
+            for u, n in _troops(r).items():
+                round_cost[u] = round_cost.get(u, 0) + int(n or 0)
+        items.append({
+            "kind": "farm_list",
+            "id": str(lid),
+            "eff": float(eff_by_list.get(str(lid), 0.0)),
+            "is_low": 1 if str(lid) in low_ids else 0,
+            "dist": 0.0,
+            "steady": steady_cost,
+            "round": round_cost,
+        })
+
+    for sl in active_oasis_rows or []:
+        k = row_key(sl)
+        items.append({
+            "kind": "oasis_row",
+            "id": k,
+            "slot": sl,
+            "eff": float(eff_by_oasis.get(k, 0.0)),
+            "is_low": 0,
+            "dist": float(sl.get("distance") or 0.0),
+            "steady": dict(steady_demand_fn(sl) or {}),
+            "round": _troops(sl),
+        })
+
+    items.sort(key=lambda it: (-it["eff"], it["is_low"], it["dist"], it["id"]))
+
+    rem_steady = {u: int(n or 0) for u, n in (total_budget or {}).items()}
+    rem_round = None if next_round_budget is None else {u: int(n or 0) for u, n in next_round_budget.items()}
+
+    farm_decisions: dict[str, str] = {}
+    oasis_keep: list[dict] = []
+    oasis_close: list[dict] = []
+    blocked_farm_units: set[str] = set()
+
+    for it in items:
+        steady_need = it["steady"]
+        round_need = it["round"]
+        fits_steady = all(rem_steady.get(u, 0) >= n for u, n in steady_need.items())
+        fits_round = True if rem_round is None else all(rem_round.get(u, 0) >= n for u, n in round_need.items())
+        if it["kind"] == "farm_list":
+            unit_blocked = any(u in blocked_farm_units for u in steady_need)
+            if (not unit_blocked) and fits_steady and fits_round:
+                farm_decisions[it["id"]] = "open"
+                for u, n in steady_need.items():
+                    rem_steady[u] = rem_steady.get(u, 0) - n
+                if rem_round is not None:
+                    for u, n in round_need.items():
+                        rem_round[u] = rem_round.get(u, 0) - n
+            else:
+                farm_decisions[it["id"]] = "close"
+                for u, n in steady_need.items():
+                    if rem_steady.get(u, 0) < n or (rem_round is not None and rem_round.get(u, 0) < round_need.get(u, 0)):
+                        blocked_farm_units.add(u)
+        else:
+            if fits_steady and fits_round:
+                oasis_keep.append(it["slot"])
+                for u, n in steady_need.items():
+                    rem_steady[u] = rem_steady.get(u, 0) - n
+                if rem_round is not None:
+                    for u, n in round_need.items():
+                        rem_round[u] = rem_round.get(u, 0) - n
+            else:
+                oasis_close.append(it["slot"])
+
+    return {
+        "farm_decisions": farm_decisions,
+        "oasis_keep": oasis_keep,
+        "oasis_close": oasis_close,
+        "remaining_steady": rem_steady,
+        "remaining_round": rem_round,
+        "ranked_items": [(it["kind"], it["id"], round(it["eff"], 2)) for it in items],
+    }
+
+
 def choose_duplicate_keep(rows: list[dict], efficiency) -> dict:
     """Keep the duplicate with the highest efficiency."""
     return max(rows, key=lambda r: (float(efficiency(r) or 0), 1 if r.get("active") else 0))
@@ -696,6 +881,9 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
         # 4. Waiting rows whose wall and residence/palace are gone leave waiting.
         _release_waiting(page, lists, slots, info, summary, move_slot_via_edit, disabled_row)
 
+        # 4b. Admit scouted_ready dead-farm targets into their nearest enabled raider village.
+        _admit_scouted_ready(page, lists, slots, info, kinds, summary, move_slot_via_edit, disabled_row)
+
         # 5. Low-efficiency rows move with the Edit dropdown, then whole lists are
         # opened or closed from the owned-troop budget. No per-row shortage closes.
         try:
@@ -759,10 +947,17 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
         rows_by_list = {}
         for sl in slots or []:
             rows_by_list.setdefault(str(sl.get("list_id")), []).append(sl)
-        by_village = {}
+        by_village: dict[int, list[str]] = {}
+        oasis_by_village: dict[int, list[dict]] = {}
         for lid, fl in info.items():
             vid = village_of(lid)
             if vid is None or vid in DISABLED_VILLAGES or lid in disabled:
+                continue
+            if kinds.get(lid) == "oasis":
+                for sl in rows_by_list.get(lid) or []:
+                    if sl.get("active"):
+                        oasis_by_village.setdefault(vid, []).append(sl)
+                by_village.setdefault(vid, [])
                 continue
             if kinds.get(lid) != "farm":
                 continue
@@ -770,31 +965,137 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                 continue
             by_village.setdefault(vid, []).append(lid)
 
+        # Load oasis kill-reward / cache intel for unified efficiency ranking.
+        oasis_kill_rewards, oasis_cache_meta = {}, {}
+        try:
+            from travian.modules.farm_tier import (
+                list_efficiency as _list_eff,
+                load_oasis_efficiency_intel as _load_oasis_intel,
+                oasis_row_efficiency as _oasis_eff,
+                row_efficiency as _row_eff,
+            )
+            from travian.modules import oasis_cache as _oc_mod
+            from travian.config import SERVER as _SERVER2
+            oasis_kill_rewards, oasis_cache_meta = _load_oasis_intel(
+                _oc_mod.DB_PATH, str(_SERVER2).rstrip("/"), now=time.time(),
+            )
+        except Exception:
+            _list_eff = _oasis_eff = _row_eff = None
+
+        from travian.modules.farm_rules import PLAN_GAP_SECONDS as _PLAN_GAP, row_key as _rkey, speed_inputs as _speed_inputs
+        try:
+            _ws = float(flmod._world_speed())
+        except Exception:
+            _ws = 1.0
+
+        now_ts = time.time()
+        try:
+            from travian import schedule as _sched
+            _, _next_sa = _sched.start_all_due(now_ts)
+            _horizon = max(now_ts + 60.0, float(_next_sa or (now_ts + 600.0)))
+        except Exception:
+            _horizon = now_ts + 600.0
+
+        village_surplus_steady: dict[int, dict[str, int]] = {}
+        village_surplus_home: dict[int, dict[str, int]] = {}
+        village_speed_meta: dict[int, tuple[int | None, float, int]] = {}
+
         for vid, lids in by_village.items():
-            lids.sort(key=lambda lid: (
-                1 if is_low_efficiency_list_name((info.get(lid) or {}).get("name")) else 0,
-                int((info.get(lid) or {}).get("sortIndex") or 0),
-            ))
             supply = troop_ledger.village_supply(vid) or {}
-            budget = troop_ledger.clean(supply.get("total") or {})
-            for sl in slots or []:
-                if village_of(sl.get("list_id")) != vid:
-                    continue
-                if kinds.get(str(sl.get("list_id"))) != "oasis" or not sl.get("active"):
-                    continue
-                for unit, count in _troops(sl).items():
-                    budget[unit] = max(0, int(budget.get(unit, 0)) - int(count or 0))
-            decision = plan_lists_by_troops(rows_by_list, lids, budget)
-            for lid, action in decision.items():
+            total_budget = troop_ledger.clean(supply.get("total") or {})
+            home_budget = troop_ledger.clean(supply.get("home") or {})
+            tribe = supply.get("tribe")
+            try:
+                art, ts_lv = _speed_inputs(state, str(vid), now_ts)
+            except Exception:
+                art, ts_lv = 1.0, 0
+            village_speed_meta[vid] = (tribe, art, ts_lv)
+
+            ret_next = returning_before(vid, _horizon, now_ts)
+            next_round_budget = dict(home_budget)
+            for u, n in ret_next.items():
+                next_round_budget[u] = min(
+                    int(total_budget.get(u, 0)),
+                    int(next_round_budget.get(u, 0)) + int(n or 0),
+                )
+            # If snapshot has no home data (e.g. unit test with total only), don't choke on empty home.
+            use_next_round = next_round_budget if (home_budget or ret_next) else None
+
+            eff_by_list: dict[str, float] = {}
+            low_ids: set[str] = set()
+            for lid in lids:
+                if is_low_efficiency_list_name((info.get(lid) or {}).get("name")):
+                    low_ids.add(lid)
+                rows = rows_by_list.get(lid) or []
+                if _list_eff and _row_eff:
+                    eff_by_list[lid] = _list_eff(
+                        rows,
+                        lambda r, _tr=tribe, _a=art, _ts=ts_lv: _row_eff(
+                            r, tribe=_tr, raid_hauls=hauls, target_lootable=lootable,
+                            world_speed=_ws, art_factor=_a, ts_level=_ts,
+                        ),
+                    )
+                else:
+                    eff_by_list[lid] = 0.0 if lid in low_ids else 100.0
+
+            active_oases = oasis_by_village.get(vid) or []
+            eff_by_oasis: dict[str, float] = {}
+            for sl in active_oases:
+                k = _rkey(sl)
+                if _oasis_eff:
+                    eff_by_oasis[k] = _oasis_eff(
+                        sl, tribe=tribe,
+                        oasis_kill_rewards=oasis_kill_rewards,
+                        oasis_cache_meta=oasis_cache_meta,
+                        world_speed=_ws, art_factor=art, ts_level=ts_lv,
+                    )
+                else:
+                    eff_by_oasis[k] = 50.0
+
+            def _demand(sl, _tr=tribe, _a=art, _ts=ts_lv):
+                return row_steady_demand(
+                    sl, _tr, gap_seconds=float(_PLAN_GAP),
+                    world_speed=_ws, art_factor=_a, ts_level=_ts,
+                )
+
+            plan_u = plan_unified_village_budget(
+                {lid: (rows_by_list.get(lid) or []) for lid in lids},
+                active_oases,
+                eff_by_list=eff_by_list,
+                eff_by_oasis=eff_by_oasis,
+                steady_demand_fn=_demand,
+                total_budget=total_budget,
+                next_round_budget=use_next_round,
+                low_list_ids=low_ids,
+            )
+            village_surplus_steady[vid] = dict(plan_u["remaining_steady"])
+            village_surplus_home[vid] = dict(plan_u["remaining_round"] if plan_u["remaining_round"] is not None else home_budget)
+
+            for lid, action in plan_u["farm_decisions"].items():
                 for sl in rows_by_list.get(lid) or []:
                     if action == "open" and not sl.get("active"):
                         if flmod.activate_slot(page, int(lid), sl.get("slot_id")):
                             sl["active"] = True
                             summary["opened"].append(f"{lid} {sl.get('x')}|{sl.get('y')}")
+                            _safe_checkpoint(f"farm_manager:open:{lid}")
                     elif action == "close" and sl.get("active"):
                         if flmod.deactivate_slot(page, int(lid), sl.get("slot_id")):
                             sl["active"] = False
                             summary["closed"].append(f"{lid} {sl.get('x')}|{sl.get('y')}")
+                            _safe_checkpoint(f"farm_manager:close:{lid}")
+
+            for sl in plan_u["oasis_close"]:
+                lid = str(sl.get("list_id"))
+                if sl.get("active") and sl.get("slot_id") is not None:
+                    if flmod.deactivate_slot(page, int(lid), sl.get("slot_id")):
+                        sl["active"] = False
+                        summary["closed"].append(f"oasis_shortage {lid} {sl.get('x')}|{sl.get('y')}")
+                        print(
+                            f"farm manager closed low-eff oasis for troop coverage list={lid} "
+                            f"{sl.get('x')}|{sl.get('y')}",
+                            flush=True,
+                        )
+                        _safe_checkpoint(f"farm_manager:close_oasis:{lid}")
 
         # Attack floor: a low-attack unit is never left at 1.
         from travian.modules.troop_gateway import unit_attack_floor
@@ -823,11 +1124,15 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                 ok, why = False, type(exc).__name__
             if ok:
                 sl["troops"] = fixed
+                _safe_checkpoint("farm_manager:floor")
             else:
                 summary["errors"].append(f"floor:{sl.get('list_id')}:{why}")
 
-        # 6. Full-bag upsize within owned troops.
+        # 6. Bounded full-bag upsize within remaining affordable steady-state + home surplus.
+        upsize_done = 0
         for sl in slots or []:
+            if upsize_done >= MAX_UPSIZES_PER_PASS:
+                break
             if disabled_row(sl) or not sl.get("active"):
                 continue
             lid = str(sl.get("list_id"))
@@ -837,14 +1142,28 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                 continue
             vid = village_of(lid)
             supply = troop_ledger.village_supply(vid) if vid else None
-            if not supply:
+            if not supply or vid is None:
                 continue
-            owned = troop_ledger.clean(supply.get("total") or {})
-            home = troop_ledger.clean(supply.get("home") or {})
-            if not any(int(v or 0) > 0 for v in home.values()):
-                continue
+            tribe, art, ts_lv = village_speed_meta.get(vid, (supply.get("tribe"), 1.0, 0))
+            rem_st = village_surplus_steady.get(vid)
+            rem_hm = village_surplus_home.get(vid)
+            if rem_st is None:
+                rem_st = troop_ledger.clean(supply.get("total") or {})
+                village_surplus_steady[vid] = rem_st
+            if rem_hm is None:
+                rem_hm = troop_ledger.clean(supply.get("home") or {})
+                village_surplus_home[vid] = rem_hm
             cur = _troops(sl)
-            new = upsized_troops(cur, owned, supply.get("tribe"))
+            waves = row_waves_in_flight(
+                sl, tribe, gap_seconds=float(_PLAN_GAP),
+                world_speed=_ws, art_factor=art, ts_level=ts_lv,
+            )
+            affordable_cap = {}
+            for u, n in cur.items():
+                add_st = max(0, int(rem_st.get(u, 0)) // max(1, waves))
+                add_hm = max(0, int(rem_hm.get(u, 0)))
+                affordable_cap[u] = int(n) + min(add_st, add_hm)
+            new = upsized_troops(cur, affordable_cap, tribe)
             if not new:
                 continue
             try:
@@ -855,9 +1174,16 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             except Exception as exc:
                 ok, why = False, type(exc).__name__
             if ok:
+                for u, nv in new.items():
+                    delta = max(0, int(nv) - int(cur.get(u, 0)))
+                    if delta > 0:
+                        rem_st[u] = max(0, int(rem_st.get(u, 0)) - delta * waves)
+                        rem_hm[u] = max(0, int(rem_hm.get(u, 0)) - delta)
                 sl["troops"] = new
+                upsize_done += 1
                 summary["upsized"].append(f"{lid} {sl.get('x')}|{sl.get('y')} {cur}->{new}")
                 print(f"farm manager upsized full-bag list={lid} {sl.get('x')}|{sl.get('y')} {cur}->{new}", flush=True)
+                _safe_checkpoint("farm_manager:upsize")
             else:
                 summary["errors"].append(f"upsize:{lid}:{why}")
 
@@ -960,3 +1286,190 @@ def oasis_sword_violations(farm_lists: list[dict], state: dict | None = None, no
                     "icon": icon,
                 })
     return bad
+
+
+def _admit_scouted_ready(page, lists, slots, info, kinds, summary, move_fn, disabled_row) -> None:
+    """Place eligible scouted_ready dead-farm targets into their nearest enabled raider village."""
+    import json
+    import math
+    import sqlite3
+    from travian.modules.dead_farm_map import DEFAULT_DB_PATH
+    from travian.modules import troop_ledger
+    from travian.modules.troop_gateway import unit_attack_floor
+
+    if page is None:
+        return
+    try:
+        db = sqlite3.connect(f"file:{DEFAULT_DB_PATH}?mode=ro", uri=True, timeout=10)
+        db.row_factory = sqlite3.Row
+    except Exception:
+        return
+
+    try:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "dead_farm_targets" not in tables:
+            return
+        locked_pids = set()
+        if "player_troop_lockouts" in tables:
+            locked_pids = {
+                int(r[0]) for r in db.execute(
+                    "SELECT player_id FROM player_troop_lockouts WHERE cleared_at IS NULL AND player_id IS NOT NULL"
+                )
+            }
+        # Map enabled raider villages -> their primary target farm list (auto-dead-1-10 or auto-dead-probe)
+        dest_list_by_vid: dict[int, dict] = {}
+        for fl in lists or []:
+            vid = fl.get("village_id")
+            if vid is None or int(vid) in DISABLED_VILLAGES:
+                continue
+            name = str(fl.get("name") or "").strip().lower()
+            if name == "auto-dead-1-10":
+                dest_list_by_vid[int(vid)] = fl
+            elif name == "auto-dead-probe" and int(vid) not in dest_list_by_vid:
+                dest_list_by_vid[int(vid)] = fl
+        if not dest_list_by_vid:
+            return
+
+        # Village coordinates from latest snapshot
+        latest_snap = db.execute("SELECT MAX(snapshot_date) FROM map_snapshots").fetchone()[0] if "map_snapshots" in tables else None
+        vid_coords: dict[int, tuple[int, int]] = {}
+        if latest_snap and "village_snapshots" in tables:
+            for r in db.execute(
+                "SELECT village_id, x, y FROM village_snapshots WHERE snapshot_date=? AND village_id IN ("
+                + ",".join("?" for _ in dest_list_by_vid) + ")",
+                (latest_snap, *dest_list_by_vid.keys()),
+            ):
+                vid_coords[int(r["village_id"])] = (int(r["x"]), int(r["y"]))
+        if not vid_coords:
+            return
+
+        # Existing non-holding coords and pending slots by (x, y)
+        existing_raid_xys: set[tuple[int, int]] = set()
+        pending_slot_by_xy: dict[tuple[int, int], dict] = {}
+        from travian.modules.farm_rules import is_holding_list_name
+        for sl in slots or []:
+            xy = _xy(sl)
+            if xy is None:
+                continue
+            lid = str(sl.get("list_id"))
+            lname = str((info.get(lid) or {}).get("name") or "")
+            if "pending" in lname.lower():
+                pending_slot_by_xy[xy] = sl
+            elif kinds.get(lid) == "farm" and not is_holding_list_name(lname):
+                existing_raid_xys.add(xy)
+
+        candidates = db.execute(
+            """SELECT village_id, x, y, tribe_id, player_id, player_name, alliance_id,
+                      population, inactive_days, wall_level, residence_level, palace_level,
+                      command_center_level, has_defenders, resources_json, fail_reason, last_scout_at
+               FROM dead_farm_targets
+               WHERE state='scouted_ready'
+               ORDER BY updated_at ASC"""
+        ).fetchall()
+
+        admitted = 0
+        from travian.automations.dead_farm import _add_slot_to_managed_list_ui
+        for r in candidates:
+            if admitted >= MAX_ADMITS_PER_PASS:
+                break
+            if r["x"] is None or r["y"] is None or not r["last_scout_at"]:
+                continue
+            if r["has_defenders"]:
+                continue
+            if r["alliance_id"] == 19:  # ASI own alliance
+                continue
+            if r["player_id"] is not None and int(r["player_id"]) in locked_pids:
+                continue
+            if r["tribe_id"] == 5 or _is_natar_label(r["player_name"]):
+                continue
+            if (r["inactive_days"] or 0) < 3 or (r["population"] or 0) < 10:
+                continue
+            if r["wall_level"] is None or int(r["wall_level"]) != 0 or (r["residence_level"] or 0) != 0 or (r["palace_level"] or 0) != 0 or (r["command_center_level"] or 0) != 0:
+                continue
+            fr = str(r["fail_reason"] or "")
+            if any(tok in fr for tok in ("raid_red_sword", "raid_yellow_sword", "zero_haul_cranny", "player_troop_lockout")):
+                continue
+            # Check lootable > 0 and max_res > cranny
+            try:
+                rj = json.loads(r["resources_json"]) if r["resources_json"] else {}
+            except Exception:
+                rj = {}
+            mx = max(int(rj.get(k) or 0) for k in ("wood", "clay", "iron", "crop"))
+            cr = int(rj.get("cranny") or 0)
+            loot = int(rj.get("lootable") if rj.get("lootable") is not None else sum(max(0, int(rj.get(k) or 0) - cr) for k in ("wood", "clay", "iron", "crop")))
+            if mx <= cr or loot <= 0:
+                continue
+
+            xy = (int(r["x"]), int(r["y"]))
+            if xy in existing_raid_xys:
+                continue
+
+            # Nearest enabled raider village within 100 tiles that has troops
+            best_vid = None
+            best_dist = 100.0001
+            for vid, (vx, vy) in vid_coords.items():
+                d = math.hypot(xy[0] - vx, xy[1] - vy)
+                if d < best_dist:
+                    sup = troop_ledger.village_supply(vid)
+                    if sup and troop_ledger.clean(sup.get("total") or {}):
+                        best_dist = d
+                        best_vid = vid
+            if best_vid is None:
+                continue
+
+            dest_fl = dest_list_by_vid[best_vid]
+            dest_lid = int(dest_fl["id"])
+            dest_name = str(dest_fl.get("name") or "")
+            sup = troop_ledger.village_supply(best_vid) or {}
+            tribe = sup.get("tribe")
+            home = troop_ledger.clean(sup.get("home") or {})
+            total = troop_ledger.clean(sup.get("total") or {})
+            pick_map = troop_ledger.replacement_troops({}, total, home, tribe=tribe)
+            if not pick_map:
+                continue
+            unit = next(iter(pick_map))
+            floor = unit_attack_floor(tribe, unit)
+            count = max(floor, min(int(total.get(unit, 0)), max(floor, int(math.ceil(loot / 60.0)))))
+            count = min(count, max(floor, int(home.get(unit, 0)) if home.get(unit, 0) else int(total.get(unit, 0))))
+            if count < floor or int(total.get(unit, 0)) < floor:
+                continue
+
+            # If already in auto-dead-pending of the same village, move via Edit dropdown; else add directly.
+            pend = pending_slot_by_xy.get(xy)
+            ok = False
+            if pend is not None and int((info.get(str(pend.get("list_id"))) or {}).get("village_id") or -1) == best_vid:
+                try:
+                    ok, _ = move_fn(page, int(pend["list_id"]), pend.get("slot_id"), dest_lid)
+                    if ok:
+                        pend["list_id"] = str(dest_lid)
+                        from travian.modules.farm_list_ui import edit_slot_troops_ui
+                        from travian.modules import troop_gateway, farm_list as flmod
+                        with troop_gateway.write_reason("manager_admit_scouted_ready"):
+                            edit_slot_troops_ui(page, dest_lid, pend.get("slot_id"), target_map={unit: count})
+                        flmod.activate_slot(page, dest_lid, pend.get("slot_id"))
+                        pend["active"] = True
+                except Exception:
+                    ok = False
+            if not ok:
+                try:
+                    ok = bool(_add_slot_to_managed_list_ui(
+                        page, dest_lid, dest_name,
+                        x=xy[0], y=xy[1], unit=unit, troops=count, active=True,
+                    ))
+                except Exception as exc:
+                    summary["errors"].append(f"admit:{xy[0]}|{xy[1]}:{type(exc).__name__}")
+                    ok = False
+            if ok:
+                admitted += 1
+                existing_raid_xys.add(xy)
+                summary["opened"].append(f"admit {dest_lid} {xy[0]}|{xy[1]}")
+                print(
+                    f"farm manager admitted scouted_ready list={dest_lid} ({dest_name}) "
+                    f"{xy[0]}|{xy[1]} {unit}={count}",
+                    flush=True,
+                )
+                _safe_checkpoint("farm_manager:admit")
+    except Exception as exc:
+        summary["errors"].append(f"admit:{type(exc).__name__}")
+    finally:
+        db.close()

@@ -707,6 +707,83 @@ def verify_invariants(
         "violations": low_attack_single[:20],
     }
 
+    # 15. Zero active oasis rows with red/yellow sword and no clearing wave in flight.
+    oasis_red_no_clear = []
+    rules_state = ((cfg.get("automations") or {}).get("farm_list") or {}).get("rules") or {}
+    clearing_waves = rules_state.get("clearing_waves") or {}
+    for fl in fls:
+        if not _is_oasis_list(fl) or _is_disabled_village((fl.get("ownerVillage") or {}).get("id")):
+            continue
+        lid = str(fl.get("id"))
+        for s in fl.get("slots") or []:
+            if not s.get("isActive"):
+                continue
+            lr = s.get("lastRaid") or {}
+            img = str(lr.get("image") or "")
+            if not ("iReport2" in img or "iReport3" in img or "attack_lost" in img or "withlosses" in img.lower()):
+                continue
+            t = s.get("target") or {}
+            key = f"{lid}:{t.get('x')}:{t.get('y')}"
+            cw = clearing_waves.get(key)
+            in_flight = isinstance(cw, dict) and float(cw.get("arrive_at") or cw.get("arrives_at") or 0) > now
+            if not in_flight:
+                oasis_red_no_clear.append({"list_id": lid, "xy": f"{t.get('x')}|{t.get('y')}", "image": img})
+    results["15_oasis_red_no_clearing"] = {
+        "passed": len(oasis_red_no_clear) == 0,
+        "count": len(oasis_red_no_clear),
+        "violations": oasis_red_no_clear[:20],
+    }
+
+    # 16. Zero active oasis rows unsent in the latest Start all round.
+    oasis_lids = {str(fl.get("id")) for fl in fls if _is_oasis_list(fl) and not _is_disabled_village((fl.get("ownerVillage") or {}).get("id"))}
+    latest_details = []
+    for line in reversed(window.splitlines()):
+        if "send start_all lists=" in line and latest_details:
+            break
+        if "send start_all detail" in line:
+            latest_details.append(line)
+    oasis_unsent = []
+    try:
+        from travian.modules.farm_manager import oasis_unsent_violations
+        oasis_unsent = oasis_unsent_violations(list(reversed(latest_details)), oasis_lids)
+    except Exception as exc:
+        oasis_unsent = [f"error:{type(exc).__name__}"]
+    results["16_oasis_unsent_in_start_all"] = {
+        "passed": len(oasis_unsent) == 0,
+        "count": len(oasis_unsent),
+        "violations": oasis_unsent[:20],
+    }
+
+    # 17. No non-oasis raidable list mixes active and inactive rows.
+    mixed_lists = []
+    for fl in fls:
+        if _is_oasis_list(fl) or _is_holding_list(fl) or _is_disabled_village((fl.get("ownerVillage") or {}).get("id")):
+            continue
+        slots_l = fl.get("slots") or []
+        act = sum(1 for s in slots_l if s.get("isActive"))
+        inact = len(slots_l) - act
+        if act > 0 and inact > 0:
+            mixed_lists.append({"list_id": fl.get("id"), "name": fl.get("name"), "active": act, "inactive": inact})
+    results["17_mixed_non_oasis_lists"] = {
+        "passed": len(mixed_lists) == 0,
+        "count": len(mixed_lists),
+        "violations": mixed_lists[:20],
+    }
+
+    # 18. Zero active rows in holding/pending lists.
+    active_holding = []
+    for fl in fls:
+        if not _is_holding_list(fl) or _is_disabled_village((fl.get("ownerVillage") or {}).get("id")):
+            continue
+        act = sum(1 for s in (fl.get("slots") or []) if s.get("isActive"))
+        if act > 0:
+            active_holding.append({"list_id": fl.get("id"), "name": fl.get("name"), "active": act})
+    results["18_active_holding_rows"] = {
+        "passed": len(active_holding) == 0,
+        "count": len(active_holding),
+        "violations": active_holding[:20],
+    }
+
     db.close()
 
     passed_count = sum(1 for v in results.values() if v["passed"])

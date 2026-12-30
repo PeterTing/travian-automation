@@ -1200,6 +1200,34 @@ def _save_rules_now(state: dict) -> None:
             elif isinstance(mine, dict) and theirs_at > float(mine.get("at") or 0):
                 merged_closed[key] = theirs
         out["closed"] = merged_closed
+        # Preserve clear_queue / clearing_waves updates written by oasis_clear slices.
+        cur_cq = current.get("clear_queue") or {}
+        my_cq = state.get("clear_queue") or {}
+        merged_cq = dict(my_cq)
+        for k, theirs in cur_cq.items():
+            if not isinstance(theirs, dict):
+                continue
+            mine = merged_cq.get(k)
+            if mine is None:
+                # Newly queued by another slice (e.g., manager on_resume) after our snapshot.
+                if float(theirs.get("queued_at") or 0) > float(state.get("_round_started_at") or 0):
+                    merged_cq[k] = theirs
+            elif isinstance(mine, dict):
+                if float(theirs.get("attempted_at") or 0) > float(mine.get("attempted_at") or 0):
+                    merged_cq[k] = theirs
+        out["clear_queue"] = merged_cq
+
+        cur_cw = current.get("clearing_waves") or {}
+        my_cw = state.get("clearing_waves") or {}
+        merged_cw = dict(my_cw)
+        for k, theirs in cur_cw.items():
+            if not isinstance(theirs, dict):
+                continue
+            mine = merged_cw.get(k)
+            if mine is None or float(theirs.get("sent_at") or 0) > float((mine if isinstance(mine, dict) else {}).get("sent_at") or 0):
+                merged_cw[k] = theirs
+        out["clearing_waves"] = merged_cw
+
         out.pop("start_all_holds", None)
         if "start_all_refused" in current:
             out["start_all_refused"] = current["start_all_refused"]
