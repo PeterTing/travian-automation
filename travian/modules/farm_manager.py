@@ -1559,7 +1559,7 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
         _list_by_id = {str(l.get("id")): l for l in lists}
         for lid_a, rows_a in list(rows_by_list.items()):
             _lobj = _list_by_id.get(str(lid_a)) or {}
-            if _is_oasis_l(_lobj) or is_holding_list_name(_lobj.get("name")):
+            if kinds.get(str(lid_a)) == "oasis" or is_holding_list_name(_lobj.get("name")):
                 continue
             if any(r.get("active") for r in rows_a):
                 _park_unready_rows(
