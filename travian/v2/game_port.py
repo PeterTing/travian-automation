@@ -980,15 +980,20 @@ def _add_slot_ui_explicit_zeros(
     if add_btn.count() == 0 or not _click_locator(add_btn.first):
         raise RuntimeError(f"add_target_button_missing:list={list_id}")
 
-    dlg = page.locator(".dialogWrapper, .dialogV2, .dialog, [role=dialog]").first
+    # Select the dialog that actually contains the target form; the consent CMP is also a dialog.
+    dlg = page.locator(".dialogWrapper, .dialogV2, .dialog, [role=dialog]").filter(
+        has=page.locator('input[name="x"]')
+    ).filter(has=page.locator('input[name="y"]')).last
     x_inp = dlg.locator('input[name="x"]')
     y_inp = dlg.locator('input[name="y"]')
     save_btn = dlg.locator('button[type="submit"].save, button.save')
-    for poll_i in range(25):
+    dialog_deadline = time.monotonic() + 15.0
+    while True:
         if x_inp.count() > 0 and y_inp.count() > 0 and save_btn.count() > 0:
             break
-        if poll_i < 24:
-            page.wait_for_timeout(60)
+        if time.monotonic() >= dialog_deadline:
+            break
+        page.wait_for_timeout(200)
     if x_inp.count() == 0 or y_inp.count() == 0 or save_btn.count() == 0:
         dismiss_open_dialogs(page)
         raise RuntimeError(f"add_target_dialog_missing:list={list_id}")
@@ -1020,7 +1025,7 @@ def _add_slot_ui_explicit_zeros(
     if not _click_locator(save_btn.first):
         dismiss_open_dialogs(page)
         raise RuntimeError("add_target_save_click_failed")
-    wait_dialogs_closed(page, max_polls=25, step_ms=60)
+    wait_dialogs_closed(page, max_polls=100, step_ms=100)
     dismiss_open_dialogs(page)
     for poll_i in range(10):
         sid = find_slot_id_in_dom(page, int(list_id), int(x), int(y))
