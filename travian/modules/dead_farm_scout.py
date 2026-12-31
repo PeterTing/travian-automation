@@ -952,7 +952,7 @@ def apply_scout_report(
     elif (
         report.scout_type in {SCOUT_MODE_DEFENSE, "both"}
         and target.get("resources_json")
-        and _has_fresh_resource_scout(store, server, village_id, ts, rescout_cooldown_hours)
+        and _has_fresh_resource_scout(store, server, village_id, ts, max(float(rescout_cooldown_hours), 7 * 24.0))
     ):
         # Defense scout arrived and a fresh resource report already exists (e.g. observation
         # village 65|122): advance to scouted_ready instead of queueing a redundant res scout.

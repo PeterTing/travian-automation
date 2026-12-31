@@ -1320,7 +1320,7 @@ CLEAR_SKIP_TEXT = {
 
 
 REOPEN_BATCH_SIZE = 5
-CLEAR_JOB_SECONDS = 120.0
+CLEAR_JOB_SECONDS = 180.0
 TRIM_JOB_SECONDS = 300.0
 TRIM_INITIAL_SECONDS = 30.0
 _rule_batches: dict = {}
@@ -3551,6 +3551,9 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     or key in (state.get("follow_after") or {})):
                 queue.pop(key, None)
                 continue
+            if slot.get("active") and patrol.sword_color(slot.get("last_raid_icon")) not in ("red", "yellow"):
+                queue.pop(key, None)
+                continue
             closed = (state.get("closed") or {}).get(key) or {}
             if not slot.get("active") and closed.get("reason") in ("ownership", "admission", "troops_unavailable", "oasis_coverage"):
                 queue.pop(key, None)
@@ -3573,7 +3576,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         # Round-robin across lists in small batches, prioritizing unattempted red-sword
         # (was_active=True) entries first so no single list can starve other villages.
         for fl, batch in plan_clear_queue_batches(
-            lists, by_list, queue, batch_size=min(REOPEN_BATCH_SIZE, 2),
+            lists, by_list, queue, batch_size=REOPEN_BATCH_SIZE,
         ):
             if clear_budget_exhausted():
                 break

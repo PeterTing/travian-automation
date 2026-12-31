@@ -277,7 +277,9 @@ def plan_lists_by_troops(
 
 MAX_WHOLE_LIST_TOGGLES_PER_PASS = 2
 COVERAGE_REOPEN_MIN_AGE = 30 * 60
-MAX_UPSIZES_PER_PASS = 16
+MAX_UPSIZES_PER_PASS = 24
+MAX_PLANNED_CLEARS_PER_VILLAGE = 6
+MAX_UNIT_CONVERSIONS_PER_PASS = 16
 MAX_ADMITS_PER_PASS = 10
 
 
@@ -520,7 +522,14 @@ def select_upsize_candidates(
             continue
         by_vid.setdefault(int(vid), []).append(sl)
     for rows in by_vid.values():
-        rows.sort(key=lambda r: (sum(_troops(r).values()), str(r.get("list_id") or ""), str(r.get("slot_id") or "")))
+        rows.sort(
+            key=lambda r: (
+                -float(r.get("last_raid_booty_max") or 0),
+                sum(_troops(r).values()),
+                str(r.get("list_id") or ""),
+                str(r.get("slot_id") or ""),
+            )
+        )
     out: list[dict] = []
     vids = sorted(by_vid)
     idx = 0
@@ -653,6 +662,146 @@ def upsized_troops(troops: dict[str, int], owned: dict[str, int], tribe) -> dict
             changed = True
         out[u] = want
     return out if changed else None
+
+
+def plan_unit_conversions_for_shortage(
+    *,
+    tribe: int | None,
+    closed_list_ids: list[str],
+    rows_by_list: dict[str, list[dict]],
+    remaining_round: dict[str, int],
+    remaining_steady: dict[str, int],
+    steady_demand_fn,
+    max_rows: int = MAX_UNIT_CONVERSIONS_PER_PASS,
+) -> tuple[list[tuple[str, dict, dict[str, int]]], list[str]]:
+    """Convert rows of shortage-closed non-oasis lists from a scarce unit to an abundant compatible raid unit.
+
+    Example: 10-Roman-3C has t3=105 and t5=8818, so #1743 (all t3) and #2234 (5 t3 rows) stay closed.
+    Converting those t3 rows to t5 (2x carry, 2x speed, attack 120 >= 70) lets both lists open within budget.
+    Returns (row_edits, converted_list_ids) where row_edits is [(list_id, slot, new_troops), ...].
+    """
+    import math
+    if not tribe or not closed_list_ids:
+        return [], []
+    try:
+        from travian.modules.dead_farm_combat import TRIBE_UNITS
+        from travian.modules.troop_gateway import unit_attack_floor
+    except Exception:
+        return [], []
+    t_units = TRIBE_UNITS.get(int(tribe))
+    if not t_units:
+        return [], []
+
+    rem_r = {u: max(0, int(v)) for u, v in (remaining_round or {}).items()}
+    rem_s = {u: max(0, int(v)) for u, v in (remaining_steady or {}).items()}
+    edits: list[tuple[str, dict, dict[str, int]]] = []
+    converted_lists: list[str] = []
+    budget_left = max(0, int(max_rows))
+
+    for lid in closed_list_ids:
+        if budget_left <= 0:
+            break
+        rows = rows_by_list.get(lid) or []
+        if not rows:
+            continue
+        # Find units short for this list
+        list_round: dict[str, int] = {}
+        list_steady: dict[str, int] = {}
+        for sl in rows:
+            for u, n in _troops(sl).items():
+                list_round[u] = list_round.get(u, 0) + n
+            for u, n in (steady_demand_fn(sl) or {}).items():
+                list_steady[u] = list_steady.get(u, 0) + n
+        scarce = {
+            u for u in set(list_round) | set(list_steady)
+            if list_round.get(u, 0) > rem_r.get(u, 0) or list_steady.get(u, 0) > rem_s.get(u, 0)
+        }
+        if not scarce:
+            continue
+        rows_to_convert = [sl for sl in rows if any(u in scarce for u in _troops(sl))]
+        if not rows_to_convert or len(rows_to_convert) > budget_left:
+            continue
+
+        # Candidate replacement raiding units: non-scout, carry > 0, prefer higher speed & attack >= 60
+        candidates = [
+            u for u, st in t_units.items()
+            if u not in scarce
+            and st.get("category") in ("cavalry", "infantry")
+            and int(st.get("carry") or 0) > 0
+            and float(st.get("attack") or 0) >= 60.0
+            and rem_r.get(u, 0) > 0
+            and rem_s.get(u, 0) > 0
+        ]
+        if not candidates:
+            continue
+        candidates.sort(
+            key=lambda u: (
+                float(t_units[u].get("speed") or 0) * int(t_units[u].get("carry") or 0),
+                rem_r.get(u, 0),
+            ),
+            reverse=True,
+        )
+
+        chosen_edits = None
+        chosen_round = None
+        chosen_steady = None
+        for u_alt in candidates:
+            alt_st = t_units[u_alt]
+            alt_carry = int(alt_st.get("carry") or 0)
+            alt_atk = float(alt_st.get("attack") or 0)
+            alt_spd = float(alt_st.get("speed") or 0)
+            # Only convert scarce units when u_alt is at least as fast and as strong
+            if any(
+                alt_atk < float((t_units.get(u) or {}).get("attack") or 0)
+                or alt_spd < float((t_units.get(u) or {}).get("speed") or 0)
+                for u in scarce
+            ):
+                continue
+            floor_alt = unit_attack_floor(tribe, u_alt)
+            trial_edits: list[tuple[str, dict, dict[str, int]]] = []
+            trial_round: dict[str, int] = {}
+            trial_steady: dict[str, int] = {}
+            for sl in rows:
+                cur = _troops(sl)
+                if any(u in scarce for u in cur):
+                    new_t: dict[str, int] = {}
+                    for u, n in cur.items():
+                        if u in scarce:
+                            old_carry = int((t_units.get(u) or {}).get("carry") or 0)
+                            if old_carry <= 0:
+                                new_n = max(floor_alt, n)
+                            else:
+                                new_n = max(floor_alt, int(math.ceil((n * old_carry) / float(alt_carry))))
+                            new_t[u_alt] = new_t.get(u_alt, 0) + new_n
+                        else:
+                            new_t[u] = new_t.get(u, 0) + n
+                    trial_edits.append((lid, sl, new_t))
+                    sim_sl = dict(sl, troops=new_t)
+                else:
+                    new_t = cur
+                    sim_sl = sl
+                for u, n in new_t.items():
+                    trial_round[u] = trial_round.get(u, 0) + n
+                for u, n in (steady_demand_fn(sim_sl) or {}).items():
+                    trial_steady[u] = trial_steady.get(u, 0) + n
+            if all(trial_round.get(u, 0) <= rem_r.get(u, 0) for u in trial_round) and all(
+                trial_steady.get(u, 0) <= rem_s.get(u, 0) for u in trial_steady
+            ):
+                chosen_edits = trial_edits
+                chosen_round = trial_round
+                chosen_steady = trial_steady
+                break
+
+        if chosen_edits is not None and chosen_round is not None and chosen_steady is not None:
+            edits.extend(chosen_edits)
+            converted_lists.append(lid)
+            budget_left -= len(chosen_edits)
+            for u, n in chosen_round.items():
+                rem_r[u] = max(0, rem_r.get(u, 0) - n)
+            for u, n in chosen_steady.items():
+                rem_s[u] = max(0, rem_s.get(u, 0) - n)
+
+    return edits, converted_lists
 
 
 def close_active_holding_rows(page) -> int:
@@ -958,13 +1107,27 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                     closed_cov.append(sl)
                 closed_cov.sort(key=lambda sl: float(sl.get("distance") or 0))
                 queue = state.setdefault("clear_queue", {})
+                cw_map = state.get("clearing_waves") or {}
+                vid_lids = {str(sl.get("list_id")) for sl in rows}
+                existing_planned = sum(
+                    1
+                    for k_q, v_q in queue.items()
+                    if str((v_q or {}).get("list_id") or str(k_q).split(":", 1)[0]) in vid_lids
+                    and not (v_q or {}).get("was_active")
+                )
+                planned_room = max(0, MAX_PLANNED_CLEARS_PER_VILLAGE - existing_planned)
                 for sl in closed_cov:
+                    if planned_room <= 0:
+                        break
+                    key = row_key(sl)
+                    if key in queue or key in cw_map:
+                        continue
                     need = _troops(sl)
                     if not need or not all(remain.get(u, 0) >= n for u, n in need.items()):
                         continue
                     for u, n in need.items():
                         remain[u] = remain.get(u, 0) - n
-                    key = row_key(sl)
+                    planned_room -= 1
                     state.setdefault("closed", {})[key] = {"reason": "clear_pending", "at": now_cov}
                     queue[key] = {
                         "list_id": str(sl.get("list_id")),
@@ -1473,9 +1636,12 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             affordable_cap = {}
             total_u = troop_ledger.clean(supply.get("total") or {})
             home_now_u = dict(live_home_by_vid[vid]) if vid in live_home_by_vid else troop_ledger.clean(supply.get("home") or {})
+            import math as _math
+            waves_i = max(1, int(_math.ceil(waves)))
             for u, n in cur.items():
                 add_hm = max(0, int(rem_hm.get(u, 0)))
-                cap_u = min(int(total_u.get(u, 0)), int(n) + add_hm)
+                add_st = max(0, int(rem_st.get(u, 0))) // waves_i
+                cap_u = min(int(total_u.get(u, 0)), int(n) + min(add_hm, add_st))
                 if home_now_u:
                     cap_u = min(cap_u, int(home_now_u.get(u, 0)))
                 affordable_cap[u] = cap_u
@@ -1508,6 +1674,63 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             page, lists, slots, info, kinds, summary, move_slot_via_edit, disabled_row,
             surplus_by_vid=village_surplus_steady,
         )
+
+        # 7b. Convert shortage-closed lists to an abundant compatible raid unit (e.g. Roman t3 -> t5).
+        try:
+            conv_budget = MAX_UNIT_CONVERSIONS_PER_PASS
+            for vid, lids in by_village.items():
+                if conv_budget <= 0:
+                    break
+                supply = troop_ledger.village_supply(vid) or {}
+                tribe, art, ts_lv = village_speed_meta.get(vid, (supply.get("tribe"), 1.0, 0))
+                closed_lids = [lid for lid in lids if planned_farm_decisions.get(str(lid)) == "close"]
+                if not closed_lids:
+                    continue
+                def _conv_demand(sl, _tr=tribe, _a=art, _ts=ts_lv):
+                    return row_steady_demand(
+                        sl, _tr, gap_seconds=float(_PLAN_GAP),
+                        world_speed=_ws, art_factor=_a, ts_level=_ts,
+                    )
+                rem_r = village_surplus_home.get(vid) or {}
+                rem_s = village_surplus_steady.get(vid) or {}
+                edits, conv_lids = plan_unit_conversions_for_shortage(
+                    tribe=tribe,
+                    closed_list_ids=closed_lids,
+                    rows_by_list=rows_by_list,
+                    remaining_round=rem_r,
+                    remaining_steady=rem_s,
+                    steady_demand_fn=_conv_demand,
+                    max_rows=conv_budget,
+                )
+                if not edits:
+                    continue
+                from travian.modules.farm_list_ui import edit_slot_troops_ui
+                from travian.modules import troop_gateway
+                ok_by_lid: dict[str, bool] = {lid: True for lid in conv_lids}
+                for lid_c, sl_c, new_t in edits:
+                    if conv_budget <= 0:
+                        ok_by_lid[lid_c] = False
+                        continue
+                    try:
+                        with troop_gateway.write_reason("manager_unit_convert"):
+                            ok_c, why_c = edit_slot_troops_ui(page, int(lid_c), sl_c.get("slot_id"), target_map=new_t)
+                    except Exception as exc:
+                        ok_c, why_c = False, type(exc).__name__
+                    if ok_c:
+                        sl_c["troops"] = new_t
+                        conv_budget -= 1
+                        summary["upsized"].append(f"convert:{lid_c} {sl_c.get('x')}|{sl_c.get('y')} -> {new_t}")
+                        print(f"farm manager converted unit list={lid_c} {sl_c.get('x')}|{sl_c.get('y')} -> {new_t}", flush=True)
+                        _safe_checkpoint("farm_manager:unit_convert")
+                    else:
+                        ok_by_lid[lid_c] = False
+                        summary["errors"].append(f"convert:{lid_c}:{why_c}")
+                for lid_c, all_ok in ok_by_lid.items():
+                    if all_ok:
+                        planned_farm_decisions[str(lid_c)] = "open"
+                        open_toggles.append((1, 1, 0, 0, str(lid_c), "open", int(vid)))
+        except Exception as exc:
+            summary["errors"].append(f"unit_convert:{type(exc).__name__}")
 
         # 8. (was 5b) Whole-list OPENS run last, so floor, upsize and admission run every pass even
         #    when a pass is sliced; a 32-row open takes about four minutes of UI work.

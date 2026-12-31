@@ -6383,8 +6383,12 @@ def run_dead_farm_cycle(
                     continue
                 if not _cata_allow_fn(_ct, alliance_policies=alliance_policies, excluded_alliances=cata_excl, allowed_alliances=cata_allow, own_player_ids=own_player_ids):
                     continue
+                if int(_ct["village_id"]) in busy_cata or int(_ct["village_id"]) in busy_cata_wall:
+                    continue
                 _blk_force = _cata_intel_block(_ct, now=ts, max_intel_age_hours=cata_max_intel_age, require_fresh_intel=True)
                 if not _blk_force:
+                    continue
+                if _scout_outstanding(_ct, ts):
                     continue
                 _xyf = f"{_ct['x']}|{_ct['y']}"
                 if any(item.startswith(_xyf + ":") for item in _stale_requeued):
