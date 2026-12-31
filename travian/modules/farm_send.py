@@ -611,6 +611,16 @@ def _dispatch_entries(fl: dict, rows: list, done: set, sent_at: float, arrivals:
     return out
 
 
+# Consecutive Start all presses with no /farm-list/send response before the send browser is
+# relaunched. Live 2026-12-31 08:32-08:43: after a restart the send browser pressed Start all
+# every minute and the game sent nothing until the next restart; a fresh browser sent at once.
+START_ALL_STUCK_AFTER = 3
+
+
+class SendLaneStuck(RuntimeError):
+    """Start all keeps getting no send response; the send browser must be relaunched."""
+
+
 def send_round(page, lane: SendLane, *, notify=print, clock=time.time, rng=random) -> float:
     """One pass of the send lane. Returns when it must wake next (unix time)."""
     from travian import schedule
@@ -922,6 +932,14 @@ def _send_round_due(page, lane: SendLane, *, notify=print, clock=time.time, rng=
             if not _sa_res.get("ok") or not _sa_per:
                 _next = schedule.schedule_start_all(clock(), success=False)
                 print(f"send start_all failed ({_sa_res.get('reason')}); retry Start all at next tick", flush=True)
+                lane.start_all_failures = int(getattr(lane, "start_all_failures", 0) or 0) + 1
+                if lane.start_all_failures >= START_ALL_STUCK_AFTER:
+                    lane.start_all_failures = 0
+                    raise SendLaneStuck(
+                        f"Start all got no send response {START_ALL_STUCK_AFTER} times ({_sa_res.get('reason')})"
+                    )
+            else:
+                lane.start_all_failures = 0
         else:
             _next = schedule.schedule_start_all(clock(), success=False)
             print(f"send start_all skipped ({_sa_why}); retry Start all at next tick", flush=True)
@@ -1020,6 +1038,9 @@ def send_loop(stopped, lane: SendLane = LANE, notify=print) -> None:
 
                 def on_error(error: Exception) -> None:
                     message = str(error).lower()
+                    if isinstance(error, SendLaneStuck):
+                        # Relaunch the send browser (the outer handler reports it on Telegram).
+                        raise error
                     if "has been closed" in message or "target closed" in message:
                         raise error
                     try:
