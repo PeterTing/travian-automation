@@ -149,3 +149,89 @@ class TestSimV2RolesAndPluggableSubsystems(unittest.TestCase):
         self.assertEqual(len(world.subsystems["defense_alerts"].alerts_emitted), 1)
         self.assertEqual(len(world.subsystems["notifications"].messages), 1)
         self.assertIn(19, world.subsystems["alliance"].allies)
+
+
+    def test_v2_rules_match_verified_rog_x1_asia_unit_stats(self):
+        from travian.sim.constants import UNIT_STATS_FULL
+        from travian.v2.rules import UNIT_STATS, attack_floor
+
+        # 0 uncertain unit specs across all 6 tribes (t1..t8)
+        for tribe in (1, 2, 3, 6, 7, 8):
+            for i in range(1, 9):
+                spec = UNIT_STATS_FULL[tribe][f"t{i}"]
+                self.assertTrue(spec.verified, f"tribe {tribe} t{i} must be verified")
+                self.assertIn("rog.x1.asia", spec.source)
+            # v2/rules.py t1..t6 must match verified in-game stats 100%
+            for i in range(1, 7):
+                uk = f"t{i}"
+                spec = UNIT_STATS_FULL[tribe][uk]
+                atk, carry, spd = UNIT_STATS[tribe][uk]
+                self.assertEqual(atk, int(spec.attack), f"tribe {tribe} {uk} attack mismatch")
+                self.assertEqual(carry, int(spec.carry), f"tribe {tribe} {uk} carry mismatch")
+                self.assertEqual(float(spd), float(spec.speed), f"tribe {tribe} {uk} speed mismatch")
+
+        # Explicit check on Spartan fixes + Gaul t4 + Hun t5
+        self.assertEqual(UNIT_STATS[8]["t1"], (50, 60, 6))
+        self.assertEqual(UNIT_STATS[8]["t2"], (0, 0, 9))
+        self.assertEqual(UNIT_STATS[8]["t3"], (40, 40, 8))
+        self.assertEqual(UNIT_STATS[8]["t4"], (90, 50, 6))
+        self.assertEqual(UNIT_STATS[8]["t5"], (55, 110, 16))
+        self.assertEqual(UNIT_STATS[8]["t6"], (195, 80, 9))
+        self.assertEqual(UNIT_STATS[3]["t4"], (100, 75, 19))
+        self.assertEqual(UNIT_STATS[7]["t5"], (110, 105, 15))
+        # Spartan t5 (atk=55 < 60) must enforce floor >= 2, t4 (atk=90 >= 60) floor == 1
+        self.assertEqual(attack_floor(8, "t5"), 2)
+        self.assertEqual(attack_floor(8, "t4"), 1)
+
+    def test_battle_report_carry_validation_exact(self):
+        import json, tempfile
+        from pathlib import Path
+        from travian.sim.validation import validate_battle_report_carry
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "reports.json"
+            p.write_text(json.dumps({
+                "raid_reports": [
+                    {"report_id": "1", "source_vid": 1001, "sent_row": [0, 0, 0, 0, 0, 8, 0, 0], "lost_row": [0]*8, "db_cap": 640, "db_haul": 640},
+                    {"report_id": "2", "source_vid": 1001, "sent_row": [0, 0, 0, 10, 0, 0, 0, 0], "lost_row": [0, 0, 0, 2, 0, 0, 0, 0], "db_cap": 400, "db_haul": 350},
+                ]
+            }), encoding="utf-8")
+            samples = {"villages_map": [{"village_id": 1001, "tribe_id": 8}]}  # Spartan: t6=80, t4=50
+            m = validate_battle_report_carry(p, samples)
+            self.assertTrue(m.trustworthy)
+            self.assertEqual(m.exact_match_pct, 100.0)
+            self.assertEqual(m.mae, 0.0)
+            self.assertEqual(m.mape_pct, 0.0)
+
+    def test_list_2237_far_low_efficiency_closed_as_whole_list_in_baseline(self):
+        from travian.v2.list_organizer import ListOrganizer
+        from travian.v2.models import RaidStat, SlotRecord, TargetRecord, VillageState
+
+        v = VillageState(
+            village_id=16572, name="06-2C", tribe=1, x=100, y=100,
+            home_troops={"t3": 500}, total_troops={"t3": 500},
+        )
+        # Near high-eff row vs ultra-far 55h low-eff row (like #2237)
+        slots = [
+            SlotRecord(slot_id=1, list_id=2237, list_name="dead-near", village_id=16572, x=102, y=100, xy="102|100", target_name="near", troops={"t3": 10}, active=True),
+            SlotRecord(slot_id=2, list_id=2237, list_name="dead-far", village_id=16572, x=-80, y=-80, xy="-80|-80", target_name="far55h", troops={"t3": 126}, active=True),
+        ]
+        targets = {
+            "102|100": TargetRecord(xy="102|100", x=102, y=100, village_id=1),
+            "-80|-80": TargetRecord(xy="-80|-80", x=-80, y=-80, village_id=2),
+        }
+        raid_stats = {
+            "102|100": RaidStat(xy="102|100", n=20, avg_haul=450.0, max_haul=500.0, avg_cap=500.0),
+            "-80|-80": RaidStat(xy="-80|-80", n=20, avg_haul=120.0, max_haul=200.0, avg_cap=6300.0),
+        }
+        org = ListOrganizer(mode="baseline")
+        plan = org.organize(villages={16572: v}, slots=slots, targets=targets, oasis_meta={}, raid_stats=raid_stats)
+        vp = plan.villages[16572]
+        # Far 55h low-efficiency row must be closed as a whole list, never mixed with open rows
+        for pl in vp.lists:
+            act_set = {r.active for r in pl.rows}
+            self.assertEqual(len(act_set), 1, f"list {pl.name} must not mix active/inactive rows")
+        far_lists = [pl for pl in vp.lists if any(r.xy == "-80|-80" for r in pl.rows)]
+        self.assertEqual(len(far_lists), 1)
+        self.assertFalse(far_lists[0].active)
+        self.assertEqual(far_lists[0].close_reason, "troop_shortage")

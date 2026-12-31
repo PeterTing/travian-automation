@@ -157,6 +157,73 @@ def validate_carry_and_loot(samples_data: dict[str, Any]) -> ValidationMetric:
     )
 
 
+
+def validate_battle_report_carry(
+    fast_ro_verify_json: str | Path,
+    samples: dict[str, Any],
+) -> ValidationMetric:
+    """Validate carry capacity using ground-truth sent_row & lost_row from real battle reports.
+
+    Source: fast_ro_verify.json (30 real /report?id=... pages read-only from rog.x1.asia).
+    Eliminates the raid_history.sent_troops_json staleness bug where raid_history recorded
+    edited farm-list counts instead of actual dispatched troops.
+    """
+    fr = json.loads(Path(fast_ro_verify_json).read_text(encoding="utf-8"))
+    vmap = {int(v["village_id"]): int(v["tribe_id"]) for v in samples.get("villages_map", [])}
+    abs_errs: list[float] = []
+    pct_errs: list[float] = []
+    exact = 0
+    haul_violations = 0
+
+    for rep in fr.get("raid_reports", []):
+        vid = int(rep.get("source_vid") or 0)
+        tribe = vmap.get(vid)
+        sent = rep.get("sent_row") or []
+        lost = rep.get("lost_row") or [0] * 11
+        db_cap = int(rep.get("db_cap") or 0)
+        db_haul = int(rep.get("db_haul") or 0)
+        if not tribe or len(sent) < 8 or db_cap <= 0:
+            continue
+        surv_map: dict[str, int] = {}
+        for i in range(8):
+            surv = max(0, int(sent[i]) - int(lost[i] if i < len(lost) else 0))
+            if surv > 0:
+                surv_map[f"t{i+1}"] = surv
+        pred_cap = total_carry_capacity(tribe, surv_map)
+        err = abs(pred_cap - db_cap)
+        pct = (err / db_cap) * 100.0
+        abs_errs.append(float(err))
+        pct_errs.append(pct)
+        if err == 0:
+            exact += 1
+        if db_haul > pred_cap:
+            haul_violations += 1
+
+    n = len(abs_errs)
+    if n == 0:
+        return ValidationMetric(
+            name="戰報原始派兵負重與搶奪上限 (battle report carry)",
+            samples=0, mae=0.0, mape_pct=0.0, max_error=0.0, exact_match_pct=0.0,
+            trustworthy=False, status_label="不可信（缺少戰報原始樣本）",
+            note="未提供 fast_ro_verify.json 真實戰報樣本",
+        )
+    mae = sum(abs_errs) / n
+    mape = sum(pct_errs) / n
+    ex_pct = (exact / n) * 100.0
+    ok = mape <= 1.0 and haul_violations == 0
+    return ValidationMetric(
+        name="戰報原始派兵負重與搶奪上限 (battle report carry)",
+        samples=n,
+        mae=round(mae, 3),
+        mape_pct=round(mape, 4),
+        max_error=round(max(abs_errs), 2),
+        exact_match_pct=round(ex_pct, 1),
+        trustworthy=ok,
+        status_label="可信" if ok else "不可信",
+        note=f"以 rog.x1.asia 真實戰報 sent_row - lost_row 驗證負重；exact={exact}/{n}、haul>pred_cap 違規={haul_violations}",
+    )
+
+
 def validate_oasis_combat_and_clearing() -> ValidationMetric:
     """Cross-check sim combat against verified oasis_combat.py T4.6 reference across 30 cases."""
     cases = [
@@ -204,15 +271,18 @@ def validate_oasis_combat_and_clearing() -> ValidationMetric:
 def validate_all(
     samples_json: str | Path,
     oasis_cache_db: str | Path,
+    fast_ro_verify_json: str | Path | None = None,
 ) -> dict[str, Any]:
     samples = json.loads(Path(samples_json).read_text(encoding="utf-8"))
     metrics = [
         validate_travel_times(samples),
-        validate_carry_and_loot(samples),
-        validate_oasis_combat_and_clearing(),
     ]
+    if fast_ro_verify_json and Path(fast_ro_verify_json).exists():
+        metrics.append(validate_battle_report_carry(fast_ro_verify_json, samples))
+    else:
+        metrics.append(validate_carry_and_loot(samples))
+    metrics.append(validate_oasis_combat_and_clearing())
     oasis_summary = analyze_oasis_cache(oasis_cache_db)
-    # Explicitly note uncertain/unvalidated mechanisms
     metrics.append(ValidationMetric(
         name="綠洲動物重生速率 (respawn)",
         samples=oasis_summary.get("total", 0),
@@ -221,8 +291,13 @@ def validate_all(
         max_error=0.0,
         exact_match_pct=0.0,
         trustworthy=False,
-        status_label="不可信（未公開公式，僅作壓力測試假設）",
-        note=f"oasis_cache 實測空洲率={oasis_summary.get('empty_ratio')}、平均動物={oasis_summary.get('avg_animals_per_oasis')}/洲；伺服器端重生曲線官方未公開",
+        status_label="不可信（缺少歷史時間序列資料，暫用假設 1.6 隻/hr）",
+        note=(
+            f"oasis_cache 共 {oasis_summary.get('total')} 筆但僅覆寫每洲最新一筆（0 組多時間點序列）；"
+            "dead_farms.sqlite3 的 collected_raid_reports (34,755) 與 raid_history (144,707) 皆為死羊村莊（0 筆綠洲）；"
+            "/tmp/travian-bot.log 的 farm clear sim 無時間戳且 journalctl 無紀錄。"
+            "需補齊 oasis_animal_history(x,y,observed_at,animals_json) 後方可實測擬合。"
+        ),
     ))
     return {
         "metrics": [m.__dict__ for m in metrics],

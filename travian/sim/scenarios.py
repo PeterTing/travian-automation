@@ -18,7 +18,7 @@ from travian.sim.world import (
 )
 from travian.v2.ceasefire import run_ceasefire_recovery
 from travian.v2.list_organizer import ListOrganizer
-from travian.v2.models import OasisMeta, TargetRecord
+from travian.v2.models import OasisMeta, RaidStat, TargetRecord
 from travian.v2.orchestrator import V2Orchestrator
 from travian.v2.rules import (
     DISABLED_VILLAGES,
@@ -38,9 +38,10 @@ def build_world_from_real_snapshot(
     vm_samples_json: str | Path,
     oasis_cache_db: str | Path,
     *,
+    v1_intel_json: str | Path | None = None,
     with_competitors: bool = True,
     seed: int = 20261231,
-) -> tuple[TravianSimWorld, dict[str, TargetRecord], dict[str, OasisMeta]]:
+) -> tuple[TravianSimWorld, dict[str, TargetRecord], dict[str, OasisMeta], dict[str, RaidStat]]:
     """Build a high-fidelity TravianSimWorld from the real 2026-12-31 baseline & map.sql."""
     base = json.loads(Path(baseline_json).read_text(encoding="utf-8"))
     samples = json.loads(Path(vm_samples_json).read_text(encoding="utf-8"))
@@ -70,6 +71,15 @@ def build_world_from_real_snapshot(
     # 2. Load real farm lists & slots, plus populate oases and dead farms
     targets: dict[str, TargetRecord] = {}
     oasis_meta: dict[str, OasisMeta] = {}
+    raid_stats: dict[str, RaidStat] = {}
+    if v1_intel_json and Path(v1_intel_json).exists():
+        intel = json.loads(Path(v1_intel_json).read_text(encoding="utf-8"))
+        for k, v in (intel.get("targets") or {}).items():
+            targets[k] = TargetRecord(**v)
+        for k, v in (intel.get("oasis_meta") or {}).items():
+            oasis_meta[k] = OasisMeta(**v)
+        for k, v in (intel.get("raid_stats") or {}).items():
+            raid_stats[k] = RaidStat(**v)
     next_df_id = 80000
     for lst in base.get("lists") or []:
         lid = int(lst["list_id"])
@@ -97,7 +107,7 @@ def build_world_from_real_snapshot(
                 if xy not in world.oases:
                     otype = "clay" if ("brick" in lname.lower() or "iron" in lname.lower()) else "crop"
                     world.add_oasis(SimOasis(x=x, y=y, oasis_type=otype))
-                    oasis_meta[xy] = OasisMeta(xy=xy, oasis_type=otype)
+                    oasis_meta.setdefault(xy, OasisMeta(xy=xy, oasis_type=otype))
             else:
                 if xy not in world.dead_farms:
                     mv = vmap_by_xy.get(xy)
@@ -106,7 +116,13 @@ def build_world_from_real_snapshot(
                     aid = int(mv["alliance_id"] or 0) if mv else 0
                     aname = str(mv["alliance_name"] or "") if mv else ""
                     pop = int(mv["population"] or 250) if mv else 250
-                    prod = max(60.0, min(650.0, pop * 1.1))
+                    rs = raid_stats.get(xy)
+                    if rs is not None and rs.avg_haul > 0:
+                        # Calibrate per-resource hourly prod from real historical avg_haul per 11-min cycle
+                        total_res_hr = max(120.0, min(8000.0, rs.avg_haul * (60.0 / 11.0)))
+                        prod = total_res_hr / 4.0
+                    else:
+                        prod = max(60.0, min(650.0, pop * 1.1))
                     world.add_dead_farm(SimDeadFarm(
                         village_id=int(mv["village_id"]) if mv else next_df_id,
                         x=x, y=y, name=str(s.get("target_name") or pname),
@@ -117,12 +133,12 @@ def build_world_from_real_snapshot(
                         production_per_hour={"wood": prod, "clay": prod, "iron": prod, "crop": prod},
                         resources={"wood": prod * 3, "clay": prod * 3, "iron": prod * 3, "crop": prod * 3},
                     ))
-                    targets[xy] = TargetRecord(
+                    targets.setdefault(xy, TargetRecord(
                         xy=xy, x=x, y=y, village_id=int(mv["village_id"]) if mv else next_df_id,
                         player_id=pid,
                         alliance_id=aid, alliance_name=aname,
                         is_natars=(pid == 1),
-                    )
+                    ))
                     next_df_id += 1
         world.farm_lists[lid] = fl
 
@@ -140,7 +156,7 @@ def build_world_from_real_snapshot(
             oasis_empty_ratio=float(oc.get("empty_ratio", 0.5)),
         )
 
-    return world, targets, oasis_meta
+    return world, targets, oasis_meta, raid_stats
 
 
 def run_ceasefire_and_cycles_simulation(
@@ -148,6 +164,7 @@ def run_ceasefire_and_cycles_simulation(
     vm_samples_json: str | Path,
     oasis_cache_db: str | Path,
     *,
+    v1_intel_json: str | Path | None = None,
     mode: str = "same_unit",
     cycles: int = 12,
     cycle_seconds: float = 660.0,
@@ -157,10 +174,17 @@ def run_ceasefire_and_cycles_simulation(
     seed: int = 20261231,
 ) -> dict[str, Any]:
     """Run full Ceasefire Recovery + N cycles (11 min each) and verify every invariant per cycle."""
-    world, targets, oasis_meta = build_world_from_real_snapshot(
+    world, targets, oasis_meta, raid_stats = build_world_from_real_snapshot(
         baseline_json, vm_samples_json, oasis_cache_db,
+        v1_intel_json=v1_intel_json,
         with_competitors=with_competitors, seed=seed,
     )
+    orig_2237_xys = {
+        f"{sl.x}|{sl.y}"
+        for fl in world.farm_lists.values()
+        if fl.list_id == 2237
+        for sl in fl.slots.values()
+    }
     # Simulate 4 hours of ceasefire animal respawn
     respawned_during_ceasefire = world.simulate_ceasefire_respawn(hours=4.0)
 
@@ -215,7 +239,7 @@ def run_ceasefire_and_cycles_simulation(
             slots=slots,
             targets=targets,
             oasis_meta=oasis_meta,
-            raid_stats={},
+            raid_stats=raid_stats,
         )
 
         # 2. Interleaved resumable oasis cutover batch (never blocks run_cycle!)
@@ -293,33 +317,60 @@ def run_ceasefire_and_cycles_simulation(
         world.advance(cycle_seconds)
 
     sim_hours = (cycles * cycle_seconds) / 3600.0
-    total_income = world.total_raid_loot + world.total_oasis_kill_reward
+    oasis_clearing_total = sum(
+        int(r.get("kill_reward", 0))
+        for r in world.reports
+        if r.get("is_oasis") and r.get("kind") == "clearing"
+    )
+    oasis_steady_total = sum(
+        int(r.get("kill_reward", 0))
+        for r in world.reports
+        if r.get("is_oasis") and r.get("kind") != "clearing"
+    )
+    dead_yield_hr = round(world.total_raid_loot / max(1e-6, sim_hours), 1)
+    oasis_steady_hr = round(oasis_steady_total / max(1e-6, sim_hours), 1)
+
+    # Summarize final disposition of #2237 rows (especially far rows)
+    final_slots = page.fetch_live_farm_lists(refresh=True)
+    v16572_slots = [s for s in final_slots if s.village_id == 16572 and s.xy in orig_2237_xys]
+    list_2237_open = [s for s in v16572_slots if s.active]
+    list_2237_closed = [s for s in v16572_slots if not s.active]
+
     return {
         "mode": mode,
         "with_competitors": with_competitors,
         "competitors_count": len(world.competitors),
-        "competitor_animals_stolen": sum(c.animals_stolen for c in world.competitors),
+        "raid_stats_loaded": len(raid_stats),
         "cycles": cycles,
         "sim_hours": round(sim_hours, 2),
-        "respawned_during_ceasefire": respawned_during_ceasefire,
-        "ceasefire_recovery": {
-            "active_oases_checked": cf_res.active_oases_checked,
-            "clearing_dispatched": cf_res.clearing_dispatched,
-            "oases_kept_active_cleared": cf_res.oases_kept_active_cleared,
-            "oases_deactivated_for_queue": cf_res.oases_deactivated_for_queue,
-            "disabled_skipped": cf_res.disabled_skipped,
-        },
-        "total_raid_loot": world.total_raid_loot,
-        "total_oasis_kill_reward": world.total_oasis_kill_reward,
-        "total_income": total_income,
-        "est_res_per_hour": round(total_income / sim_hours, 1) if sim_hours > 0 else 0.0,
-        "oasis_res_per_hour": round(world.total_oasis_kill_reward / sim_hours, 1) if sim_hours > 0 else 0.0,
-        "dead_farm_res_per_hour": round(world.total_raid_loot / sim_hours, 1) if sim_hours > 0 else 0.0,
+        "ceasefire_respawned_animals": respawned_during_ceasefire,
+        "ceasefire_recovery": cf_res.__dict__,
         "total_raids_sent": world.total_raids_sent,
         "total_raids_refused": world.total_raids_refused,
+        "total_raid_loot": world.total_raid_loot,
+        "total_oasis_kill_reward": world.total_oasis_kill_reward,
+        "oasis_clearing_yield_total": oasis_clearing_total,
+        "oasis_steady_raid_yield_total": oasis_steady_total,
+        "dead_farm_yield_per_hour": dead_yield_hr,
+        "oasis_steady_raid_yield_per_hour": oasis_steady_hr,
+        "total_steady_yield_per_hour": round(dead_yield_hr + oasis_steady_hr, 1),
+        "total_yield_including_clearing_per_hour": round((world.total_raid_loot + world.total_oasis_kill_reward) / max(1e-6, sim_hours), 1),
         "total_troops_lost": world.total_troops_lost,
-        "total_clearing_sent": world.total_clearing_sent,
-        "cutover_done": cutover_done,
-        "final_cycle": per_cycle_checks[-1] if per_cycle_checks else {},
+        "competitor_kills": getattr(world, "total_competitor_kills", sum(getattr(c, "kills", 0) for c in world.competitors)),
+        "list_2237_final": {
+            "total_tracked": len(v16572_slots),
+            "open_count": len(list_2237_open),
+            "closed_count": len(list_2237_closed),
+            "closed_lists": sorted({s.list_name for s in list_2237_closed}),
+        },
+        "invariants": {
+            "all_start_all_ok": all(c["start_all_ok"] for c in per_cycle_checks),
+            "max_mixed_lists": max(c["mixed_lists"] for c in per_cycle_checks),
+            "max_holding_active": max(c["holding_active"] for c in per_cycle_checks),
+            "max_low_atk_single": max(c["low_atk_single"] for c in per_cycle_checks),
+            "max_disabled_writes": max(c["disabled_writes"] for c in per_cycle_checks),
+            "final_non_canonical_oasis": per_cycle_checks[-1]["non_canonical_oasis"],
+            "cutover_completed": cutover_done,
+        },
         "per_cycle": per_cycle_checks,
     }
