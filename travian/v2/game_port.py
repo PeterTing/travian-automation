@@ -11,13 +11,16 @@ Hard safety guarantees:
 """
 from __future__ import annotations
 
+import os
 import time
+from urllib.parse import urlparse
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
 from travian.v2.action_log import ActionLogger
 from travian.v2.models import SlotRecord, VillageState
 from travian.v2.rules import clean_troops, slot_target_is_oasis, classify_slot_is_oasis
+from travian.v2 import ui
 
 
 class ShadowModeWriteError(PermissionError):
@@ -27,6 +30,49 @@ class ShadowModeWriteError(PermissionError):
 def _parse_xy(xy: str) -> tuple[int, int]:
     parts = str(xy).split("|")
     return int(parts[0]), int(parts[1])
+
+
+def _default_slot_menu(page: Any, list_id: int, slot_id: Any, entry: str) -> bool:
+    """Translate GamePort row actions into the actual Travian controls."""
+    from travian.modules import farm_list as fl
+    from travian.modules import farm_list_ui as fui
+
+    if entry == "deactivate":
+        return bool(fl.deactivate_slot(page, int(list_id), slot_id))
+    if entry == "activate":
+        return bool(fl.activate_slot(page, int(list_id), slot_id))
+    if entry != "delete":
+        res = fui.open_slot_context_menu_and_click(page, int(list_id), slot_id, entry)
+        return bool(res[0]) if isinstance(res, tuple) else bool(res)
+
+    from travian.modules.farm_manager import writer_allowed
+    if not writer_allowed("delete"):
+        return False
+    ui.close_game_dialogs(page)
+    if not fl._ensure_farm_list_expanded(page, int(list_id)):
+        return False
+    fui.scroll_slot_into_dom(page, int(list_id), slot_id)
+    row = page.locator(
+        f'.farmListWrapper:has([data-list="{int(list_id)}"]) tr.slot:has(input[data-slot-id="{slot_id}"])'
+    )
+    if row.count() != 1:
+        return False
+    row.first.locator("td.openContextMenu a").first.click(timeout=8_000)
+    entries = page.locator(".contextMenuWrapper button.entry:visible")
+    entries.first.wait_for(state="visible", timeout=8_000)
+    delete = page.locator(
+        ".contextMenuWrapper button.entry.delete:visible, .contextMenuWrapper button.entry.remove:visible"
+    )
+    if delete.count():
+        delete.last.click(timeout=8_000)
+    else:
+        # Travian T4.6 may place Delete inside the row's Edit dialog.
+        page.locator(".contextMenuWrapper button.entry.edit:visible").last.click(timeout=8_000)
+        dlg = page.locator(".dialog:visible").filter(has=page.locator('input[name="x"]')).last
+        dlg.locator("button.delete").first.wait_for(state="visible", timeout=8_000)
+        dlg.locator("button.delete").first.click(timeout=8_000)
+    ui.confirm_delete(page, removed=lambda: row.count() == 0)
+    return True
 
 
 @dataclass
@@ -65,7 +111,7 @@ class V1Primitives:
 
         return cls(
             open_farm_lists=v1_fl.open_farm_lists,
-            list_farm_lists=v1_fl.list_farm_lists,
+            list_farm_lists=ui.read_live_farm_lists,
             read_ownership_notice=v1_fl.read_ownership_notice,
             parse_ownership_notice=v1_rules.parse_ownership_notice,
             fetch_troop_snapshot=v1_troop.fetch_troop_snapshot,
@@ -73,12 +119,11 @@ class V1Primitives:
             parse_report_defender=v1_rep.parse_report_defender,
             edit_slot_troops_ui=v1_ui.edit_slot_troops_ui,
             move_slot_via_edit=v1_ui.move_slot_via_edit,
-            open_slot_context_menu_and_click=v1_ui.open_slot_context_menu_and_click,
+            open_slot_context_menu_and_click=_default_slot_menu,
             click_start_all_farm_lists_ui=v1_ui.click_start_all_farm_lists_ui,
             send_scout_wave=v1_df.send_scout_wave,
             send_catapult_attack=v1_cata.send_catapult_attack,
             send_clear=v1_patrol.send_clear,
-            enable_only_losses_ui=v1_df._enable_only_losses_on_managed_list_ui,
         )
 
 
@@ -93,6 +138,7 @@ class GamePort:
     server: str = ""
     _list_cache: dict[str, dict[str, Any]] = field(default_factory=dict, init=False)
     _only_losses_cache: dict[str, bool] = field(default_factory=dict, init=False)
+    _consent_handler_installed: bool = field(default=False, init=False, repr=False)
 
     def _p(self) -> V1Primitives:
         if self.primitives is None:
@@ -126,6 +172,104 @@ class GamePort:
                 f"GamePort is in shadow_mode=True: write {action!r} (list={list_name!r}, xy={xy!r}) is forbidden"
             )
 
+        # The shadow-mode refusal above happens before any browser interaction.
+        if self._has_browser_ui():
+            self._assert_server()
+            self.dismiss_consent_dialog()
+            self._install_consent_handler()
+
+    def _has_browser_ui(self) -> bool:
+        return (
+            type(self.page).__module__.startswith("playwright.")
+            or getattr(type(self.page), "_v2_browser_ui", False) is True
+        )
+
+    @staticmethod
+    def _server_host(value: str) -> str:
+        host = urlparse(value if "://" in value else "https://" + value).hostname or ""
+        return host.removesuffix(".travian.com")
+
+    def _assert_server(self) -> None:
+        url = str(getattr(self.page, "url", "") or "")
+        if "login" in urlparse(url).path.lower():
+            raise RuntimeError("login_page_detected: refusing game write")
+        actual = self._server_host(url) if url.startswith("http") else ""
+        for expected in (self.server, os.environ.get("TRAVIAN_SERVER", "")):
+            if expected and actual and self._server_host(expected) != actual:
+                raise RuntimeError(f"server_mismatch: expected={self._server_host(expected)} actual={actual}")
+        from travian.config import SERVER as configured
+        if self.primitives is None and actual and self._server_host(configured) != actual:
+            raise RuntimeError(
+                f"server_mismatch: configured={self._server_host(configured)} actual={actual}"
+            )
+
+    def _install_consent_handler(self) -> None:
+        """Dismiss a consent dialog that loads late, in the middle of a write."""
+        if self._consent_handler_installed:
+            return
+        add = getattr(self.page, "add_locator_handler", None)
+        if callable(add):
+            add(self.page.locator(ui.CONSENT_DIALOG), lambda _locator: self.dismiss_consent_dialog(_from_handler=True))
+            self._consent_handler_installed = True
+
+    def dismiss_consent_dialog(self, *, _from_handler: bool = False) -> bool:
+        """Close ConsentManager's modal through its own visible button.
+
+        The modal lives in the open shadow root of #cmpwrapper. Reject non-essential
+        cookies when offered; otherwise use the visible Accept or Save button.
+        Never force-click or hide the overlay.
+        """
+        page = self.page
+        dialog = page.locator(ui.CONSENT_DIALOG).first
+        if dialog.count() == 0 or not dialog.is_visible():
+            return False
+        t0 = time.monotonic()
+        self.action_logger.log(
+            phase="intent", role="GamePort", action="dismiss_consent_dialog",
+            result="pending", intent="dismiss_consent_dialog",
+        )
+        choice = ""
+        # The automatic handler must not intercept the consent button's own click.
+        suspend = self._consent_handler_installed and not _from_handler
+        try:
+            if suspend:
+                page.remove_locator_handler(page.locator(ui.CONSENT_DIALOG))
+                self._consent_handler_installed = False
+            for name, selector in (
+                ("reject_all", "#cmpwrapper #cmpwelcomebtnno a"),
+                ("accept_all", "#cmpwrapper #cmpwelcomebtnyes a"),
+                ("save", "#cmpwrapper #cmpwelcomebtnsave a"),
+            ):
+                button = page.locator(selector).first
+                if button.count() and button.is_visible():
+                    choice = name
+                    button.click(timeout=8_000)
+                    break
+            if not choice:
+                # The dialog may be loading or closing by itself; give it a moment.
+                try:
+                    dialog.wait_for(state="hidden", timeout=3_000)
+                except Exception as exc:
+                    raise RuntimeError("consent_dialog_has_no_visible_dismiss_button") from exc
+            dialog.wait_for(state="hidden", timeout=8_000)
+        except Exception as exc:
+            self.action_logger.log(
+                phase="outcome", role="GamePort", action="dismiss_consent_dialog",
+                result="failed", intent="dismiss_consent_dialog",
+                duration_ms=(time.monotonic() - t0) * 1000.0, error=str(exc),
+            )
+            raise
+        finally:
+            if suspend:
+                self._install_consent_handler()
+        self.action_logger.log(
+            phase="outcome", role="GamePort", action="dismiss_consent_dialog",
+            result="ok", intent="dismiss_consent_dialog",
+            readback={"choice": choice or "closed_itself", "visible": False},
+            duration_ms=(time.monotonic() - t0) * 1000.0,
+        )
+        return True
+
     def _resolve_list_id(self, list_name: str) -> int:
         if list_name not in self._list_cache:
             self.fetch_live_farm_lists(refresh=True)
@@ -148,7 +292,7 @@ class GamePort:
         try:
             p = self._p()
             if refresh and p.open_farm_lists is not None:
-                p.open_farm_lists(self.page, fresh=False)
+                p.open_farm_lists(self.page, fresh=True)
             assert p.list_farm_lists is not None
             raw_lists = p.list_farm_lists(self.page) or []
             self._list_cache.clear()
@@ -448,15 +592,210 @@ class GamePort:
         assert p.open_slot_context_menu_and_click is not None
         return bool(p.open_slot_context_menu_and_click(self.page, lid, slot_id, "delete"))
 
+    def _fresh_raw_lists(self) -> list[dict[str, Any]]:
+        from travian.modules.farm_list import open_farm_lists
+
+        open_farm_lists(self.page, fresh=True)
+        self._assert_server()
+        lists = ui.read_raw_farm_lists(self.page)
+        self.dismiss_consent_dialog()
+        return lists
+
+    def _open_list_dialog(self, fl: dict[str, Any]) -> Any:
+        ui.close_game_dialogs(self.page)
+        lid = int(fl["id"])
+        edit = self.page.locator(f'.farmListWrapper:has([data-list="{lid}"]) .editFarmListName')
+        if edit.count() != 1:
+            raise RuntimeError(f"edit_list_button_not_unique:list={lid},count={edit.count()}")
+        edit.click(timeout=8_000)
+        dlg = self.page.locator(".dialog:visible").filter(
+            has=self.page.locator('input[name="listName"]')
+        ).last
+        dlg.wait_for(state="visible", timeout=8_000)
+        self._verify_list_dialog(dlg, fl)
+        return dlg
+
+    @staticmethod
+    def _verify_list_dialog(dlg: Any, fl: dict[str, Any]) -> None:
+        name = dlg.locator('input[name="listName"]').input_value()
+        if name != str(fl.get("name") or ""):
+            raise RuntimeError(f"edit_dialog_wrong_list:want={fl.get('name')!r},got={name!r}")
+        village = dlg.locator('select[name="villageId"]')
+        owner = (fl.get("ownerVillage") or {}).get("id")
+        if village.count() and owner is not None and village.input_value() != str(owner):
+            raise RuntimeError(
+                f"edit_dialog_wrong_village:want={owner},got={village.input_value()}"
+            )
+
+    def _list_action(self, action: str, list_name: str, params: dict[str, Any], body: Callable[[], Any]) -> Any:
+        t0 = time.monotonic()
+        self.action_logger.log(
+            phase="intent", role="GamePort", action=action, result="pending",
+            list_name=list_name, intent=action, params_after=params,
+        )
+        try:
+            result, readback = body()
+        except Exception as exc:
+            self.action_logger.log(
+                phase="outcome", role="GamePort", action=action, result="failed",
+                list_name=list_name, intent=action, params_after=params,
+                duration_ms=(time.monotonic() - t0) * 1000.0, error=str(exc),
+            )
+            raise
+        self._list_cache.clear()
+        ok = bool(readback.get("verified"))
+        self.action_logger.log(
+            phase="outcome", role="GamePort", action=action,
+            result="ok" if ok else "mismatch",
+            list_name=list_name, intent=action, params_after=params, readback=readback,
+            duration_ms=(time.monotonic() - t0) * 1000.0,
+            error="" if ok else f"{action}_readback_mismatch",
+        )
+        self._only_losses_cache.pop(list_name, None)
+        return result if ok else False
+
+    @staticmethod
+    def _list_readback(fl: dict[str, Any] | None) -> dict[str, Any] | None:
+        if fl is None:
+            return None
+        return {
+            "id": fl.get("id"),
+            "name": fl.get("name"),
+            "village_id": (fl.get("ownerVillage") or {}).get("id"),
+            "only_losses": fl.get("onlyLosses"),
+            "slots": len(fl.get("slots") or []),
+        }
+
     def set_only_losses(self, list_name: str, enabled: bool) -> bool:
         self._guard_write("set_only_losses", list_name=list_name)
-        lid = self._resolve_list_id(list_name)
         p = self._p()
-        assert p.enable_only_losses_ui is not None
-        ok = bool(p.enable_only_losses_ui(self.page, lid)) if enabled else False
+        if p.enable_only_losses_ui is not None:
+            lid = self._resolve_list_id(list_name)
+            ok = bool(p.enable_only_losses_ui(self.page, lid)) if enabled else False
+            if ok:
+                self._only_losses_cache[list_name] = enabled
+            return ok
+
+        def body():
+            lists = self._fresh_raw_lists()
+            matches = [fl for fl in lists if fl.get("name") == list_name]
+            if len(matches) != 1:
+                raise RuntimeError(f"farm_list_not_unique:{list_name!r},count={len(matches)}")
+            fl = matches[0]
+            want = bool(enabled)
+            if fl.get("onlyLosses") is not want:
+                dlg = self._open_list_dialog(fl)
+                ui.set_only_losses_checkbox(dlg, want)
+                self._verify_list_dialog(dlg, fl)
+                dlg.locator("button.save").first.click(timeout=8_000)
+                dlg.wait_for(state="hidden", timeout=8_000)
+            after = next((x for x in self._fresh_raw_lists() if x.get("id") == fl["id"]), None)
+            ok = after is not None and after.get("onlyLosses") is want
+            return True, {"verified": ok, "list": self._list_readback(after)}
+
+        ok = bool(self._list_action("set_only_losses", list_name, {"only_losses": bool(enabled)}, body))
         if ok:
-            self._only_losses_cache[list_name] = enabled
+            self._only_losses_cache[list_name] = bool(enabled)
         return ok
+
+    def create_list(self, village_id: int, list_name: str, *, only_losses: bool = True) -> int | bool:
+        """Create a farm list and verify its saved settings from a fresh page."""
+        self._guard_write("create_list", list_name=list_name)
+
+        def body():
+            lists = self._fresh_raw_lists()
+            if any(
+                fl.get("name") == list_name
+                and int((fl.get("ownerVillage") or {}).get("id") or 0) == int(village_id)
+                for fl in lists
+            ):
+                raise RuntimeError(f"farm_list_already_exists:{list_name!r}")
+            ui.close_game_dialogs(self.page)
+            self.page.locator("button.createFarmList").first.click(timeout=8_000)
+            dlg = self.page.locator(".dialog:visible").filter(
+                has=self.page.locator('input[name="listName"]')
+            ).last
+            dlg.wait_for(state="visible", timeout=8_000)
+            dlg.locator('input[name="listName"]').fill(str(list_name))
+            dlg.locator('select[name="villageId"]').select_option(str(int(village_id)))
+            ui.set_only_losses_checkbox(dlg, bool(only_losses))
+            self._verify_list_dialog(
+                dlg, {"name": list_name, "ownerVillage": {"id": int(village_id)}}
+            )
+            dlg.locator("button.save").first.click(timeout=8_000)
+            dlg.wait_for(state="hidden", timeout=8_000)
+            after = [
+                fl for fl in self._fresh_raw_lists()
+                if fl.get("name") == list_name
+                and int((fl.get("ownerVillage") or {}).get("id") or 0) == int(village_id)
+            ]
+            fl = after[0] if len(after) == 1 else None
+            ok = fl is not None and fl.get("onlyLosses") is bool(only_losses)
+            return (int(fl["id"]) if fl is not None else False), {
+                "verified": ok, "list": self._list_readback(fl)
+            }
+
+        return self._list_action(
+            "create_list", list_name,
+            {"village_id": int(village_id), "only_losses": bool(only_losses)}, body,
+        )
+
+    def delete_list(self, list_name: str, *, expected_list_id: int | None = None,
+                    expected_village_id: int | None = None) -> bool:
+        """Delete one empty farm list after verifying its id, name and village."""
+        self._guard_write("delete_list", list_name=list_name)
+
+        def body():
+            lists = self._fresh_raw_lists()
+            matches = [
+                fl for fl in lists
+                if fl.get("name") == list_name
+                and (expected_list_id is None or int(fl["id"]) == int(expected_list_id))
+                and (
+                    expected_village_id is None
+                    or int((fl.get("ownerVillage") or {}).get("id") or 0) == int(expected_village_id)
+                )
+            ]
+            if len(matches) != 1:
+                raise RuntimeError(f"farm_list_not_unique:{list_name!r},count={len(matches)}")
+            fl = matches[0]
+            if fl.get("slots") or int(fl.get("slotsAmount") or 0) > 0:
+                raise RuntimeError(f"farm_list_not_empty:{list_name!r}")
+            dlg = self._open_list_dialog(fl)
+            self._verify_list_dialog(dlg, fl)
+            native = []
+
+            def on_dialog(d: Any) -> None:
+                if getattr(d, "type", "") == "confirm":
+                    native.append(d.type)
+                    d.accept()
+                else:
+                    d.dismiss()
+
+            self.page.on("dialog", on_dialog)
+            try:
+                dlg.locator("button.delete").first.click(timeout=8_000)
+                ui.confirm_delete(
+                    self.page,
+                    removed=lambda: (
+                        dlg.count() == 0 or not dlg.is_visible()
+                    ) and self.page.locator(
+                        f'.farmListWrapper [data-list="{int(fl["id"])}"]'
+                    ).count() == 0,
+                )
+            finally:
+                self.page.remove_listener("dialog", on_dialog)
+            after = self._fresh_raw_lists()
+            gone = not any(int(x["id"]) == int(fl["id"]) for x in after)
+            return gone, {
+                "verified": gone, "list_id": int(fl["id"]), "gone": gone,
+                "native_confirmation": bool(native),
+            }
+
+        return bool(self._list_action(
+            "delete_list", list_name,
+            {"list_id": expected_list_id, "village_id": expected_village_id}, body,
+        ))
 
     def read_only_losses(self, list_name: str) -> bool:
         t0 = time.monotonic()
@@ -636,9 +975,8 @@ def _add_slot_ui_explicit_zeros(
     dismiss_open_dialogs(page)
     _ensure_farm_list_expanded(page, int(list_id))
     wrapper = _farm_list_wrapper(page, int(list_id))
+    # Only the requested list: never fall back to another list's Add Target button.
     add_btn = wrapper.locator("td.addTarget")
-    if add_btn.count() == 0:
-        add_btn = page.locator("td.addTarget")
     if add_btn.count() == 0 or not _click_locator(add_btn.first):
         raise RuntimeError(f"add_target_button_missing:list={list_id}")
 
