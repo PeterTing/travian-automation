@@ -4,7 +4,7 @@ Every game farm-list mutation MUST go through WriteGateway.
 It enforces:
   1. Role-based write ownership (no two roles may ever write the same list kind).
   2. Standing rules: 00-1C disabled, ASI forbidden, KOALA demolition forbidden,
-     attack<60 min 2, affordability cap (<= real village troops), onlyLosses on active lists.
+     attack<84.5 min 2, affordability cap (<= real village troops), onlyLosses on active lists.
   3. Atomic moves: deactivate -> move -> read back by (x, y) -> verify inactive.
   4. Read-back verification on every write (readback mismatch ALWAYS counts as failure 'mismatch', NEVER 'ok').
   5. Structured ActionLogger: writes 'intent' BEFORE action and 'outcome' AFTER readback.
@@ -225,19 +225,39 @@ class WriteGateway:
                     f"Troop count {u}={cnt} exceeds village {village.village_id} owned total {avail}"
                 )
             cleaned[u] = cnt
-        if sum(cleaned.values()) == 1:
-            unit = next(iter(cleaned))
-            from travian.v2.rules import LONE_ATTACKER_OFFENSE, unit_stat
-            atk, _, _ = unit_stat(village.tribe, unit)
-            if atk < LONE_ATTACKER_OFFENSE:
-                self._record_refusal(role, action, f"lone_attacker_floor:{unit}=1")
-                raise RuleViolationError(
-                    f"Lone attacker below 84.5 offense: tribe={village.tribe} unit {unit}=1"
-                )
         if not cleaned:
             self._record_refusal(role, action, "zero_troops")
             raise RuleViolationError("All troop counts are zero")
         return cleaned
+
+    def _check_existing_attack_floor(
+        self,
+        role: Role,
+        action: WriteAction,
+        village: VillageState | None,
+        slot: dict[str, Any],
+        *,
+        list_name: str,
+        xy: str,
+    ) -> None:
+        """Refuse to activate (or move while active) an existing row below the attack floor."""
+        troops = clean_troops(slot.get("troops"))
+        if not troops:
+            return
+        if village is None:
+            self._record_refusal(role, action, "attack_floor_unknown_village", list_name=list_name, xy=xy)
+            raise RuleViolationError(
+                f"Standing rule violation: cannot verify attack floor for {list_name} {xy} without a village"
+            )
+        for u, cnt in troops.items():
+            fl = attack_floor(village.tribe, u)
+            if cnt < fl:
+                self._record_refusal(
+                    role, action, f"attack_floor_violation:{u}={cnt}<{fl}", list_name=list_name, xy=xy
+                )
+                raise RuleViolationError(
+                    f"Standing rule violation: tribe={village.tribe} unit {u}={cnt} < floor {fl}"
+                )
 
     def press_start_all(self, role: Role, *, reason: str = "11m_schedule") -> WriteResult:
         self._check_role(role, "press_start_all")
@@ -418,6 +438,11 @@ class WriteGateway:
             self._record_refusal(role, "set_slot_active", "slot_not_found", list_name=list_name, xy=xy, result_kind="failed")
             self.audit_log.append(res)
             return res
+
+        if active:
+            self._check_existing_attack_floor(
+                role, "set_slot_active", village, cur, list_name=list_name, xy=xy
+            )
 
         with self._village_scope(village):
             self.page.set_slot_active(list_name, cur["slot_id"], active)
@@ -790,6 +815,10 @@ class WriteGateway:
         t0 = time.monotonic()
         with self._village_scope(village):
             src = self.page.read_slot_by_xy(src_list, xy)
+        if src is not None and not require_inactive and bool(src.get("active")):
+            self._check_existing_attack_floor(
+                role, "atomic_move_slot", village, src, list_name=src_list, xy=xy
+            )
         self.action_logger.log(
             phase="intent", role=role, action="atomic_move_slot", result="pending",
             list_name=src_list, slot_id=src.get("slot_id") if src else None, xy=xy,

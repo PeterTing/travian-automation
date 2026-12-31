@@ -374,16 +374,16 @@ class ListOrganizer:
                 if r.is_oasis:
                     r.troops = planned_oasis_troops(r.orig_troops, village.village_id, village.name)
                 else:
-                    r.troops = enforce_attack_floor(tribe, {primary_u: fl})
+                    r.troops = {primary_u: fl}
         elif self.mode == "same_unit":
             for r in rows:
                 if r.is_oasis:
                     r.troops = planned_oasis_troops(r.orig_troops, village.village_id, village.name)
                 else:
                     u = next(iter(r.orig_troops))
-                    r.troops = enforce_attack_floor(tribe, {u: attack_floor(tribe, u)})
+                    r.troops = {u: attack_floor(tribe, u)}
         else:
-            # baseline: keep orig_troops with attack<60 floor
+            # baseline: keep orig_troops with attack<84.5 floor
             for r in rows:
                 r.troops = planned_oasis_troops(r.orig_troops, village.village_id, village.name) if r.is_oasis else enforce_attack_floor(tribe, r.orig_troops)
 
@@ -434,6 +434,8 @@ class ListOrganizer:
             else:
                 r.active = False
                 eligible_oases.append(r)
+                if self._predict_strong_respawn_before_arrival(village, r, om_now):
+                    r.preempt_clear = True
         for r in dead_rows:
             r.active = False
 
@@ -531,7 +533,7 @@ class ListOrganizer:
                         _, carry_u, _ = unit_stat(tribe, u)
                         if carry_u <= 0:
                             continue
-                        fl = enforce_attack_floor(tribe, {u: attack_floor(tribe, u)}).get(u, attack_floor(tribe, u))
+                        fl = attack_floor(tribe, u)
                         rt = _village_round_trip(village, r.distance, {u: fl})
                         w = waves_in_flight(rt, self.send_interval_seconds)
                         need_u = fl * w
@@ -659,7 +661,7 @@ class ListOrganizer:
                         )
                     )
 
-        # Final planner-side floor enforcement on every planned row (attack<60 => >=2).
+        # Final planner-side floor enforcement on every planned row (attack<84.5 => >=2).
         for r in rows:
             fixed = planned_oasis_troops(r.orig_troops, village.village_id, village.name) if r.is_oasis else enforce_attack_floor(tribe, r.troops)
             if fixed != r.troops:
@@ -871,12 +873,49 @@ class ListOrganizer:
         )
 
 
+    def _predict_strong_respawn_before_arrival(self, village: VillageState, r: PlannedRow, om) -> bool:
+        """Plan an early clearing wave from the latest report and the nerd respawn model.
+
+        The row stays open: the orchestrator sends clearing first, then the same
+        cycle's Start all sends the fixed oasis troops (Peter 23:39).
+        """
+        if not getattr(self, "predict_enabled", True):
+            return False
+        if om is None or r.clearing_in_flight or not r.source_was_active:
+            return False
+        otype = str(om.oasis_type or "").lower()
+        if otype not in ("crop", "crop50"):
+            return False
+        last_clear = getattr(om, "last_clear_cycle", None)
+        if last_clear is not None:
+            elapsed_s = max(0, int(getattr(self, "cycle_index", 0)) - int(last_clear)) * 660.0
+        else:
+            landing = getattr(self, "clearing_landings", {}).get((village.village_id, r.xy))
+            if landing is not None:
+                elapsed_s = float(getattr(self, "now_wall", 0.0)) - float(landing)
+                if elapsed_s < 0:
+                    return False
+            elif om.last_cleared_hours_ago is not None:
+                elapsed_s = max(0.0, float(om.last_cleared_hours_ago) * 3600.0)
+            else:
+                return False
+        from travian.v2.respawn_forecast import forecast_strong_respawn
+        raid_one_way_s = 1800.0 * _village_round_trip(village, r.distance, r.troops)
+        age = om.observed_age_hours if om.observed_age_hours is not None else om.last_report_age_hours
+        return forecast_strong_respawn(
+            tribe=village.tribe,
+            animals=om.animals,
+            elapsed_since_clear_s=elapsed_s,
+            raid_one_way_s=raid_one_way_s,
+            report_age_s=max(0.0, float(age or 0.0) * 3600.0),
+        )
+
     def _schedule_clearing(self, *, village, rows, oasis_meta, capacity_by_type):
         from travian.v2.clearing_plan import size_worst_case_clearing
 
         waves = []
         for r in rows:
-            if not r.needs_clearing or r.clearing_in_flight:
+            if not (r.needs_clearing or r.preempt_clear) or r.clearing_in_flight:
                 continue
             om = oasis_meta.get(r.xy)
             wave = size_worst_case_clearing(

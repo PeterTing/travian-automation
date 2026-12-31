@@ -346,11 +346,12 @@ class ZeroLossSolution:
 
 
 def min_troops_for_unit(tribe: int, unit: str) -> int:
-    """Enforce minimum 2 troops for any unit whose base attack is strictly below 60."""
+    """Enforce minimum 2 troops for any unit whose base attack is strictly below 84.5."""
     stats = get_unit_stats(tribe, unit)
     if not stats:
         return 1
-    return 2 if float(stats.get("attack") or 0.0) < 60.0 else 1
+    from travian.v2.rules import MIN_SINGLE_UNIT_ATTACK
+    return 2 if float(stats.get("attack") or 0.0) < MIN_SINGLE_UNIT_ATTACK else 1
 
 
 def solve_min_zero_loss_troops(

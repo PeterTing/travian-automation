@@ -224,6 +224,9 @@ def run_ceasefire_recovery(
                 orchestrator._dispatched_clearing.append(
                     (v.village_id, sl.xy, dict(plan.troops), now_wall + rt_s)
                 )
+                landings = getattr(orchestrator, "_clearing_landings", None)
+                if landings is not None:
+                    landings[(v.village_id, sl.xy)] = now_wall + rt_s / 2.0
                 result.details.append({
                     "village_id": v.village_id,
                     "xy": sl.xy,

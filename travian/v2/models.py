@@ -112,6 +112,7 @@ class OasisMeta:
     competitor_detected: bool = False
     last_cleared_hours_ago: float | None = None
     observed_age_hours: float | None = None
+    last_clear_cycle: int | None = None
 
 
 @dataclass
@@ -179,6 +180,7 @@ class PlannedRow:
     clearing_verified: bool = False
     clearing_in_flight: bool = False
     needs_clearing: bool = False
+    preempt_clear: bool = False
 
 
 @dataclass

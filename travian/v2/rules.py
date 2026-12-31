@@ -103,38 +103,31 @@ def unit_stat(tribe: int | None, unit: str) -> tuple[int, int, float]:
     return t.get(unit, (60, 50, 10.0))
 
 
+# Peter 2027-01-01 00:01: any raid unit with attack below 84.5 must send at least 2.
+# Replaces the previous 60 threshold.
+MIN_SINGLE_UNIT_ATTACK = 84.5
+
+
 def attack_floor(tribe: int | None, unit: str) -> int:
-    """Standing rule: any raid unit with attack < 60 must send at least 2, never 1."""
+    """Standing rule: any raid unit with attack < 84.5 must send at least 2, never 1."""
+    known = UNIT_STATS.get(int(tribe or 1), UNIT_STATS[1])
     atk, _, _ = unit_stat(tribe, unit)
-    return 2 if atk < 60 else 1
-
-
-# Kirilloid / oasis_combat: a lone attacker whose offense is below 84.5 dies even
-# against an empty target. Roman t3 attack is 70, so one t3 dies on an empty dead farm.
-LONE_ATTACKER_OFFENSE = 84.5
-
-
-def enforce_lone_attacker_floor(tribe: int | None, troops: dict[str, int]) -> dict[str, int]:
-    """If the whole wave is a single troop below 84.5 offense, send 2 instead."""
-    out = {u: int(n) for u, n in troops.items() if int(n or 0) > 0}
-    if sum(out.values()) != 1:
-        return out
-    unit = next(iter(out))
-    atk, _, _ = unit_stat(tribe, unit)
-    if atk < LONE_ATTACKER_OFFENSE:
-        out[unit] = 2
-    return out
+    # Siege, chief and settler units are not in the raid-unit table; keep the old
+    # handling for their fallback stats rather than treating the fallback as a real attack.
+    if unit not in known and unit not in RAID_UNIT_KEYS:
+        return 2 if atk < 60 else 1
+    return 2 if atk < MIN_SINGLE_UNIT_ATTACK else 1
 
 
 def enforce_attack_floor(tribe: int | None, troops: dict[str, int]) -> dict[str, int]:
-    """Single-gateway invariant: never allow attack<60 unit count == 1."""
+    """Single-gateway invariant: never allow attack<84.5 unit count == 1."""
     out: dict[str, int] = {}
     for u, n in troops.items():
         cnt = int(n or 0)
         if cnt <= 0:
             continue
         out[u] = max(cnt, attack_floor(tribe, u))
-    return enforce_lone_attacker_floor(tribe, out)
+    return out
 
 
 def is_asi(tgt: TargetRecord | None) -> bool:

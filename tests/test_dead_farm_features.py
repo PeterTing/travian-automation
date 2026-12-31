@@ -25,14 +25,14 @@ from travian.modules.dead_farm_sync import build_tiered_sync_plan
 
 class TestDeadFarmNewRequirements(unittest.TestCase):
     # Item 3: attack < 60 -> min 2 troops
-    def test_min_troops_for_unit_below_and_above_60_attack(self):
-        # Attack < 60 must require >= 2
+    def test_min_troops_for_unit_below_and_above_84_5_attack(self):
+        # Attack < 84.5 must require >= 2
         self.assertEqual(min_troops_for_unit(1, "t1"), 2)  # Roman Legionnaire atk=40
         self.assertEqual(min_troops_for_unit(2, "t1"), 2)  # Teuton Clubswinger atk=40
         self.assertEqual(min_troops_for_unit(2, "t5"), 2)  # Teuton Paladin atk=55
         self.assertEqual(min_troops_for_unit(3, "t1"), 2)  # Gaul Phalanx atk=15
-        # Attack >= 60 may use 1
-        self.assertEqual(min_troops_for_unit(2, "t3"), 1)  # Teuton Axeman atk=60
+        self.assertEqual(min_troops_for_unit(2, "t3"), 2)  # Teuton Axeman atk=60
+        # Attack >= 84.5 may use 1
         self.assertEqual(min_troops_for_unit(1, "t5"), 1)  # Roman EI atk=120
         self.assertEqual(min_troops_for_unit(7, "t4"), 1)  # Hun Steppe Rider atk=120
 

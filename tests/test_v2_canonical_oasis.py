@@ -273,7 +273,7 @@ class TestCanonicalOasisCutover(unittest.TestCase):
                          xy="41|1", troops=dict(TEUTON))
         with self.assertRaisesRegex(RuleViolationError, "canonical"):
             self.gw.add_slot("ListOrganizer", village=self.villages[18059],
-                             list_name="v2-oasis-other-1", xy="42|1", troops={"t2": 1, "t4": 1, "t6": 1})
+                             list_name="v2-oasis-other-1", xy="42|1", troops={"t4": 1, "t6": 2})
 
 
     def test_after_cutover_deviation_is_reported_and_not_replanned(self):

@@ -231,10 +231,12 @@ def run_ceasefire_and_cycles_simulation(
     )
 
     per_cycle_checks: list[dict[str, Any]] = []
+    _cycle_now = [0]
     processed_reports = 0
     cutover_done = False
 
     for c_idx in range(1, cycles + 1):
+        _cycle_now[0] = c_idx
         # Inject realistic mid-simulation events
         if c_idx == 4:
             # Conquest event on a dead farm
@@ -350,7 +352,7 @@ def run_ceasefire_and_cycles_simulation(
                         om_r.animals = dict(oobj.animals)
                         om_r.observed_age_hours = 0.0
                     still_clearing = any(
-                        mv.kind == "clearing" and mv.target_xy == rxy and not mv.returned
+                        mv.kind == "clearing" and mv.target_xy == rxy and not mv.resolved_arrival
                         for mv in world.movements
                     )
                     if rep.get("kind") == "clearing" and rep.get("sword") in ("green", "yellow"):
@@ -358,6 +360,7 @@ def run_ceasefire_and_cycles_simulation(
                         if not still_clearing:
                             om_r.clearing_note = ""
                         om_r.last_cleared_hours_ago = 0.0
+                        om_r.last_clear_cycle = _cycle_now[0]
                     elif rep.get("kind") == "raid":
                         update_oasis_ewma(om_r, float(rep.get("kill_reward") or 0.0))
                         if rep.get("sword") in ("red", "yellow"):

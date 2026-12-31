@@ -76,6 +76,8 @@ class V2Orchestrator:
         self.wall_clock = wall_clock
         self.cycle_index = 0
         self.clearing_queue: list[ClearingTask] = []
+        # Estimated landing time of the latest clearing wave sent by this orchestrator.
+        self._clearing_landings: dict[tuple[int, str], float] = {}
         # Clearing waves dispatched by this orchestrator: (village, xy, troops, return_at)
         self._dispatched_clearing: list[tuple[int, str, dict[str, int], float]] = []
 
@@ -131,6 +133,9 @@ class V2Orchestrator:
             self.gateway.action_logger.cycle_id = f"cycle-{self.cycle_index}"
         t0 = self.clock()
         now_wall = self.wall_clock()
+        self.organizer.cycle_index = self.cycle_index
+        self.organizer.now_wall = now_wall
+        self.organizer.clearing_landings = self._clearing_landings
         deadline = t0 + self.cycle_budget_s
 
         # 1. Step 1 ListOrganizer across all 7 active villages (measured per-village)
@@ -450,6 +455,7 @@ class V2Orchestrator:
                     writes_ok += 1
                     clearing_dispatched += 1
                     om_w = oasis_meta.get(wave.xy)
+                    self._clearing_landings[(vid, wave.xy)] = self.wall_clock() + float(wave.one_way_hours) * 3600.0
                     if om_w is not None:
                         om_w.clearing_note = "clearing_in_flight"
                     self.clearing_queue = [
@@ -641,6 +647,7 @@ class V2Orchestrator:
                     self._dispatched_clearing.append(
                         (task.village_id, task.xy, dict(send_troops), self.wall_clock() + hold)
                     )
+                    self._clearing_landings[(task.village_id, task.xy)] = self.wall_clock() + hold / 2.0
                     if can_activate_now and sl is not None and is_canonical_oasis(sl.troops, vstate.village_id, vstate.name, vstate.tribe):
                         list_name = moved_to_list.get((task.village_id, task.xy)) or sl.list_name
                         orig_closed = list_name

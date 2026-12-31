@@ -8,7 +8,7 @@ Rollback triggers (Peter 12:08):
   5. Any ASI or KOALA rule violation
 
 Additional health checks:
-  - Any attack<60 unit with count == 1
+  - Any attack<84.5 unit with count == 1
   - Any mixed active/inactive list
   - Duplicate scout within 24h cooldown
   - Clearing queue backlog (>25) or staleness (>2h)
@@ -105,7 +105,7 @@ class V2Patrol:
                 PatrolFinding("unsent_active_oasis", "rollback", f"Active oasis row {xy} was not sent this cycle")
             )
 
-        # 3. Active row in ANY holding / quarantine list + mixed lists + ASI + attack<60 floor
+        # 3. Active row in ANY holding / quarantine list + mixed lists + ASI + attack<84.5 floor
         by_list: dict[tuple[int, int, str], list[SlotRecord]] = {}
         for sl in slots:
             by_list.setdefault((sl.village_id, sl.list_id, sl.list_name), []).append(sl)

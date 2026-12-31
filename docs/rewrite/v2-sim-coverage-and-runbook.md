@@ -21,7 +21,7 @@
 
 | v1 功能 | Repo 原始模組 | 模擬環境對應 | 測試對應 | 說明 |
 |---|---|---|---|---|
-| 羊單效率與兵力配置（含 111/11、`attack<60>=2`、整張清單關閉） | `travian/automations/farm_list.py`、`farm_trim.py`、`travian/v2/list_organizer.py` | `TravianSimWorld` + `SimGamePage` + `scenarios.py` | `tests/test_v2_list_organizer.py`、`test_sim_full_coverage.py` | 完整 12–36 週期端到端驗證 |
+| 羊單效率與兵力配置（含 111/11、`attack<84.5>=2`、整張清單關閉） | `travian/automations/farm_list.py`、`farm_trim.py`、`travian/v2/list_organizer.py` | `TravianSimWorld` + `SimGamePage` + `scenarios.py` | `tests/test_v2_list_organizer.py`、`test_sim_full_coverage.py` | 完整 12–36 週期端到端驗證 |
 | 強力收羊（高滿包目標與高效率收割最佳化） | `travian/modules/manual_farm_optimizer.py` | `SimDeadFarm` 資源累積與滿包模擬 + `ListOrganizer` 效率排序 | `tests/test_manual_farm_optimizer.py`、`test_sim_full_coverage.py` | 已有獨立單元測試與模擬器搶奪回饋 |
 | 找死羊（`map.sql` diff 找不活躍玩家） | `travian/automations/dead_farm.py`、`travian/v2/dead_farm_finder.py` | `SimDeadFarm` + `world.py` 地圖快照／人口停滯 | `tests/test_v2_dead_farm_finder.py`、`test_dead_farm*.py` | 完整模擬 |
 | 自動偵查（`待偵查` 清單與偵查戰報解析） | `travian/automations/dead_farm.py`、`travian/modules/scout_parser.py` | `ScoutSubsystem`（`travian/sim/subsystems.py`） | `tests/test_sim_full_coverage.py`、`test_scout*.py` | 完整模擬（含城牆／皇宮／資源） |
@@ -51,7 +51,7 @@
 在載入真實 `v1_intel_ro.json`（301 筆歷史 `raid_stats`）的 36 週期模擬中：
 - **Phase 1（停火後前 12 週期 / 2.2 小時）**：`baseline` 死羊收益 **54,283.6 res/hr** vs `same_unit` **5,675.0 res/hr**（9.6 倍）。
 - **Phase 2（穩態第 13–36 週期 / 4.4 小時）**：`baseline` 死羊收益 **132,507.7 res/hr** vs `same_unit` **46,176.6 res/hr**（2.87 倍）。
-- **原因**：`same_unit` 依歷史小波次或缺失 `raid_stats` 將大量死羊列縮到 `1–5` 隻，導致單波負重過低、吃不下停火累積與穩態產量；`baseline` 保留原有效兵力、嚴守 `attack<60>=2` 與綠洲 `111/11`，並依效率把 `#2237` 的 5 列超遠低效列整張關閉於 `v2-dead-e0-5-tail`。
+- **原因**：`same_unit` 依歷史小波次或缺失 `raid_stats` 將大量死羊列縮到 `1–5` 隻，導致單波負重過低、吃不下停火累積與穩態產量；`baseline` 保留原有效兵力、嚴守 `attack<84.5>=2` 與綠洲 `111/11`，並依效率把 `#2237` 的 5 列超遠低效列整張關閉於 `v2-dead-e0-5-tail`。
 - **結論**：**正式上線建議先採用 `baseline` 模式**，待 `report_collector` 滿包率回饋機制完善後再評估動態縮放模式。
 
 
@@ -73,6 +73,6 @@
 
 ## 5. `same_unit` vs `baseline` 語意與 36 週期上線決策
 
-- **`baseline`**：保留既有 v1 各列兵種與數量（僅強制 `attack<60>=2` 與綠洲 `111/11`），依效率排序並整張關閉低效清單。缺點是會沿用 v1 過時的大波次（即 20:04 造成 73 列被拒的根因），**不建議作為上線預設**。
+- **`baseline`**：保留既有 v1 各列兵種與數量（僅強制 `attack<84.5>=2` 與綠洲 `111/11`），依效率排序並整張關閉低效清單。缺點是會沿用 v1 過時的大波次（即 20:04 造成 73 列被拒的根因），**不建議作為上線預設**。
 - **`same_unit`（推薦上線）**：不換兵種，依 `raid_stats`（含連滿包 `consecutive_full_bags >= 2` 時自動依 `last_capacity * 1.6` 上調）與偵查資源動態計算每列兵數，受限於總兵力扣除清兵保留與來回波數，兵力不足時從效率最低的整張清單關閉。
 - **修正後 36 週期（6.6h）模擬結果**：`same_unit` 死羊收益自 5,675 提升至 **67,822.0 res/hr**，且全 36 週期所有核心不變量皆為 **0 違規**（`max_mixed_lists=0`、`max_active_non_canonical_oasis=0`、`final_non_canonical_oasis=0`、`cutover_completed=True`）。
