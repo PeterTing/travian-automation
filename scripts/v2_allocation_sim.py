@@ -33,13 +33,14 @@ from travian.v2.rules import (  # noqa: E402
     OASIS_TYPE_BASE_REWARD_PER_HR,
     attack_floor,
     classify_slot_is_oasis,
+    configured_send_interval,
     is_asi,
     is_holding_list_name,
     round_trip_hours,
     unit_stat,
 )
 
-CYCLE_H = 660.0 / 3600.0
+CYCLE_H = configured_send_interval() / 3600.0
 
 
 def load_history(v1_data: Path):
@@ -102,6 +103,8 @@ def main():
     targets, om, rs = load_readonly_v1_intel(v1_data)
     villages, slots, _ = overlay_live_troop_ledger(v1_data_dir=v1_data, villages=villages, slots=slots)
     load_clearing_evidence_ro(v1_data_dir=v1_data, oasis_meta=om)
+    from travian.v2.budget_loader import load_v1_budget_data_ro
+    load_v1_budget_data_ro(v1_data_dir=v1_data, villages=villages, slots=slots)
     hist = load_history(v1_data)
     now = time.time()
 
@@ -153,7 +156,7 @@ def main():
             # oasis raid itself: reward saturates with animals; troops mainly must win -> treat as flat in n
             return lambda n, rew=rew: rew if n > 0 else 0.0
         stock_cap, prod, last_t = dead_params(row["xy"], hist, targets.get(row["xy"]))
-        rt = round_trip_hours(row["dist"], v.tribe, {u: 1})
+        rt = round_trip_hours(row["dist"], v.tribe, {u: 1}, artifact=v.artifact_factor, ts_level=v.tournament_level, world_speed=v.world_speed)
         gap_h = CYCLE_H  # steady 11-min cadence between visits
         avail = min(stock_cap, prod * gap_h) if last_t else min(stock_cap, max(prod * gap_h, 50.0))
         row["avail"] = avail
@@ -167,7 +170,7 @@ def main():
             if n <= 0:
                 continue
             f = row["_f"]
-            rt = round_trip_hours(row["dist"], v.tribe, {row["unit"]: n})
+            rt = round_trip_hours(row["dist"], v.tribe, {row["unit"]: n}, artifact=v.artifact_factor, ts_level=v.tournament_level, world_speed=v.world_speed)
             waves_per_h = 1.0 / CYCLE_H  # Start all every 11 min
             tot += f(n) * waves_per_h
         return tot
@@ -177,8 +180,8 @@ def main():
         v = villages[vid]
         for row in rows.values():
             row["_f"] = value_fn(v, row)
-        # budget: steady-state troops per unit = total owned (same as planner)
-        budget = {u: int(n) for u, n in v.total_troops.items()}
+        # budget: steady-state troops per unit = total owned minus clearing reserve (same as planner)
+        budget = v.steady_budget()
 
         # A
         allocA = []
@@ -205,7 +208,7 @@ def main():
                 step = max(1, attack_floor(v.tribe, u)) if cur == 0 else 1
                 if cur == 0 and step < attack_floor(v.tribe, u):
                     step = attack_floor(v.tribe, u)
-                rt = round_trip_hours(row["dist"], v.tribe, {u: 1})
+                rt = round_trip_hours(row["dist"], v.tribe, {u: 1}, artifact=v.artifact_factor, ts_level=v.tournament_level, world_speed=v.world_speed)
                 waves = max(1, math.ceil(rt / CYCLE_H))
                 if used.get(u, 0) + step * waves > budget.get(u, 0):
                     continue

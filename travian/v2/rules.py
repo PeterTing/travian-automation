@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Iterable
 
 from travian.v2.models import BandSpec, OasisMeta, SlotRecord, TargetRecord
@@ -12,7 +13,17 @@ ASI_ALLIANCE_ID = 19
 ASI_ALLIANCE_NAME = "ASI"
 KOALA_ALLIANCE_NAME = "KOALA"
 
-CYCLE_SECONDS = 660.0  # 11-minute Start-all cycle
+CYCLE_SECONDS = 660.0  # nominal Sender schedule (11-minute Start-all cycle)
+DEFAULT_SEND_INTERVAL_SECONDS = 570.0  # shortest interval previously reported for budget planning
+
+
+def configured_send_interval(value: float | None = None) -> float:
+    """Budget planning interval: explicit value > TRAVIAN_V2_SEND_INTERVAL_SECONDS > 570 s."""
+    raw = value if value is not None else os.environ.get("TRAVIAN_V2_SEND_INTERVAL_SECONDS")
+    interval = DEFAULT_SEND_INTERVAL_SECONDS if raw is None or str(raw).strip() == "" else float(raw)
+    if not math.isfinite(interval) or interval <= 0:
+        raise ValueError(f"send interval must be a positive number of seconds, got {raw!r}")
+    return interval
 MAX_LIST_ROWS = 100    # Travian hard cap per farm list
 OASIS_CLUSTER_TARGET = 35  # Spatial proximity grouping target (<= 100 hard cap)
 
@@ -70,8 +81,8 @@ UNIT_STATS: dict[int, dict[str, tuple[int, int, float]]] = {
     2: {"t1": (40, 60, 7), "t2": (10, 40, 7), "t3": (60, 50, 6), "t4": (0, 0, 9), "t5": (55, 110, 10), "t6": (150, 80, 9)},
     3: {"t1": (15, 35, 7), "t2": (65, 45, 6), "t3": (0, 0, 17), "t4": (90, 75, 19), "t5": (45, 35, 16), "t6": (140, 65, 13)},
     6: {"t1": (10, 15, 7), "t2": (30, 50, 6), "t3": (65, 45, 7), "t4": (0, 0, 16), "t5": (50, 50, 15), "t6": (110, 70, 10)},
-    7: {"t1": (35, 50, 6), "t2": (50, 30, 6), "t3": (0, 0, 19), "t4": (120, 75, 16), "t5": (115, 105, 16), "t6": (180, 80, 14)},
-    8: {"t1": (40, 50, 6), "t2": (60, 45, 6), "t3": (0, 0, 16), "t4": (110, 75, 16), "t5": (55, 60, 12), "t6": (180, 70, 10)},
+    7: {"t1": (35, 50, 6), "t2": (50, 30, 6), "t3": (0, 0, 19), "t4": (120, 75, 16), "t5": (115, 105, 15), "t6": (180, 80, 14)},
+    8: {"t1": (40, 50, 6), "t2": (60, 45, 9), "t3": (0, 0, 8), "t4": (110, 75, 6), "t5": (55, 60, 16), "t6": (180, 70, 9)},
 }
 
 RAID_UNIT_KEYS = ("t1", "t2", "t3", "t4", "t5", "t6")
@@ -146,19 +157,38 @@ def classify_slot_is_oasis(slot: SlotRecord, oasis_meta: dict[str, OasisMeta]) -
     return "oasis" in tn or "綠洲" in tn
 
 
-def round_trip_hours(dist: float, tribe: int | None, troops: dict[str, int]) -> float:
+def tournament_bonus(level: int | None) -> float:
+    """Tournament Square: +20% speed per level beyond 20 fields. Unknown level -> no bonus."""
+    if level is None:
+        return 1.0
+    return 1.0 + 0.20 * max(0, min(20, int(level)))
+
+
+def round_trip_hours(
+    dist: float,
+    tribe: int | None,
+    troops: dict[str, int],
+    *,
+    artifact: float = 1.0,
+    ts_level: int | None = None,
+    world_speed: float = 1.0,
+) -> float:
     d = max(1.0, float(dist or 10.0))
     speeds = [unit_stat(tribe, u)[2] for u, n in troops.items() if n > 0]
     spd = min(speeds) if speeds else 10.0
     if d > 20.0:
-        one_way_h = 20.0 / spd + (d - 20.0) / (spd * 2.2)
+        one_way_h = 20.0 / spd + (d - 20.0) / (spd * tournament_bonus(ts_level))
     else:
         one_way_h = d / spd
-    return max(0.08, 2.0 * one_way_h)
+    factor = float(artifact) * float(world_speed)
+    if factor <= 0:
+        raise ValueError("artifact and world speed must be positive")
+    return max(0.08, 2.0 * one_way_h / factor)
 
 
-def waves_in_flight(rt_hours: float, cycle_seconds: float = CYCLE_SECONDS) -> int:
-    return max(1, math.ceil((rt_hours * 3600.0) / cycle_seconds))
+def waves_in_flight(rt_hours: float, cycle_seconds: float | None = None) -> int:
+    interval = configured_send_interval(cycle_seconds)
+    return max(1, math.ceil((rt_hours * 3600.0) / interval))
 
 
 def classify_band(eff: float, bands: Iterable[BandSpec] = DEFAULT_EFFICIENCY_BANDS) -> str:

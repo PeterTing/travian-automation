@@ -38,7 +38,31 @@ class VillageState:
     x: int
     y: int
     total_troops: dict[str, int] = field(default_factory=dict)
-    home_troops: dict[str, int] = field(default_factory=dict)
+    home_troops: dict[str, int] = field(default_factory=dict)  # observational only; not a budget
+    artifact_factor: float = 1.0
+    tournament_level: int | None = None
+    world_speed: float = 1.0
+    clearing_inflight: dict[str, int] = field(default_factory=dict)
+    clearing_planned: dict[str, dict[str, int]] = field(default_factory=dict)
+    budget_uncertainties: list[str] = field(default_factory=list)
+
+    def clearing_reserve(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for u, n in self.clearing_inflight.items():
+            out[u] = out.get(u, 0) + max(0, int(n or 0))
+        for troops in self.clearing_planned.values():
+            for u, n in troops.items():
+                out[u] = out.get(u, 0) + max(0, int(n or 0))
+        return out
+
+    def steady_budget(self) -> dict[str, int]:
+        """Peter 16:10: total troops minus clearing reserve. Troops keep returning."""
+        reserve = self.clearing_reserve()
+        return {
+            u: max(0, int(n or 0) - reserve.get(u, 0))
+            for u, n in self.total_troops.items()
+            if int(n or 0) > 0
+        }
 
 
 @dataclass
@@ -145,6 +169,7 @@ class PlannedList:
     rows: list[PlannedRow] = field(default_factory=list)
     band_name: str = ""
     close_reason: str = ""
+    send_interval_seconds: float = 570.0
 
     @property
     def avg_efficiency(self) -> float:
@@ -156,7 +181,7 @@ class PlannedList:
     def est_res_per_hour(self) -> float:
         if not self.active:
             return 0.0
-        return sum(r.effective_cycle_res for r in self.rows) * (3600.0 / 660.0)
+        return sum(r.effective_cycle_res for r in self.rows) * (3600.0 / self.send_interval_seconds)
 
 
 @dataclass
@@ -185,6 +210,11 @@ class VillagePlan:
     est_dead_res_hr: float = 0.0
     est_oasis_res_hr: float = 0.0
     diffs: list[DiffOp] = field(default_factory=list)
+    clearing_reserve: dict[str, int] = field(default_factory=dict)
+    budget: dict[str, int] = field(default_factory=dict)
+    committed: dict[str, int] = field(default_factory=dict)
+    send_interval_seconds: float = 570.0
+    budget_uncertainties: list[str] = field(default_factory=list)
 
     @property
     def est_total_res_hr(self) -> float:

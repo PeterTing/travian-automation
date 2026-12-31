@@ -11,12 +11,13 @@ Key design guarantees:
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable
 
 from travian.v2.list_organizer import ListOrganizer
 from travian.v2.models import OasisMeta, OrganizePlan, RaidStat, SlotRecord, TargetRecord, VillageState
 from travian.v2.observation import ObservationTracker
+from travian.v2.rules import round_trip_hours
 from travian.v2.write_gateway import WriteGateway
 
 
@@ -71,6 +72,8 @@ class V2Orchestrator:
         self.wall_clock = wall_clock
         self.cycle_index = 0
         self.clearing_queue: list[ClearingTask] = []
+        # Clearing waves dispatched by this orchestrator: (village, xy, troops, return_at)
+        self._dispatched_clearing: list[tuple[int, str, dict[str, int], float]] = []
 
     def enqueue_clearing(self, task: ClearingTask) -> None:
         if any(t.village_id == task.village_id and t.xy == task.xy for t in self.clearing_queue):
@@ -94,8 +97,32 @@ class V2Orchestrator:
         deadline = t0 + self.cycle_budget_s
 
         # 1. Step 1 ListOrganizer across all 7 active villages (measured per-village)
+        self._dispatched_clearing = [c for c in self._dispatched_clearing if c[3] > now_wall]
+        planning_villages = dict(villages)
+        reserved_vids = {t.village_id for t in self.clearing_queue} | {c[0] for c in self._dispatched_clearing}
+        slots_xy = {(s.village_id, s.xy): s for s in slots}
+        for vid in reserved_vids:
+            v = villages.get(vid)
+            if v is None:
+                continue
+            planned = dict(v.clearing_planned)
+            inflight = dict(v.clearing_inflight)
+            for t in self.clearing_queue:
+                if t.village_id == vid:
+                    # v1 and v2 may queue the same oasis: reserve the larger troop count per unit.
+                    prev = planned.get(t.xy, {})
+                    planned[t.xy] = {
+                        u: max(int(prev.get(u, 0)), int(t.troops.get(u, 0)))
+                        for u in set(prev) | set(t.troops)
+                    }
+            for cvid, _cxy, ctroops, _ret in self._dispatched_clearing:
+                if cvid == vid:
+                    for u, n in ctroops.items():
+                        inflight[u] = int(inflight.get(u, 0)) + int(n)
+            planning_villages[vid] = replace(v, clearing_planned=planned, clearing_inflight=inflight)
+
         plan = self.organizer.organize(
-            villages=villages,
+            villages=planning_villages,
             slots=slots,
             targets=targets,
             oasis_meta=oasis_meta,
@@ -153,6 +180,21 @@ class V2Orchestrator:
                 )
                 if res.ok:
                     clearing_dispatched += 1
+                    sl = slots_xy.get((task.village_id, task.xy))
+                    if sl is not None:
+                        dist = float(sl.distance or 0.0) or ((sl.x - vstate.x) ** 2 + (sl.y - vstate.y) ** 2) ** 0.5
+                        rt = round_trip_hours(
+                            dist, vstate.tribe, task.troops,
+                            artifact=vstate.artifact_factor, ts_level=vstate.tournament_level,
+                            world_speed=vstate.world_speed,
+                        )
+                        # Unknown distance: keep the 48 h upper bound used by the v1 clearing reader.
+                        hold = rt * 3600.0
+                    else:
+                        hold = 48 * 3600.0
+                    self._dispatched_clearing.append(
+                        (task.village_id, task.xy, dict(task.troops), self.wall_clock() + hold)
+                    )
                 else:
                     remaining.append(task)
             self.clearing_queue = remaining

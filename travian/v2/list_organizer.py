@@ -33,6 +33,7 @@ from travian.v2.rules import (
     attack_floor,
     classify_band,
     classify_slot_is_oasis,
+    configured_send_interval,
     enforce_attack_floor,
     is_asi,
     is_brick_iron_oasis,
@@ -97,6 +98,17 @@ def _select_default_unit(village: VillageState) -> str:
     return ranked[0] if ranked else "t5"
 
 
+def _village_round_trip(village: VillageState, dist: float, troops: dict[str, int]) -> float:
+    return round_trip_hours(
+        dist,
+        village.tribe,
+        troops,
+        artifact=village.artifact_factor,
+        ts_level=village.tournament_level,
+        world_speed=village.world_speed,
+    )
+
+
 def _row_needs(row: PlannedRow) -> tuple[dict[str, int], dict[str, int]]:
     steady = {u: n * row.waves for u, n in row.troops.items() if n > 0}
     per_round = {u: n for u, n in row.troops.items() if n > 0}
@@ -136,7 +148,9 @@ class ListOrganizer:
         bands: tuple[BandSpec, ...] = DEFAULT_EFFICIENCY_BANDS,
         oasis_cluster_target: int = OASIS_CLUSTER_TARGET,
         max_list_rows: int = MAX_LIST_ROWS,
+        send_interval_seconds: float | None = None,
     ) -> None:
+        self.send_interval_seconds = configured_send_interval(send_interval_seconds)
         self.mode = mode
         self.bands = bands
         self.oasis_cluster_target = min(oasis_cluster_target, max_list_rows)
@@ -232,8 +246,8 @@ class ListOrganizer:
                 raw_troops = {du: attack_floor(vstate.tribe, du)}
             troops = enforce_attack_floor(vstate.tribe, raw_troops)
             dist = float(sl.distance or math.hypot(sl.x - vstate.x, sl.y - vstate.y) or 10.0)
-            rt_h = round_trip_hours(dist, vstate.tribe, troops)
-            waves = waves_in_flight(rt_h)
+            rt_h = _village_round_trip(vstate, dist, troops)
+            waves = waves_in_flight(rt_h, self.send_interval_seconds)
             om = oasis_meta.get(sl.xy)
             otype = om.oasis_type if om else ""
             rstat = raid_stats.get(sl.xy)
@@ -310,7 +324,6 @@ class ListOrganizer:
     ) -> VillagePlan:
         tribe = village.tribe
         total = {u: int(n) for u, n in village.total_troops.items() if int(n or 0) > 0}
-        home = {u: int(n) for u, n in village.home_troops.items() if int(n or 0) > 0}
         raid_units = {u: n for u, n in total.items() if unit_stat(tribe, u)[1] > 0}
         ranked_units = rank_village_raid_units(village)
 
@@ -337,7 +350,7 @@ class ListOrganizer:
 
         # Recompute rt_hours, waves, efficiency, and band
         for r in rows:
-            self._refresh_row_metrics(tribe, r)
+            self._refresh_row_metrics(tribe, r, village)
             if not r.is_oasis:
                 r.band_name = classify_band(r.efficiency, self.bands)
 
@@ -352,12 +365,12 @@ class ListOrganizer:
             if b_rows:
                 band_buckets.append((b.name, b_rows))
 
-        # Budget: steady-state from total_troops; single-round feasible cap from max(home, total//20)
-        # Note: in steady state, a village sends 1/waves of its total troops per 11-min cycle.
-        # Using total_troops for steady-state and home_troops (when >0, else total) for immediate-send
-        # safety ensures we never commit more than total owned troops.
-        rem_steady = dict(total)
-        rem_round = dict(total)  # steady-state single-round feasibility is strictly <= total
+        # Peter 16:10: budget = total troops minus clearing reserve (in flight + planned).
+        # Each open row commits troops_per_wave * ceil(round_trip / send_interval).
+        clearing_reserve = village.clearing_reserve()
+        budget = village.steady_budget()
+        rem_steady = dict(budget)
+        rem_round = dict(budget)  # redundant one-wave bound; every row commits at least one wave
 
         # Unified efficiency ranking across dead-farm bands and individual oasis rows
         ranked_items: list[tuple[float, str, object]] = []
@@ -415,7 +428,7 @@ class ListOrganizer:
                                 alt_fl = attack_floor(tribe, alt_u)
                                 orig_t = r.troops
                                 r.troops = {alt_u: alt_fl}
-                                self._refresh_row_metrics(tribe, r)
+                                self._refresh_row_metrics(tribe, r, village)
                                 ns2, nr2 = _row_needs(r)
                                 if _can_afford(ns2, nr2, rem_steady, rem_round):
                                     _deduct(ns2, nr2, rem_steady, rem_round)
@@ -424,7 +437,7 @@ class ListOrganizer:
                                     fitted = True
                                     break
                                 r.troops = orig_t
-                                self._refresh_row_metrics(tribe, r)
+                                self._refresh_row_metrics(tribe, r, village)
                         if not fitted:
                             r.active = False
                             closed_part.append(r)
@@ -482,8 +495,7 @@ class ListOrganizer:
                     if cur_cap >= r.expected_cycle_res:
                         continue
                     want_add = math.ceil((r.expected_cycle_res - cur_cap) / carry_u)
-                    # Cap single-row send at available home troops too if home has that unit,
-                    # so a row never demands more than village steady-state or total troops.
+                    # Cap the increase so the row stays within the steady-state budget.
                     max_add = min(
                         want_add,
                         rem_round.get(u, 0),
@@ -506,7 +518,7 @@ class ListOrganizer:
                 best_r.troops[best_u] += best_add
                 rem_round[best_u] -= best_add
                 rem_steady[best_u] -= best_add * best_r.waves
-                self._refresh_row_metrics(tribe, best_r)
+                self._refresh_row_metrics(tribe, best_r, village)
 
         # Peter rule: before opening ANY closed oasis row, a worst-case clearing wave must have
         # been verifiably sent (even when the cache shows no animals). Without it the row stays closed.
@@ -525,7 +537,7 @@ class ListOrganizer:
             fixed = enforce_attack_floor(tribe, r.troops)
             if fixed != r.troops:
                 r.troops = fixed
-                self._refresh_row_metrics(tribe, r)
+                self._refresh_row_metrics(tribe, r, village)
 
         # Build oasis PlannedLists: Brick/Iron first, then Other; never mix open & closed in one list!
         planned_oasis_lists: list[PlannedList] = []
@@ -569,10 +581,23 @@ class ListOrganizer:
         for r in q_red + q_yel:
             r.active = False
 
+        for pl in all_lists:
+            pl.send_interval_seconds = self.send_interval_seconds
+
         # Compute metrics & minimal diffs
         est_dead_hr = sum(pl.est_res_per_hour for pl in planned_dead_lists if pl.active)
         est_oasis_hr = sum(pl.est_res_per_hour for pl in planned_oasis_lists if pl.active)
-        used_steady = sum(total.get(u, 0) - rem_steady.get(u, 0) for u in raid_units)
+        committed: dict[str, int] = defaultdict(int)
+        for pl in planned_oasis_lists + planned_dead_lists:
+            if pl.active:
+                for r in pl.rows:
+                    if r.active:
+                        for u, n in _row_needs(r)[0].items():
+                            committed[u] += n
+        used_steady = sum(committed.get(u, 0) for u in raid_units)
+        uncertainties = list(village.budget_uncertainties)
+        if village.tournament_level is None and not any("tournament square" in x for x in uncertainties):
+            uncertainties.append("uncertain: tournament square unavailable; using level 0")
 
         diffs: list[DiffOp] = []
         for pl in all_lists:
@@ -663,12 +688,19 @@ class ListOrganizer:
             est_dead_res_hr=est_dead_hr,
             est_oasis_res_hr=est_oasis_hr,
             diffs=diffs,
+            clearing_reserve=clearing_reserve,
+            budget=budget,
+            committed=dict(committed),
+            send_interval_seconds=self.send_interval_seconds,
+            budget_uncertainties=uncertainties,
         )
 
-    @staticmethod
-    def _refresh_row_metrics(tribe: int, r: PlannedRow) -> None:
-        r.rt_hours = round_trip_hours(r.distance, tribe, r.troops)
-        r.waves = waves_in_flight(r.rt_hours)
+    def _refresh_row_metrics(self, tribe: int, r: PlannedRow, village: VillageState | None = None) -> None:
+        if village is not None:
+            r.rt_hours = _village_round_trip(village, r.distance, r.troops)
+        else:
+            r.rt_hours = round_trip_hours(r.distance, tribe, r.troops)
+        r.waves = waves_in_flight(r.rt_hours, self.send_interval_seconds)
         eff_res, eff = compute_row_efficiency(
             tribe=tribe,
             troops=r.troops,

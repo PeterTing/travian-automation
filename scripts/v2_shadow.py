@@ -35,6 +35,7 @@ if str(ROOT) not in sys.path:
 
 from travian.v2.action_log import ActionLogger, ActionVerifier, format_taipei_ts, summarize_action_log
 from travian.v2.game_port import GamePort
+from travian.v2.budget_loader import load_v1_budget_data_ro
 from travian.v2.list_organizer import ListOrganizer
 from travian.v2.models import OasisMeta, RaidStat, SlotRecord, TargetRecord, VillageState
 from travian.v2.orchestrator import V2Orchestrator
@@ -577,6 +578,7 @@ def run_shadow_cycles(
     plan_b_zero_browser: bool = False,
     auto_upgrade_plan_a: bool = False,
     port: GamePort | None = None,
+    send_interval_s: float | None = None,
 ) -> dict[str, Any]:
     """Run N read-only shadow cycles (Plan B zero-browser or Plan A live GamePort)."""
     out_path = Path(out_dir)
@@ -587,7 +589,7 @@ def run_shadow_cycles(
 
     logger = ActionLogger(jsonl_path=jsonl_path, sqlite_path=sqlite_path, cycle_id="shadow-0")
     verifier = ActionVerifier()
-    organizer = ListOrganizer(mode=mode)  # type: ignore[arg-type]
+    organizer = ListOrganizer(mode=mode, send_interval_seconds=send_interval_s)  # type: ignore[arg-type]
 
     own_browser_cm = None
     live_port = port
@@ -688,6 +690,17 @@ def run_shadow_cycles(
                         **structure_meta,
                     },
                     duration_ms=(time.monotonic() - t0) * 1000.0,
+                )
+
+            budget_meta: dict[str, Any] = {}
+            if v1_data_dir:
+                budget_meta = load_v1_budget_data_ro(
+                    v1_data_dir=v1_data_dir, villages=villages, slots=slots
+                )
+                logger.log(
+                    phase="outcome", role="ShadowRunner", action="read_ro_budget", result="ok",
+                    intent="load_speed_and_clearing_reserves",
+                    readback={"send_interval_seconds": organizer.send_interval_seconds, "villages": budget_meta},
                 )
 
             state_map = {(s.list_name, s.xy): {"active": s.active, "troops": s.troops, "slot_id": s.slot_id} for s in slots}
@@ -819,6 +832,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cycles", type=int, default=6)
     ap.add_argument("--interval-s", type=float, default=660.0)
     ap.add_argument("--out-dir", default="data/v2")
+    ap.add_argument("--send-interval-s", type=float, default=None,
+                    help="Send interval used for steady-state troop budget (default 570 s or TRAVIAN_V2_SEND_INTERVAL_SECONDS)")
     ap.add_argument("--mode", choices=("same_unit", "unit_aware", "baseline"), default="same_unit")
     ap.add_argument("--v1-data-dir", default=None, help="v1 data dir to read SQLite caches in strict mode=ro")
     ap.add_argument("--snapshot-json", default=None, help="Base snapshot JSON for Plan B zero-browser shadow")
@@ -834,6 +849,7 @@ def main(argv: list[str] | None = None) -> int:
         snapshot_json=args.snapshot_json,
         plan_b_zero_browser=args.plan_b,
         auto_upgrade_plan_a=args.auto_upgrade_plan_a,
+        send_interval_s=args.send_interval_s,
     )
     print(json.dumps(result["summary"], ensure_ascii=False, indent=2), flush=True)
     return 0

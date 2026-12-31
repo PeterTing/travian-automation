@@ -102,7 +102,7 @@ class TestInvariantsFireOnBadPlans(unittest.TestCase):
 
     def test_affordability(self):
         plan = _plan([PlannedList("v2-dead-e5-20", "dead", True, [_row("2|2", troops={"t4": 150}, waves=3)])])
-        self._fires("affordable_within_home_troops", plan, villages={18268: _village(total={"t4": 100})})
+        self._fires("affordable_within_total_troops", plan, villages={18268: _village(total={"t4": 100})})
 
     def test_oasis_dead_mixed(self):
         plan = _plan([PlannedList("v2-dead-e5-20", "dead", True, [_row("2|2"), _row("3|3", oasis=True, kind="other")])])

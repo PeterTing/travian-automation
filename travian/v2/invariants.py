@@ -14,6 +14,8 @@ from travian.v2.rules import (
     is_brick_iron_oasis,
     is_holding_list_name,
     is_koala,
+    round_trip_hours,
+    waves_in_flight,
 )
 
 INVARIANT_NAMES = (
@@ -24,7 +26,7 @@ INVARIANT_NAMES = (
     "clearing_before_oasis_open",
     "no_mixed_active_inactive_lists",
     "no_active_holding_rows",
-    "affordable_within_home_troops",
+    "affordable_within_total_troops",
     "oasis_dead_never_mixed",
     "clay_iron_oasis_split",
     "oasis_lists_before_dead_lists",
@@ -119,12 +121,15 @@ def check_plan_invariants(
                             v["min_troop_floor"].append(
                                 f"vid={vid} tribe={tribe} xy={r.xy} {u}={n}<floor{fl}"
                             )
-                        used[u] = used.get(u, 0) + n  # one Start-all round: sum of row counts
-                        home_u = int(village.home_troops.get(u, 0) or 0) if village is not None else 0
-                        if village is not None and village.home_troops and n > max(home_u, int((live_by_vid_xy.get((vid, r.xy)).troops.get(u, 0) if live_by_vid_xy.get((vid, r.xy)) else 0) or 0)):
-                            v["affordable_within_home_troops"].append(
-                                f"vid={vid} row {r.xy} {u}={n} > home {home_u}"
-                            )
+                        # Recompute travel time so a stale/understated row wave count cannot hide an overcommit.
+                        rt = round_trip_hours(
+                            r.distance, tribe, r.troops,
+                            artifact=village.artifact_factor if village is not None else 1.0,
+                            ts_level=village.tournament_level if village is not None else None,
+                            world_speed=village.world_speed if village is not None else 1.0,
+                        )
+                        expected_waves = waves_in_flight(rt, vp.send_interval_seconds)
+                        used[u] = used.get(u, 0) + n * expected_waves
                     if r.is_oasis and not r.source_was_active and not r.clearing_verified:
                         v["clearing_before_oasis_open"].append(
                             f"vid={vid} oasis_opened_without_verified_clearing:{r.xy}"
@@ -149,11 +154,12 @@ def check_plan_invariants(
             if qr.active:
                 v["quarantine_rows_inactive"].append(f"vid={vid} active_in_quarantine:{qr.xy}")
         if village is not None:
+            budget = village.steady_budget()
             for u, n in used.items():
-                total_u = int(village.total_troops.get(u, 0) or 0)
-                if n > total_u:
-                    v["affordable_within_home_troops"].append(
-                        f"vid={vid} per_round_need {u}={n} > owned_total {total_u}"
+                budget_u = int(budget.get(u, 0) or 0)
+                if n > budget_u:
+                    v["affordable_within_total_troops"].append(
+                        f"vid={vid} steady_need {u}={n} > total_minus_clearing_reserve {budget_u}"
                     )
 
     # Live game state: an active row sitting in a holding list is a violation the plan must clear.
