@@ -204,13 +204,20 @@ class ActionVerifier:
         only_losses_by_list: dict[str, bool] | None = None,
     ) -> list[VerificationDrift]:
         drifts: list[VerificationDrift] = []
-        # Keep only the latest 'ok' outcome per (list_name, xy, action)
+        # Keep only the latest 'ok' outcome per (list_name, xy, action), and track moved-away slots
         latest: dict[tuple[str, str, str], ActionRecord] = {}
+        moved_away: set[tuple[str, str]] = set()
         for r in records:
             if r.phase == "outcome" and r.result == "ok":
                 latest[(r.list_name, r.xy, r.action)] = r
+                if r.action == "atomic_move_slot":
+                    src = str(r.params_before.get("src_list") or "")
+                    if src and r.xy:
+                        moved_away.add((src, r.xy))
 
         for (_ln, _xy, action), r in latest.items():
+            if action != "atomic_move_slot" and (r.list_name, r.xy) in moved_away:
+                continue
             if action == "set_only_losses" and only_losses_by_list is not None:
                 want = bool(r.params_after.get("only_losses"))
                 got = only_losses_by_list.get(r.list_name)
