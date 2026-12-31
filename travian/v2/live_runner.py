@@ -180,7 +180,7 @@ def run_v2_orchestrator_cycle(
     slots = port.fetch_live_farm_lists(refresh=True)
     villages = port.fetch_live_villages()
     targets, oasis_meta, raid_stats = _load_v1_intel_ro(data_dir)
-    load_v1_budget_data_ro(villages, slots, v1_data_dir=str(data_dir))
+    load_v1_budget_data_ro(v1_data_dir=str(data_dir), villages=villages, slots=slots)
 
     # 1. One-time oasis cutover normalization (if configured and not yet completed)
     cutover_report: dict[str, Any] = {}
