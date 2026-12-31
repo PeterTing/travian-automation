@@ -443,10 +443,16 @@ def main() -> None:
         print("[v2] TRAVIAN_V2_LIVE=1 enabled: suppressing v1 farm/oasis/dead_farm writers")
         for fn_name in V1_SUPPRESSED_AUTOMATIONS:
             FUNCTIONS[fn_name] = _V2SkipStub(fn_name)
-        FUNCTIONS["v2_orchestrator"] = _V2OrchestratorFeature()
+        from travian.v2.ceasefire import is_ceasefire_recovery_enabled
+        v2_recovery_ready = threading.Event()
+        if not is_ceasefire_recovery_enabled():
+            v2_recovery_ready.set()
+        orch_feat = _V2OrchestratorFeature()
+        orch_feat._state["recovery_ready"] = v2_recovery_ready
+        FUNCTIONS["v2_orchestrator"] = orch_feat
         sender = threading.Thread(
             target=lambda: __import__("travian.v2.live_runner", fromlist=["v2_sender_loop"]).v2_sender_loop(
-                stopped, start_all_done=v2_start_all_done, notify=print
+                stopped, start_all_done=v2_start_all_done, recovery_ready=v2_recovery_ready, notify=print
             ),
             name="v2-sender",
             daemon=True,

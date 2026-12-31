@@ -523,17 +523,24 @@ class WriteGateway:
         oasis_meta: dict[str, Any] | None = None,
         ledger_path: str | Path | None = None,
         shadow: bool = True,
+        resume: bool = False,
+        max_rows: int | None = None,
+        budget_s: float | None = None,
     ) -> dict[str, Any]:
-        """Run the one-time cutover normalization. Shadow mode only returns the planned rows."""
+        """Run the one-time cutover normalization (supports resumable bounded batches)."""
         from travian.v2.oasis_normalization import (
             disabled_oasis_report, normalization_key, plan_oasis_normalizations,
         )
 
-        planned = plan_oasis_normalizations(villages, slots, targets, oasis_meta)
+        planned = plan_oasis_normalizations(
+            villages, slots, targets, oasis_meta, allow_resume=bool(resume)
+        )
         report: dict[str, Any] = {
             "status": "planned",
             "planned": [n.to_dict() for n in planned],
             "verified": [],
+            "skipped_verified": 0,
+            "remaining": len(planned),
             "disabled": disabled_oasis_report(slots, oasis_meta),
         }
         if shadow or bool(getattr(self.page, "shadow_mode", False)):
@@ -557,9 +564,16 @@ class WriteGateway:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             try:
                 if path.exists():
-                    self._record_refusal(role, "edit_slot_troops", "oasis_cutover_already_performed")
-                    raise RuleViolationError("Oasis normalization cutover has already been performed")
-                ledger: dict[str, Any] = {"status": "started", "rows": {}}
+                    existing = json.loads(path.read_text(encoding="utf-8"))
+                    ex_status = str(existing.get("status") or "")
+                    if ex_status == "completed" or not resume:
+                        self._record_refusal(role, "edit_slot_troops", "oasis_cutover_already_performed")
+                        raise RuleViolationError("Oasis normalization cutover has already been performed")
+                    ledger: dict[str, Any] = existing
+                    ledger.setdefault("rows", {})
+                    ledger["status"] = "in_progress"
+                else:
+                    ledger = {"status": "started", "rows": {}}
 
                 def save() -> None:
                     tmp = path.with_name(path.name + ".tmp")
@@ -570,15 +584,39 @@ class WriteGateway:
                     os.replace(tmp, path)
 
                 save()
+                pending_rows = []
+                for n in planned:
+                    key = normalization_key(n)
+                    prev = ledger["rows"].get(key)
+                    if isinstance(prev, dict) and prev.get("status") == "verified":
+                        report["skipped_verified"] += 1
+                        continue
+                    pending_rows.append(n)
+                report["remaining"] = len(pending_rows)
+
                 self._oasis_cutover_active = True
-                self._oasis_cutover_sources = {normalization_key(n) for n in planned}
+                self._oasis_cutover_sources = {normalization_key(n) for n in pending_rows}
+                t_start = time.monotonic()
+                processed = 0
                 try:
-                    for n in planned:
+                    for idx, n in enumerate(pending_rows):
+                        if max_rows is not None and processed >= max_rows:
+                            ledger["status"] = "in_progress"
+                            save()
+                            report["status"] = "in_progress"
+                            report["remaining"] = len(pending_rows) - idx
+                            return report
+                        if budget_s is not None and processed > 0 and (time.monotonic() - t_start) >= budget_s:
+                            ledger["status"] = "in_progress"
+                            save()
+                            report["status"] = "in_progress"
+                            report["remaining"] = len(pending_rows) - idx
+                            return report
                         key = normalization_key(n)
                         try:
                             res = self._normalize_oasis_row(
                                 role, n, villages[n.village_id], targets.get(n.xy),
-                                ledger=ledger, save=save,
+                                ledger=ledger, save=save, allow_retry_attempted=bool(resume),
                             )
                         except Exception as exc:
                             ledger["status"] = "failed"
@@ -591,10 +629,13 @@ class WriteGateway:
                             save()
                             report.update(status="failed", failed=n.to_dict(), error=res.reason)
                             return report
+                        processed += 1
                         report["verified"].append(n.to_dict())
                     ledger["status"] = "completed"
+                    ledger.pop("error", None)
                     save()
                     report["status"] = "completed"
+                    report["remaining"] = 0
                     return report
                 finally:
                     self._oasis_cutover_active = False
@@ -602,7 +643,7 @@ class WriteGateway:
             finally:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
-    def _normalize_oasis_row(self, role, n, village: VillageState, target, *, ledger, save) -> WriteResult:
+    def _normalize_oasis_row(self, role, n, village: VillageState, target, *, ledger, save, allow_retry_attempted: bool = False) -> WriteResult:
         from travian.v2.oasis_normalization import normalization_key
         from travian.v2.rules import canonical_oasis_troops
 
@@ -624,6 +665,8 @@ class WriteGateway:
         if clean_troops(n.after) != canonical:
             refuse(f"requested_troops_not_canonical:{n.after}")
 
+        if hasattr(self.page, "set_active_village"):
+            self.page.set_active_village(village.village_id)
         t0 = time.monotonic()
         cur = self.page.read_slot_by_xy(n.list_name, n.xy)
         if cur is None:
@@ -647,15 +690,25 @@ class WriteGateway:
             refuse("not_an_oasis_row")
 
         before = clean_troops(cur.get("troops"))
+        key = normalization_key(n)
+        prev_entry = ledger["rows"].get(key)
         if before == canonical:
+            if allow_retry_attempted and isinstance(prev_entry, dict) and prev_entry.get("status") == "attempted":
+                ledger["rows"][key] = {"status": "verified", "before": prev_entry.get("before", before), "after": canonical}
+                save()
+                return WriteResult(
+                    ok=True, role=role, action=action, list_name=n.list_name,
+                    slot_id=cur.get("slot_id"), xy=n.xy, reason="already_canonical_on_resume",
+                    readback={"troops": before, "verified": True},
+                )
             refuse("already_canonical")
         if before != clean_troops(n.before):
             refuse(f"troops_changed_since_plan:{n.before}->{before}")
         cleaned = self._validate_troops(role, action, village, dict(canonical))
 
-        key = normalization_key(n)
         if key in ledger["rows"]:
-            refuse("already_attempted")
+            if not (allow_retry_attempted and isinstance(prev_entry, dict) and prev_entry.get("status") in ("attempted", "failed")):
+                refuse("already_attempted")
         ledger["rows"][key] = {"status": "attempted", "before": before, "after": cleaned}
         save()
         self.action_logger.log(

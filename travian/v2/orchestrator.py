@@ -91,8 +91,11 @@ class V2Orchestrator:
         targets: dict[str, TargetRecord],
         oasis_meta: dict[str, OasisMeta],
         ledger_path: str | None = None,
+        resume: bool = False,
+        max_rows: int | None = None,
+        budget_s: float | None = None,
     ) -> dict:
-        # Normalize oasis rows once at cutover; shadow mode lists the planned changes only.
+        # Normalize oasis rows once at cutover; supports resumable bounded batches so run_cycle is never blocked.
         from travian.v2.oasis_normalization import disabled_oasis_report, plan_oasis_normalizations
 
         shadow = self.shadow_mode or (
@@ -101,7 +104,7 @@ class V2Orchestrator:
         if shadow:
             return {
                 "status": "planned",
-                "planned": [n.to_dict() for n in plan_oasis_normalizations(villages, slots, targets, oasis_meta)],
+                "planned": [n.to_dict() for n in plan_oasis_normalizations(villages, slots, targets, oasis_meta, allow_resume=bool(resume))],
                 "verified": [],
                 "disabled": disabled_oasis_report(slots, oasis_meta),
             }
@@ -110,6 +113,7 @@ class V2Orchestrator:
         return self.gateway.cutover_normalize_oases(
             "ListOrganizer", villages=villages, slots=slots, targets=targets,
             oasis_meta=oasis_meta, ledger_path=ledger_path, shadow=False,
+            resume=resume, max_rows=max_rows, budget_s=budget_s,
         )
 
     def run_cycle(
@@ -286,6 +290,8 @@ class V2Orchestrator:
             elif d.op == "activate":
                 if d.xy in failed_moves:
                     return
+                if any(t.village_id == vid and t.xy == d.xy for t in self.clearing_queue):
+                    return
                 writes_attempted += 1
                 res = self.gateway.set_slot_active(
                     "ListOrganizer",
@@ -385,6 +391,24 @@ class V2Orchestrator:
                                 break
                     if not list_name:
                         continue
+                    if "-closed-" in list_name:
+                        open_list = list_name.replace("-closed-", "-")
+                        self.gateway.ensure_list("ListOrganizer", village=vstate, list_name=open_list, only_losses=True, reason="open_oasis_after_clearing")
+                        mv = self.gateway.atomic_move_slot(
+                            "ListOrganizer",
+                            src_list=list_name,
+                            dst_list=open_list,
+                            xy=wave.xy,
+                            village=vstate,
+                            target=targets.get(wave.xy),
+                            require_inactive=True,
+                            reason="move_oasis_to_open_list_after_clearing",
+                        )
+                        if mv.ok:
+                            list_name = open_list
+                            moved_to_list[(vid, wave.xy)] = open_list
+                        else:
+                            continue
                     writes_attempted += 1
                     act = self.gateway.set_slot_active(
                         "ListOrganizer",

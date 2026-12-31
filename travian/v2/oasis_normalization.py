@@ -45,11 +45,13 @@ def plan_oasis_normalizations(
     slots: list[SlotRecord],
     targets: dict[str, TargetRecord],
     oasis_meta: dict[str, OasisMeta] | None = None,
+    *,
+    allow_resume: bool = False,
 ) -> list[OasisNormalization]:
     from travian.v2.rules import canonical_oasis_troops, oasis_cutover_started
 
     out: list[OasisNormalization] = []
-    if oasis_cutover_started():
+    if not allow_resume and oasis_cutover_started():
         return out
     for s in slots:
         v = villages.get(s.village_id)

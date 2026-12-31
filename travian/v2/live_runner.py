@@ -18,6 +18,7 @@ from typing import Any
 
 from travian.v2.action_log import ActionLogger
 from travian.v2.budget_loader import load_v1_budget_data_ro
+from travian.v2.ceasefire import is_ceasefire_recovery_enabled, run_ceasefire_recovery
 from travian.v2.game_port import GamePort
 from travian.v2.list_organizer import ListOrganizer
 from travian.v2.orchestrator import V2Orchestrator
@@ -59,6 +60,7 @@ def v2_sender_loop(
     stopped: threading.Event,
     *,
     start_all_done: threading.Event,
+    recovery_ready: threading.Event | None = None,
     data_dir: str | Path = "data",
     notify=print,
 ) -> None:
@@ -83,6 +85,9 @@ def v2_sender_loop(
                 notify(f"[v2-sender] logged in, dedicated Start all lane ready (interval={interval:.0f}s)")
 
                 while not stopped.is_set():
+                    if recovery_ready is not None and not recovery_ready.is_set():
+                        stopped.wait(1.0)
+                        continue
                     due, next_at = start_all_due()
                     if not due:
                         wait_s = max(1.0, min(5.0, next_at - time.time()))
@@ -182,27 +187,24 @@ def run_v2_orchestrator_cycle(
     targets, oasis_meta, raid_stats = _load_v1_intel_ro(data_dir)
     load_v1_budget_data_ro(v1_data_dir=str(data_dir), villages=villages, slots=slots)
 
-    # 1. One-time oasis cutover normalization (if configured and not yet completed)
-    cutover_report: dict[str, Any] = {}
-    ledger_env = str(os.environ.get("TRAVIAN_V2_OASIS_CUTOVER_LEDGER") or "").strip()
-    if ledger_env and not state.get("oasis_cutover_done"):
-        cutover_report = orch.run_oasis_cutover(
+    # 1. Post-ceasefire recovery (when TRAVIAN_V2_CEASEFIRE_RECOVERY=1, before first Start all)
+    if is_ceasefire_recovery_enabled() and not state.get("ceasefire_recovery_done"):
+        max_rec_clear = int(os.environ.get("TRAVIAN_V2_CEASEFIRE_MAX_CLEARING") or 40)
+        cf = run_ceasefire_recovery(
+            gateway=gw,
+            orchestrator=orch,
             villages=villages,
             slots=slots,
             targets=targets,
             oasis_meta=oasis_meta,
-            ledger_path=ledger_env,
+            max_clearing_waves=max_rec_clear,
         )
-        status = cutover_report.get("status")
-        notify(
-            f"[v2-orch] oasis_cutover status={status} "
-            f"planned={len(cutover_report.get('planned') or [])} "
-            f"verified={len(cutover_report.get('verified') or [])}"
-        )
-        if status in ("completed", "already_completed"):
-            state["oasis_cutover_done"] = True
-        if cutover_report.get("verified"):
-            slots = port.fetch_live_farm_lists(refresh=True)
+        state["ceasefire_recovery_done"] = True
+        notify(f"[v2-orch] ceasefire_recovery cleared={cf.clearing_dispatched} deactivated={cf.oases_deactivated_for_queue}")
+        slots = port.fetch_live_farm_lists(refresh=True)
+        rec_ev = state.get("recovery_ready")
+        if rec_ev is not None:
+            rec_ev.set()
 
     # 2. Enforce onlyLosses=True on all active (non-disabled) village lists
     ol_fixed = 0
@@ -216,7 +218,7 @@ def run_v2_orchestrator_cycle(
         if res.ok:
             ol_fixed += 1
 
-    # 3. Run bounded V2Orchestrator cycle
+    # 3. Run bounded V2Orchestrator cycle FIRST (never blocked by oasis cutover!)
     report = orch.run_cycle(
         villages=villages,
         slots=slots,
@@ -224,6 +226,39 @@ def run_v2_orchestrator_cycle(
         oasis_meta=oasis_meta,
         raid_stats=raid_stats,
     )
+
+    # 3b. Bounded, resumable oasis cutover batch (interleaved after run_cycle)
+    cutover_report: dict[str, Any] = {}
+    ledger_env = str(os.environ.get("TRAVIAN_V2_OASIS_CUTOVER_LEDGER") or "").strip()
+    if ledger_env and not state.get("oasis_cutover_done"):
+        batch_rows = int(os.environ.get("TRAVIAN_V2_OASIS_CUTOVER_BATCH") or 10)
+        batch_budget_s = float(os.environ.get("TRAVIAN_V2_OASIS_CUTOVER_BUDGET_S") or 90.0)
+        fresh_for_cutover = port.fetch_live_farm_lists(refresh=True)
+        try:
+            cutover_report = orch.run_oasis_cutover(
+                villages=villages,
+                slots=fresh_for_cutover,
+                targets=targets,
+                oasis_meta=oasis_meta,
+                ledger_path=ledger_env,
+                resume=True,
+                max_rows=batch_rows,
+                budget_s=batch_budget_s,
+            )
+            status = cutover_report.get("status")
+            notify(
+                f"[v2-orch] oasis_cutover status={status} "
+                f"verified={len(cutover_report.get('verified') or [])} "
+                f"remaining={cutover_report.get('remaining', 0)}"
+            )
+            if status in ("completed", "already_completed"):
+                state["oasis_cutover_done"] = True
+        except Exception as exc:
+            if "already been performed" in str(exc):
+                state["oasis_cutover_done"] = True
+                cutover_report = {"status": "already_completed"}
+            else:
+                raise
 
     # 4. Same-cycle holding-list active cleanup (never leave any holding row active)
     holding_cleaned = 0
@@ -262,7 +297,7 @@ def run_v2_orchestrator_cycle(
         "clearing_dispatched": report.clearing_dispatched,
         "only_losses_fixed": ol_fixed,
         "holding_cleaned": holding_cleaned,
-        "refusals": len(gw.refusals),
+        "refusals": sum(1 for r in gw.action_logger.records if r.result == "refused"),
         "cutover": cutover_report.get("status") if cutover_report else None,
     }
     notify(f"[v2-orch] cycle={summary}")

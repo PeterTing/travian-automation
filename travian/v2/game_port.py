@@ -141,6 +141,7 @@ class GamePort:
     _list_cache_by_vid: dict[tuple[int, str], dict[str, Any]] = field(default_factory=dict, init=False)
     _only_losses_cache: dict[str, bool] = field(default_factory=dict, init=False)
     _only_losses_cache_by_vid: dict[tuple[int, str], bool] = field(default_factory=dict, init=False)
+    _slots_cache: list[SlotRecord] = field(default_factory=list, init=False, repr=False)
     _needs_refresh: bool = field(default=False, init=False, repr=False)
     _consent_handler_installed: bool = field(default=False, init=False, repr=False)
 
@@ -358,6 +359,7 @@ class GamePort:
                             is_oasis=slot_target_is_oasis(sl),
                         )
                     )
+            self._slots_cache = list(slots)
             dur_ms = (time.monotonic() - t0) * 1000.0
             self.action_logger.log(
                 phase="outcome", role="GamePort", action="read_farm_lists", result="ok",
@@ -485,8 +487,11 @@ class GamePort:
             phase="intent", role="GamePort", action="read_slot_by_xy", result="pending",
             list_name=list_name, xy=xy, intent="read_slot_by_xy",
         )
-        do_refresh = bool(self._needs_refresh and self._has_browser_ui())
-        slots = self.fetch_live_farm_lists(refresh=do_refresh)
+        if not self._needs_refresh and self._slots_cache:
+            slots = self._slots_cache
+        else:
+            do_refresh = bool(self._needs_refresh and self._has_browser_ui())
+            slots = self.fetch_live_farm_lists(refresh=do_refresh)
         vid = self._active_village_id
         found = None
         for sl in slots:
