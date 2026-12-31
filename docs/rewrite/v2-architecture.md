@@ -125,3 +125,14 @@
      - 暫存／隔離清單在 Owner 輪次結束後仍殘留啟用列
      - 任一寫入被拒絕或讀回不符
      - 任一 ASI 或 KOALA 違規
+
+
+---
+
+## 7. 結構化動作日誌與跨輪次狀態驗證（Peter 12:22 硬性要求）
+
+- **Append-only 結構化日誌（`travian/v2/action_log.py`）**：同時支援 JSONL 與 SQLite `v2_actions` 資料表，每筆紀錄包含：`ts_taipei`（`Asia/Taipei` `+08:00`）、`cycle_id`、`role`、`action`、`list_name`、`slot_id`、`xy`、`intent`、`reason`、`params_before` → `params_after`、`result`（`ok`／`failed`／`mismatch`／`refused`）、`readback` 證據、`duration_ms`、`error`。
+- **WriteGateway 雙階段紀錄**：每次寫入前先寫 `intent`，讀回驗證後寫 `outcome`；**任何讀回不符（`mismatch`）一律計為失敗，絕不計為成功**。
+- **非寫入／關鍵事件完整記錄**：`Start all`（含各清單 `sent / refused` 計數）、偵查派出（含 `arrival_eta_taipei`）、拆遷波（含 `rams / catas / target_building`）、以及 `V2Orchestrator` 規劃決策與輸入參數。
+- **跨輪次驗證器（`ActionVerifier`）**：於下一輪讀取遊戲狀態時，逐筆比對上一輪宣稱 `ok` 的動作是否仍然成立，若遊戲狀態漂移或回彈即標記 `VerificationDrift`。
+- **CLI 週期摘要報表**：`python -m travian.v2.action_log <actions.jsonl> [cycle_id]` 依週期與動作類型彙整 `ok / failed / mismatch / refused` 計數與失敗明細，供 Stage 2／Stage 3 監控與 Patrol 溯源。

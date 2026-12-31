@@ -1,0 +1,197 @@
+"""V2Orchestrator: bounded per-cycle scheduler across all 7 active villages.
+
+Key design guarantees:
+  - Sender is NOT scheduled inside V2Orchestrator (Sender runs on its own dedicated browser lane).
+  - Enforces a strict per-cycle time budget across all 7 active villages so a slow village never
+    starves the remaining villages (preventing v1's ~19 min manager passes).
+  - Caps oasis clearing dispatch per cycle, prioritized by efficiency + staleness so clearing
+    queue never backs up to ~78 rows / ~19h oldest.
+  - Supports shadow_mode=True (Stage 2: read-only, logs planned diffs + timing, ZERO writes).
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Callable
+
+from travian.v2.list_organizer import ListOrganizer
+from travian.v2.models import OasisMeta, OrganizePlan, RaidStat, SlotRecord, TargetRecord, VillageState
+from travian.v2.observation import ObservationTracker
+from travian.v2.write_gateway import WriteGateway
+
+
+@dataclass
+class ClearingTask:
+    village_id: int
+    xy: str
+    efficiency: float
+    queued_at: float
+    troops: dict[str, int]
+
+
+@dataclass
+class CycleReport:
+    cycle_index: int
+    shadow_mode: bool
+    elapsed_s: float
+    budget_s: float
+    budget_exceeded: bool
+    villages_planned: int
+    per_village_elapsed_s: dict[int, float] = field(default_factory=dict)
+    total_diffs: int = 0
+    clearing_dispatched: int = 0
+    clearing_remaining: int = 0
+    oldest_clearing_age_s: float = 0.0
+    observation_graduated: list[str] = field(default_factory=list)
+    plan: OrganizePlan | None = None
+
+
+class V2Orchestrator:
+    """Coordinates non-Sender v2 roles within a strict per-cycle time budget."""
+
+    def __init__(
+        self,
+        *,
+        organizer: ListOrganizer,
+        gateway: WriteGateway | None = None,
+        observation: ObservationTracker | None = None,
+        cycle_budget_s: float = 120.0,
+        max_clearing_per_cycle: int = 12,
+        shadow_mode: bool = True,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.organizer = organizer
+        self.gateway = gateway
+        self.observation = observation or ObservationTracker()
+        self.cycle_budget_s = cycle_budget_s
+        self.max_clearing_per_cycle = max_clearing_per_cycle
+        self.shadow_mode = shadow_mode
+        self.clock = clock
+        self.wall_clock = wall_clock
+        self.cycle_index = 0
+        self.clearing_queue: list[ClearingTask] = []
+
+    def enqueue_clearing(self, task: ClearingTask) -> None:
+        if any(t.village_id == task.village_id and t.xy == task.xy for t in self.clearing_queue):
+            return
+        self.clearing_queue.append(task)
+
+    def run_cycle(
+        self,
+        *,
+        villages: dict[int, VillageState],
+        slots: list[SlotRecord],
+        targets: dict[str, TargetRecord],
+        oasis_meta: dict[str, OasisMeta],
+        raid_stats: dict[str, RaidStat],
+    ) -> CycleReport:
+        self.cycle_index += 1
+        if self.gateway is not None:
+            self.gateway.action_logger.cycle_id = f"cycle-{self.cycle_index}"
+        t0 = self.clock()
+        now_wall = self.wall_clock()
+        deadline = t0 + self.cycle_budget_s
+
+        # 1. Step 1 ListOrganizer across all 7 active villages (measured per-village)
+        plan = self.organizer.organize(
+            villages=villages,
+            slots=slots,
+            targets=targets,
+            oasis_meta=oasis_meta,
+            raid_stats=raid_stats,
+        )
+        per_v_elapsed: dict[int, float] = {}
+        villages_processed = 0
+        budget_exceeded = False
+
+        for vid, vp in plan.villages.items():
+            vt0 = self.clock()
+            if vt0 >= deadline:
+                budget_exceeded = True
+                break
+            villages_processed += 1
+            if not self.shadow_mode and self.gateway is not None:
+                # Apply diff-only writes within budget
+                for d in vp.diffs:
+                    if self.clock() >= deadline:
+                        budget_exceeded = True
+                        break
+                    if d.op == "edit_troops" and d.troops:
+                        self.gateway.edit_slot_troops(
+                            "ListOrganizer",
+                            list_name=d.target_list,
+                            xy=d.xy,
+                            troops=d.troops,
+                            village=villages[vid],
+                            target=targets.get(d.xy),
+                        )
+            per_v_elapsed[vid] = max(0.0, self.clock() - vt0)
+
+        # 2. Step 6: Graduate dead farms that completed fixed 24h observation
+        graduated = [e.xy for e in self.observation.pop_ready_targets(now_wall)]
+
+        # 3. Prioritized bounded oasis clearing queue (efficiency + staleness age)
+        self.clearing_queue.sort(
+            key=lambda t: -(t.efficiency + (now_wall - t.queued_at) / 600.0)
+        )
+        clearing_dispatched = 0
+        if not self.shadow_mode and self.gateway is not None and not budget_exceeded:
+            remaining: list[ClearingTask] = []
+            for task in self.clearing_queue:
+                if clearing_dispatched >= self.max_clearing_per_cycle or self.clock() >= deadline:
+                    remaining.append(task)
+                    continue
+                vstate = villages.get(task.village_id)
+                if vstate is None:
+                    continue
+                res = self.gateway.send_clearing(
+                    "ListOrganizer",
+                    source_village=vstate,
+                    xy=task.xy,
+                    troops=task.troops,
+                )
+                if res.ok:
+                    clearing_dispatched += 1
+                else:
+                    remaining.append(task)
+            self.clearing_queue = remaining
+
+        oldest_age = max((now_wall - t.queued_at for t in self.clearing_queue), default=0.0)
+        elapsed = max(0.0, self.clock() - t0)
+        if elapsed > self.cycle_budget_s:
+            budget_exceeded = True
+
+        if self.gateway is not None:
+            self.gateway.action_logger.log(
+                phase="decision",
+                role="ListOrganizer",
+                action="plan_cycle",
+                result="ok",
+                intent="organize_all_villages",
+                reason="shadow" if self.shadow_mode else "live",
+                params_after={
+                    "villages_planned": villages_processed,
+                    "total_diffs": sum(len(vp.diffs) for vp in plan.villages.values()),
+                    "est_total_res_hr": round(plan.total_res_hr),
+                    "clearing_dispatched": clearing_dispatched,
+                    "clearing_remaining": len(self.clearing_queue),
+                    "budget_exceeded": budget_exceeded,
+                },
+                duration_ms=elapsed * 1000.0,
+            )
+        return CycleReport(
+            cycle_index=self.cycle_index,
+            shadow_mode=self.shadow_mode,
+            elapsed_s=elapsed,
+            budget_s=self.cycle_budget_s,
+            budget_exceeded=budget_exceeded,
+            villages_planned=villages_processed,
+            per_village_elapsed_s=per_v_elapsed,
+            total_diffs=sum(len(vp.diffs) for vp in plan.villages.values()),
+            clearing_dispatched=clearing_dispatched,
+            clearing_remaining=len(self.clearing_queue),
+            oldest_clearing_age_s=oldest_age,
+            observation_graduated=graduated,
+            plan=plan,
+        )

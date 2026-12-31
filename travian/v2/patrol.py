@@ -1,0 +1,184 @@
+"""V2Patrol: monitors every rollback condition, holding-list invariant, and Start-all gap.
+
+Rollback triggers (Peter 12:08):
+  1. Start all not pressed / gap > CYCLE_SECONDS + grace_s (catches 16-min gap 11:45 -> 12:01)
+  2. Any active oasis row not sent in the cycle
+  3. Any active row left in ANY holding or quarantine list after the owner's pass
+  4. Any refused write (including ownership violation or readback_mismatch)
+  5. Any ASI or KOALA rule violation
+
+Additional health checks:
+  - Any attack<60 unit with count == 1
+  - Any mixed active/inactive list
+  - Duplicate scout within 24h cooldown
+  - Clearing queue backlog (>25) or staleness (>2h)
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from travian.v2.models import SlotRecord, TargetRecord, VillageState
+from travian.v2.rules import (
+    CYCLE_SECONDS,
+    attack_floor,
+    is_asi,
+    is_holding_list_name,
+    is_koala,
+)
+from travian.v2.sender import SendEvent
+
+
+@dataclass
+class PatrolFinding:
+    code: str
+    severity: str  # "rollback" | "error" | "warn"
+    message: str
+
+
+@dataclass
+class PatrolReport:
+    findings: list[PatrolFinding] = field(default_factory=list)
+
+    @property
+    def should_rollback(self) -> bool:
+        return any(f.severity == "rollback" for f in self.findings)
+
+    @property
+    def errors(self) -> list[PatrolFinding]:
+        return [f for f in self.findings if f.severity in ("rollback", "error")]
+
+
+class V2Patrol:
+    """Comprehensive v2 invariant & rollback auditor."""
+
+    def __init__(
+        self,
+        *,
+        start_all_grace_s: float = 60.0,
+        max_clearing_backlog: int = 25,
+        max_clearing_age_s: float = 7200.0,
+    ) -> None:
+        self.start_all_grace_s = start_all_grace_s
+        self.max_clearing_backlog = max_clearing_backlog
+        self.max_clearing_age_s = max_clearing_age_s
+
+    def check(
+        self,
+        *,
+        send_history: list[SendEvent],
+        slots: list[SlotRecord],
+        villages: dict[int, VillageState],
+        targets: dict[str, TargetRecord],
+        unsent_active_oasis_xys: list[str] | None = None,
+        refused_writes: list[dict] | None = None,
+        demolished_xys: list[str] | None = None,
+        duplicate_scout_xys: list[str] | None = None,
+        clearing_queue_len: int = 0,
+        oldest_clearing_age_s: float = 0.0,
+    ) -> PatrolReport:
+        rep = PatrolReport()
+
+        # 1. Start all pressed & gap check
+        if not send_history or not any(e.ok for e in send_history):
+            rep.findings.append(
+                PatrolFinding("start_all_not_pressed", "rollback", "Start all was never successfully pressed")
+            )
+        else:
+            max_allowed = CYCLE_SECONDS + self.start_all_grace_s
+            for ev in send_history:
+                if not ev.ok:
+                    rep.findings.append(
+                        PatrolFinding("start_all_failed", "rollback", f"Start all failed: {ev.reason}")
+                    )
+                if ev.gap_since_prev_s is not None and ev.gap_since_prev_s > max_allowed:
+                    rep.findings.append(
+                        PatrolFinding(
+                            "start_all_gap_exceeded",
+                            "rollback",
+                            f"Start all gap {ev.gap_since_prev_s:.1f}s > allowed {max_allowed:.1f}s",
+                        )
+                    )
+
+        # 2. Active oasis rows not sent
+        for xy in unsent_active_oasis_xys or []:
+            rep.findings.append(
+                PatrolFinding("unsent_active_oasis", "rollback", f"Active oasis row {xy} was not sent this cycle")
+            )
+
+        # 3. Active row in ANY holding / quarantine list + mixed lists + ASI + attack<60 floor
+        by_list: dict[tuple[int, int, str], list[SlotRecord]] = {}
+        for sl in slots:
+            by_list.setdefault((sl.village_id, sl.list_id, sl.list_name), []).append(sl)
+            tgt = targets.get(sl.xy)
+            if sl.active and is_holding_list_name(sl.list_name):
+                rep.findings.append(
+                    PatrolFinding(
+                        "active_row_in_holding_list",
+                        "rollback",
+                        f"Holding/quarantine list {sl.list_name!r} has active row {sl.xy}",
+                    )
+                )
+            if sl.active and is_asi(tgt):
+                rep.findings.append(
+                    PatrolFinding("asi_violation", "rollback", f"Active slot raiding ASI target {sl.xy}")
+                )
+            if sl.active:
+                v = villages.get(sl.village_id)
+                tribe = v.tribe if v else 1
+                for u, n in sl.troops.items():
+                    if n > 0 and n < attack_floor(tribe, u):
+                        rep.findings.append(
+                            PatrolFinding(
+                                "attack_floor_violation",
+                                "error",
+                                f"Active row {sl.xy} unit {u}={n} < floor {attack_floor(tribe, u)}",
+                            )
+                        )
+
+        for (vid, lid, lname), lslots in by_list.items():
+            if is_holding_list_name(lname):
+                continue
+            states = {s.active for s in lslots}
+            if len(states) > 1:
+                rep.findings.append(
+                    PatrolFinding(
+                        "mixed_active_inactive_list",
+                        "error",
+                        f"List #{lid} ({lname}) in village {vid} mixes active and inactive rows",
+                    )
+                )
+
+        # 4. Refused writes
+        for rw in refused_writes or []:
+            rep.findings.append(
+                PatrolFinding(
+                    "refused_write",
+                    "rollback",
+                    f"Refused write role={rw.get('role')} action={rw.get('action')} reason={rw.get('reason')}",
+                )
+            )
+
+        # 5. KOALA demolition check
+        for xy in demolished_xys or []:
+            if is_koala(targets.get(xy)):
+                rep.findings.append(
+                    PatrolFinding("koala_violation", "rollback", f"KOALA target {xy} was demolished")
+                )
+
+        # 6. Duplicate scouts within 24h
+        for xy in duplicate_scout_xys or []:
+            rep.findings.append(
+                PatrolFinding("duplicate_scout_24h", "error", f"Duplicate scout dispatched for {xy} within 24h")
+            )
+
+        # 7. Clearing queue backlog / staleness
+        if clearing_queue_len > self.max_clearing_backlog or oldest_clearing_age_s > self.max_clearing_age_s:
+            rep.findings.append(
+                PatrolFinding(
+                    "clearing_queue_backlog",
+                    "warn",
+                    f"Clearing queue len={clearing_queue_len}, oldest={oldest_clearing_age_s/3600.0:.1f}h",
+                )
+            )
+
+        return rep
