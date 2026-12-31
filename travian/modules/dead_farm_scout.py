@@ -753,6 +753,24 @@ def plan_next_scouts(
             pending_until = target.get("next_scout_after")
             if pending_until is None or ts >= float(pending_until):
                 actions.append(ScoutAction(village_id=vid, x=x, y=y, mode=SCOUT_MODE_DEFENSE))
+        elif state == STATE_SCOUTED_READY and target.get("has_defenders") == 0:
+            _fr = str(target.get("fail_reason") or "").strip()
+            _w = int(target.get("wall_level") or 0)
+            _r = int(target.get("residence_level") or 0)
+            _p = int(target.get("palace_level") or 0)
+            if _w == 0 and _r == 0 and _p == 0 and _fr.startswith("observation_restarted"):
+                # Demolished and clean: clear stale observation_restarted marker so target isn't stranded.
+                store.update_target(server, vid, fail_reason=None, updated_at=ts)
+            elif (_w > 0 or _r > 0 or _p > 0) and (
+                "waiting" in str(target.get("farm_list_name") or "").lower()
+                or _fr == "observation_wall_target"
+            ):
+                # Waiting/observation-wall target has standing buildings but catapult is blocked by
+                # stale/missing defense intel (>72h): queue one fresh defense scout to unblock demolition.
+                pending_until = target.get("next_scout_after")
+                last_sc = float(target.get("last_scout_at") or 0.0)
+                if (pending_until is None or ts >= float(pending_until)) and (ts - last_sc) >= 72.0 * 3600.0:
+                    actions.append(ScoutAction(village_id=vid, x=x, y=y, mode=SCOUT_MODE_DEFENSE))
 
     return actions
 

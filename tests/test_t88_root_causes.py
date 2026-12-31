@@ -327,5 +327,124 @@ class T88RootCauseTests(unittest.TestCase):
         self.assertEqual(events, [("deact", 2278, 55), ("move", 2278, 55, 2273)])
         self.assertFalse(rows[0]["active"])
 
+    def test_1107_move_slot_via_edit_matches_xy_on_new_slot_id_and_enforces_holding_inactive(self):
+        # Live bug: Travian assigns a new slot_id when moving 129|-87 from #2244 to #2230,
+        # causing false row_not_found_after_move; and moving an active row to a holding list
+        # must atomically guarantee inactive state before and after move.
+        import json
+        from unittest.mock import MagicMock, patch
+        from travian.modules.farm_list_ui import move_slot_via_edit
+        from travian.modules.farm_manager import role
+
+        html_before = '<script>var x = ' + json.dumps({
+            "bootstrapData": {"timestamp": 1},
+            "ownPlayer": {"farmLists": [
+                {"id": 2244, "name": "auto-dead-1-10", "slots": [
+                    {"id": 55, "isActive": True, "target": {"x": 129, "y": -87}},
+                ]},
+                {"id": 2230, "name": "auto-dead-pending", "slots": []},
+            ]},
+        }) + ';</script>'
+        # After Save, Travian moved 129|-87 into #2230 with a NEW slot_id=99999 and kept it active!
+        html_after = '<script>var x = ' + json.dumps({
+            "bootstrapData": {"timestamp": 2},
+            "ownPlayer": {"farmLists": [
+                {"id": 2244, "name": "auto-dead-1-10", "slots": []},
+                {"id": 2230, "name": "auto-dead-pending", "slots": [
+                    {"id": 99999, "isActive": True, "target": {"x": 129, "y": -87}},
+                ]},
+            ]},
+        }) + ';</script>'
+
+        page = MagicMock()
+        page.content.side_effect = [html_before, html_after]
+        loc = MagicMock()
+        loc.count.return_value = 1
+        loc.first.evaluate.return_value = "2230"
+        page.locator.return_value = loc
+
+        deact_calls = []
+        def fake_deact(_p, lid, sid):
+            deact_calls.append((lid, sid))
+            return True
+
+        with role("manager"), \
+             patch("travian.modules.farm_list.open_farm_lists", return_value=True), \
+             patch("travian.modules.farm_list._ensure_farm_list_expanded", return_value=True), \
+             patch("travian.modules.farm_list.deactivate_slot", side_effect=fake_deact), \
+             patch("travian.modules.farm_list_ui.dismiss_open_dialogs"), \
+             patch("travian.modules.farm_list_ui.scroll_slot_into_dom"), \
+             patch("travian.modules.farm_list_ui.open_slot_context_menu_and_click", return_value=(True, "")), \
+             patch("travian.modules.farm_list_ui.wait_dialogs_closed"):
+            ok, why = move_slot_via_edit(page, 2244, 55, 2230)
+
+        self.assertTrue(ok, f"expected ok=True on new slot_id match by (x,y), got {why}")
+        # Deactivated BEFORE move on #2244 (slot 55) AND AFTER read-back on #2230 (new slot 99999)
+        self.assertEqual(deact_calls, [(2244, 55), (2230, 99999)])
+
+    def test_1107_clear_wave_breaks_steady_cap_deadlock_when_home_has_headroom(self):
+        # Live 18818 (09-3C): total t4=8806, home t4=5202, steady=9649 (need=10614 > total!),
+        # burst=232. Clearing wave of 81 t4 must NOT deadlock on steady_cap when 5121 t4 stay home,
+        # but MUST still skip steady_cap when physical home troops are genuinely low.
+        from travian.modules.farm_rules import clear_wave
+
+        demand = {
+            "oasis_budget": {"t4": 8806},
+            "steady": {"t4": 9649},
+            "burst": {"t4": 232},
+            "window": {"t4": 232},
+            "clearing_out": {},
+        }
+        res_ok = clear_wave(
+            7, {"t4": 2}, {"t4": 5202}, {"t4": 81}, {}, 81, demand, include_slowest=False,
+        )
+        self.assertNotIn("skip", res_ok, f"should send clearing wave with 5202 idle home t4, got {res_ok}")
+
+        res_low = clear_wave(
+            7, {"t4": 2}, {"t4": 300}, {"t4": 81}, {}, 81, demand, include_slowest=False,
+        )
+        self.assertEqual(res_low.get("skip"), "steady_cap")
+
+    def test_1107_observation_wall_target_selects_wall_for_catapult(self):
+        # Live 109|-55: state=scouted_ready, fail_reason=observation_wall_target, wall=1, res=0.
+        from travian.modules.dead_farm_catapult import select_target_building
+
+        tgt = {
+            "village_id": 9964, "x": 109, "y": -55,
+            "state": "scouted_ready", "fail_reason": "observation_wall_target",
+            "wall_level": 1, "residence_level": 0, "palace_level": 0,
+        }
+        binfo = select_target_building(tgt)
+        self.assertIsNotNone(binfo)
+        self.assertEqual(binfo[0], "wall")
+        self.assertEqual(binfo[2], 1)
+
+    def test_1107_scout_clears_stale_observation_restarted_and_rescouts_waiting_building(self):
+        # Live 112|106 (scouted_ready, wall=0, res=0, fail_reason=observation_restarted:...)
+        # and #2247 Natars -101|73 (scouted_ready, wall=1, res=1, auto-dead-waiting, stale >72h scout).
+        import tempfile, os, time
+        from travian.modules.dead_farm_map import DeadFarmStore
+        from travian.modules.dead_farm_scout import plan_next_scouts, SCOUT_MODE_DEFENSE
+
+        with tempfile.TemporaryDirectory() as td:
+            st = DeadFarmStore(os.path.join(td, "df.sqlite3"))
+            now = time.time()
+            with st._connect() as conn:
+                conn.execute(
+                    "INSERT INTO dead_farm_targets (server, village_id, x, y, state, fail_reason, farm_list_name, wall_level, residence_level, palace_level, has_defenders, last_scout_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("srv", 10003, 112, 106, "scouted_ready", "observation_restarted:1798223575", "auto-dead-probe", 0, 0, 0, 0, now - 3600, now),
+                )
+                conn.execute(
+                    "INSERT INTO dead_farm_targets (server, village_id, x, y, state, fail_reason, farm_list_name, wall_level, residence_level, palace_level, has_defenders, last_scout_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ("srv", 10165, -101, 73, "scouted_ready", None, "auto-dead-waiting", 1, 1, 0, 0, now - 90 * 3600, now),
+                )
+            actions = plan_next_scouts(st, "srv", now=now)
+            t_112 = st.get_target("srv", 10003)
+            self.assertIsNone(t_112["fail_reason"], "stale observation_restarted must be cleared")
+            def_vids = [a.village_id for a in actions if a.mode == SCOUT_MODE_DEFENSE]
+            self.assertIn(10165, def_vids, "waiting target with wall=1/res=1 and >72h scout must be queued for defense scout")
+
 if __name__ == "__main__":
     unittest.main()

@@ -784,6 +784,24 @@ def _send_round_due(page, lane: SendLane, *, notify=print, clock=time.time, rng=
             send_blocked=set(),
             disabled_lids=disabled_lids,
         )
+        if not _sa_ok and str(_sa_why or "").startswith("standby_active:"):
+            try:
+                from travian.modules.farm_manager import close_active_holding_rows
+                if close_active_holding_rows(page) > 0:
+                    farm.open_farm_lists(page, fresh=True)
+                    all_slots = list(red_sword_slots(page))
+                    _sa_ok, _sa_why = can_use_start_all(
+                        lists,
+                        all_slots,
+                        rows_by_list,
+                        due_batches,
+                        state,
+                        clock(),
+                        send_blocked=set(),
+                        disabled_lids=disabled_lids,
+                    )
+            except Exception:
+                pass
         if _sa_ok:
             _pressed_at = clock()
             # Persist before clicking so a restart during the click cannot immediately press again.

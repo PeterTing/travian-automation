@@ -1579,7 +1579,11 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
 
     # Non-oasis rows closed for a sword and now on again were reopened by hand.
     # (The loop below drops active rows from "closed", so this must run first.)
-    for key in note_manual_reopens(slots, state, now):
+    _non_oasis_slots = [
+        s for s in slots
+        if not is_oasis_list(info.get(str(s.get("list_id"))) or {}, by_list.get(str(s.get("list_id"))))
+    ]
+    for key in note_manual_reopens(_non_oasis_slots, state, now):
         print(f"farm manual reopen {key}", flush=True)
 
     # Ownership changes: never touched, reported once.

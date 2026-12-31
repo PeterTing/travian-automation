@@ -1412,6 +1412,36 @@ def move_slot_via_edit(page, from_list_id: int, slot_id, to_list_id: int) -> tup
         return False, "writer_not_manager"
     if int(from_list_id) == int(to_list_id):
         return True, "same_list"
+    # Read source (x, y), active state, and whether destination is a holding list before moving.
+    from travian.modules.farm_rules import is_holding_list_name
+    from travian.modules import farm_list as _flmod
+    import json as _json
+    src_xy = None
+    src_was_active = False
+    to_is_holding = False
+    try:
+        html0 = page.content()
+        i0 = html0.find('{"bootstrapData"')
+        if i0 >= 0:
+            d0, _ = _json.JSONDecoder().raw_decode(html0[i0:])
+            for _fl in ((d0.get("ownPlayer") or {}).get("farmLists") or []):
+                if str(_fl.get("id")) == str(int(to_list_id)):
+                    to_is_holding = is_holding_list_name(_fl.get("name"))
+                if str(_fl.get("id")) == str(int(from_list_id)):
+                    for _sl in _fl.get("slots") or []:
+                        if str(_sl.get("id")) == str(slot_id):
+                            _t = _sl.get("target") or {}
+                            if _t.get("x") is not None and _t.get("y") is not None:
+                                src_xy = (int(_t["x"]), int(_t["y"]))
+                            src_was_active = bool(_sl.get("isActive"))
+    except Exception:
+        pass
+    if to_is_holding and src_was_active and slot_id is not None:
+        try:
+            _deact = getattr(_flmod.deactivate_slot, "__wrapped__", _flmod.deactivate_slot)
+            _deact(page, int(from_list_id), slot_id)
+        except Exception:
+            pass
     dismiss_open_dialogs(page)
     if not _ensure_farm_list_expanded(page, int(from_list_id)):
         return False, "list_not_expanded"
@@ -1456,8 +1486,9 @@ def move_slot_via_edit(page, from_list_id: int, slot_id, to_list_id: int) -> tup
         open_farm_lists(page, fresh=True)
     except Exception:
         pass
-    import json as _json
     where = None
+    moved_slot_id = None
+    moved_is_active = False
     try:
         html = page.content()
         i = html.find('{"bootstrapData"')
@@ -1465,11 +1496,34 @@ def move_slot_via_edit(page, from_list_id: int, slot_id, to_list_id: int) -> tup
             data, _ = _json.JSONDecoder().raw_decode(html[i:])
             for fl in ((data.get("ownPlayer") or {}).get("farmLists") or []):
                 for sl in fl.get("slots") or []:
-                    if str(sl.get("id")) == str(slot_id):
+                    _id_match = str(sl.get("id")) == str(slot_id)
+                    _t = sl.get("target") or {}
+                    _xy_match = (
+                        src_xy is not None
+                        and str(fl.get("id")) == str(int(to_list_id))
+                        and _t.get("x") is not None
+                        and _t.get("y") is not None
+                        and (int(_t["x"]), int(_t["y"])) == src_xy
+                    )
+                    if _id_match or _xy_match:
                         where = fl.get("id")
+                        moved_slot_id = sl.get("id")
+                        moved_is_active = bool(sl.get("isActive"))
+                        if int(where) == int(to_list_id):
+                            break
+                if where is not None and int(where) == int(to_list_id):
+                    break
     except Exception:
         where = None
     if where is not None and int(where) == int(to_list_id):
+        # Atomic read-back guarantee: a holding list must NEVER end up with an active row.
+        if to_is_holding and moved_is_active and moved_slot_id is not None:
+            try:
+                _deact = getattr(_flmod.deactivate_slot, "__wrapped__", _flmod.deactivate_slot)
+                if not _deact(page, int(to_list_id), moved_slot_id):
+                    return False, "holding_still_active_after_move"
+            except Exception:
+                return False, "holding_deactivate_error"
         return True, ""
     if where is None:
         return False, "row_not_found_after_move"

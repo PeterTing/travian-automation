@@ -823,10 +823,18 @@ def clear_wave(
                     return {"skip": "demand_reserve", "unit": key, "left": have, "need": needs[key], "reserve": needs[key]}
             steady = demand.get("steady") or {}
             for key in checked:
-                have = int(budget.get(key, 0)) - int(clearing_out.get(key, 0)) - units.get(key, 0)
+                b_total = int(budget.get(key, 0))
+                have = b_total - int(clearing_out.get(key, 0)) - units.get(key, 0)
                 need = math.ceil(int(steady.get(key, 0)) * (1.0 + CLEAR_STEADY_MARGIN))
                 if have < need:
-                    return {"skip": "steady_cap", "unit": key, "left": have, "need": need, "reserve": reserve}
+                    # If theoretical steady demand already exceeds total owned troops (e.g. 09-3C:
+                    # total=8806 < steady_need=10614 while 5202 sit idle at home), don't permanently
+                    # deadlock clearing as long as physical home troops after this wave still cover
+                    # at least two full Start-all oasis bursts plus the demand reserve.
+                    home_after = int(home.get(key, 0)) - units.get(key, 0)
+                    min_safe_home = max(int(needs.get(key, 0)), int(burst.get(key, 0)) * 2)
+                    if not (need > b_total and home_after >= min_safe_home):
+                        return {"skip": "steady_cap", "unit": key, "left": have, "need": need, "reserve": reserve}
         need_follow = dict(pending_need or {})
         for key, value in (row_troops or {}).items():
             need_follow[key] = need_follow.get(key, 0) + int(value or 0)

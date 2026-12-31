@@ -331,7 +331,8 @@ def select_target_building(target: dict) -> tuple[str, int, int] | None:
     """Pick the highest-level Residence / Palace / Command Center (> 0) to demolish."""
     candidates: list[tuple[int, str, int]] = []
     _capital = bool(target.get("_is_capital") or target.get("is_capital"))
-    for btype in (("palace", "command_center", "residence", "wall") if target.get("_allow_wall")
+    _allow_w = bool(target.get("_allow_wall")) or str(target.get("fail_reason") or "").strip() == "observation_wall_target"
+    for btype in (("palace", "command_center", "residence", "wall") if _allow_w
                   else ("palace", "command_center", "residence")):
         if _capital and btype == "palace":
             continue
@@ -496,7 +497,7 @@ def plan_catapult_demolitions(
         if str(t.get("state") or "") not in ELIGIBLE_CATAPULT_STATES:
             continue
         _fr = str(t.get("fail_reason") or "").strip()
-        if _fr and not (_fr == "observation_wall_target" and t.get("_allow_wall")):
+        if _fr and _fr != "observation_wall_target":
             continue
         if not is_alliance_catapult_allowed(
             t,
