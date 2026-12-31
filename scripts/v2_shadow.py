@@ -795,6 +795,10 @@ def run_shadow_cycles(
                 "violations": violations,
                 "contradictions": contradictions,
                 "invariant_counts": invariant_counts,
+                "planned_oasis_normalizations": (
+                    [n.to_dict() for n in rep.plan.oasis_normalizations] if rep.plan else []
+                ),
+                "disabled_oasis_report": rep.plan.disabled_oasis_report if rep.plan else {},
                 "freshness": structure_meta_cycle,
                 "target_decisions": _target_decisions(rep.plan, slots) if rep.plan else {},
                 "layout_comparison": layout_cmp,

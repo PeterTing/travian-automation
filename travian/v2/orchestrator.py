@@ -80,6 +80,35 @@ class V2Orchestrator:
             return
         self.clearing_queue.append(task)
 
+    def run_oasis_cutover(
+        self,
+        *,
+        villages: dict[int, VillageState],
+        slots: list[SlotRecord],
+        targets: dict[str, TargetRecord],
+        oasis_meta: dict[str, OasisMeta],
+        ledger_path: str | None = None,
+    ) -> dict:
+        # Normalize oasis rows once at cutover; shadow mode lists the planned changes only.
+        from travian.v2.oasis_normalization import disabled_oasis_report, plan_oasis_normalizations
+
+        shadow = self.shadow_mode or (
+            self.gateway is not None and bool(getattr(getattr(self.gateway, "page", None), "shadow_mode", False))
+        )
+        if shadow:
+            return {
+                "status": "planned",
+                "planned": [n.to_dict() for n in plan_oasis_normalizations(villages, slots, targets, oasis_meta)],
+                "verified": [],
+                "disabled": disabled_oasis_report(slots, oasis_meta),
+            }
+        if self.gateway is None:
+            raise RuntimeError("Live oasis cutover requires a WriteGateway")
+        return self.gateway.cutover_normalize_oases(
+            "ListOrganizer", villages=villages, slots=slots, targets=targets,
+            oasis_meta=oasis_meta, ledger_path=ledger_path, shadow=False,
+        )
+
     def run_cycle(
         self,
         *,

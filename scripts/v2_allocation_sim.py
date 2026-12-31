@@ -4,7 +4,7 @@
 Compares, per village, on current persisted data:
   A. current_v2   : the current ListOrganizer same_unit plan (floor sizing + concave upsize)
   B. marginal     : greedy marginal-gain allocation across dead farms AND oases on one scale
-                  (oasis rows are all-or-nothing and keep their existing troops)
+                  (oasis rows are all-or-nothing and use the village canonical composition)
   C. marginal_dyn : B, but oasis value uses a dynamic competition factor from oasis_cache history
 Scores every method with ONE evaluator (expected resources/hour).
 """
@@ -136,8 +136,10 @@ def main():
         c = cands.setdefault(vid, {})
         if s.xy in c and not s.active:
             continue
+        from travian.v2.rules import planned_oasis_troops
+        fixed_units = planned_oasis_troops(units, vid, v.name) if oasis else dict(units)
         c[s.xy] = {"xy": s.xy, "oasis": oasis, "unit": u, "dist": float(s.distance or 5.0),
-                   "was_active": s.active, "cur": dict(units),
+                   "was_active": s.active, "cur": fixed_units,
                    "clearing_ok": bool(om.get(s.xy) and om[s.xy].clearing_verified) or (oasis and s.active)}
 
     def carry(v, u):

@@ -151,10 +151,52 @@ def clean_troops(troops: dict[str, int] | None) -> dict[str, int]:
     return {str(u): int(n) for u, n in (troops or {}).items() if int(n or 0) > 0}
 
 
-def is_fixed_oasis_111(troops: dict[str, int] | None) -> bool:
-    # Peter 2026-12-31 17:22: oasis rows send 1 each of exactly three unit types.
+# Peter 2026-12-31 17:29: "07和11照原配置，要馬是111、要馬是11".
+# 11-Teuton-2C sends 2 t1 because the attack<60 floor raises t1 from 1 to 2.
+CANONICAL_OASIS_TROOPS: dict[int, dict[str, int]] = {
+    17314: {"t4": 1, "t5": 1, "t6": 1},  # 08
+    18818: {"t4": 1, "t5": 1, "t6": 1},  # 09-3C
+    18059: {"t4": 1, "t6": 1},           # 07-1C
+    18256: {"t1": 2, "t6": 1},           # 11-Teuton-2C
+}
+CANONICAL_OASIS_VILLAGE_NAMES: dict[str, int] = {
+    "08": 17314, "09-3C": 18818, "07-1C": 18059, "11-Teuton-2C": 18256,
+}
+
+
+def canonical_oasis_troops(village_id: int, village_name: str = "") -> dict[str, int] | None:
+    vid = int(village_id)
+    if vid in DISABLED_VILLAGES:
+        return None
+    if vid in CANONICAL_OASIS_TROOPS:
+        return dict(CANONICAL_OASIS_TROOPS[vid])
+    named = CANONICAL_OASIS_VILLAGE_NAMES.get(village_name or "")
+    if named is not None:
+        return dict(CANONICAL_OASIS_TROOPS[named])
+    return None
+
+
+def is_canonical_oasis(troops: dict[str, int] | None, village_id: int, village_name: str = "",
+                       tribe: int | None = None) -> bool:
     t = clean_troops(troops)
-    return len(t) == 3 and all(n == 1 for n in t.values())
+    canonical = canonical_oasis_troops(village_id, village_name)
+    if canonical is not None:
+        return t == canonical
+    # A village without a configured composition still must use 111 or 11 (with attack floor).
+    return len(t) in (2, 3) and all(n == attack_floor(tribe, u) for u, n in t.items())
+
+
+def oasis_cutover_started() -> bool:
+    path = os.environ.get("TRAVIAN_V2_OASIS_CUTOVER_LEDGER", "")
+    return bool(path) and os.path.exists(path)
+
+
+def planned_oasis_troops(troops: dict[str, int] | None, village_id: int, village_name: str = "") -> dict[str, int]:
+    canonical = canonical_oasis_troops(village_id, village_name)
+    # After cutover, never plan another normalization; preserve and report deviations.
+    if canonical is not None and not oasis_cutover_started():
+        return canonical
+    return clean_troops(troops)
 
 
 def oasis_list_name(name: str) -> bool:

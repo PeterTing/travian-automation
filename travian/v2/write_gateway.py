@@ -11,12 +11,16 @@ It enforces:
 """
 from __future__ import annotations
 
+import fcntl
+import json
+import os
 import time
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 from travian.v2.action_log import ActionLogger, ActionResult, format_taipei_ts
-from travian.v2.models import TargetRecord, VillageState
+from travian.v2.models import SlotRecord, TargetRecord, VillageState
 from travian.v2.rules import (
     DISABLED_VILLAGES,
     attack_floor,
@@ -24,7 +28,7 @@ from travian.v2.rules import (
     is_holding_list_name,
     is_koala,
 )
-from travian.v2.rules import clean_troops, is_fixed_oasis_111, oasis_list_name
+from travian.v2.rules import clean_troops, is_canonical_oasis, oasis_list_name
 
 Role = Literal[
     "ListOrganizer",
@@ -131,6 +135,8 @@ class WriteGateway:
     action_logger: ActionLogger = field(default_factory=ActionLogger)
     refused_writes: list[dict[str, Any]] = field(default_factory=list)
     audit_log: list[WriteResult] = field(default_factory=list)
+    _oasis_cutover_active: bool = field(default=False, init=False, repr=False)
+    _oasis_cutover_sources: set[str] = field(default_factory=set, init=False, repr=False)
 
     def _record_refusal(
         self,
@@ -430,6 +436,197 @@ class WriteGateway:
         self.audit_log.append(res)
         return res
 
+    def cutover_normalize_oases(
+        self,
+        role: Role,
+        *,
+        villages: dict[int, VillageState],
+        slots: list[SlotRecord],
+        targets: dict[str, TargetRecord],
+        oasis_meta: dict[str, Any] | None = None,
+        ledger_path: str | Path | None = None,
+        shadow: bool = True,
+    ) -> dict[str, Any]:
+        """Run the one-time cutover normalization. Shadow mode only returns the planned rows."""
+        from travian.v2.oasis_normalization import (
+            disabled_oasis_report, normalization_key, plan_oasis_normalizations,
+        )
+
+        planned = plan_oasis_normalizations(villages, slots, targets, oasis_meta)
+        report: dict[str, Any] = {
+            "status": "planned",
+            "planned": [n.to_dict() for n in planned],
+            "verified": [],
+            "disabled": disabled_oasis_report(slots, oasis_meta),
+        }
+        if shadow or bool(getattr(self.page, "shadow_mode", False)):
+            return report
+        if role != "ListOrganizer":
+            self._record_refusal(role, "edit_slot_troops", "oasis_cutover_role_not_allowed")
+            raise OwnershipViolationError("Only ListOrganizer may normalize oasis rows at cutover")
+        configured = os.environ.get("TRAVIAN_V2_OASIS_CUTOVER_LEDGER", "")
+        if configured:
+            if ledger_path is not None and Path(ledger_path).resolve() != Path(configured).resolve():
+                self._record_refusal(role, "edit_slot_troops", "oasis_cutover_ledger_mismatch")
+                raise RuleViolationError("Oasis cutover must use the configured persistent ledger")
+            ledger_path = configured
+        if ledger_path is None:
+            self._record_refusal(role, "edit_slot_troops", "oasis_cutover_ledger_required")
+            raise RuleViolationError("Oasis cutover requires a persistent ledger_path")
+
+        path = Path(ledger_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(str(path) + ".lock", "a", encoding="utf-8") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                if path.exists():
+                    self._record_refusal(role, "edit_slot_troops", "oasis_cutover_already_performed")
+                    raise RuleViolationError("Oasis normalization cutover has already been performed")
+                ledger: dict[str, Any] = {"status": "started", "rows": {}}
+
+                def save() -> None:
+                    tmp = path.with_name(path.name + ".tmp")
+                    with tmp.open("w", encoding="utf-8") as fh:
+                        json.dump(ledger, fh, ensure_ascii=False)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp, path)
+
+                save()
+                self._oasis_cutover_active = True
+                self._oasis_cutover_sources = {normalization_key(n) for n in planned}
+                try:
+                    for n in planned:
+                        key = normalization_key(n)
+                        try:
+                            res = self._normalize_oasis_row(
+                                role, n, villages[n.village_id], targets.get(n.xy),
+                                ledger=ledger, save=save,
+                            )
+                        except Exception as exc:
+                            ledger["status"] = "failed"
+                            ledger["error"] = f"{key}: {exc}"
+                            save()
+                            raise
+                        if not res.ok:
+                            ledger["status"] = "failed"
+                            ledger["error"] = f"{key}: {res.reason}"
+                            save()
+                            report.update(status="failed", failed=n.to_dict(), error=res.reason)
+                            return report
+                        report["verified"].append(n.to_dict())
+                    ledger["status"] = "completed"
+                    save()
+                    report["status"] = "completed"
+                    return report
+                finally:
+                    self._oasis_cutover_active = False
+                    self._oasis_cutover_sources = set()
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+    def _normalize_oasis_row(self, role, n, village: VillageState, target, *, ledger, save) -> WriteResult:
+        from travian.v2.oasis_normalization import normalization_key
+        from travian.v2.rules import canonical_oasis_troops
+
+        action: WriteAction = "edit_slot_troops"
+        self._check_role(role, action, n.list_name)
+        self._check_village_and_target(role, action, village, target)
+
+        def refuse(why: str) -> None:
+            self._record_refusal(role, action, why, list_name=n.list_name, xy=n.xy)
+            raise RuleViolationError(f"Standing rule violation: oasis normalization refused: {why}")
+
+        if not self._oasis_cutover_active or bool(getattr(self.page, "shadow_mode", False)):
+            refuse("oasis_normalization_only_at_cutover")
+        if role != "ListOrganizer":
+            refuse("oasis_cutover_role_not_allowed")
+        canonical = canonical_oasis_troops(village.village_id, village.name)
+        if canonical is None or n.village_id != village.village_id:
+            refuse("no_canonical_oasis_composition")
+        if clean_troops(n.after) != canonical:
+            refuse(f"requested_troops_not_canonical:{n.after}")
+
+        t0 = time.monotonic()
+        cur = self.page.read_slot_by_xy(n.list_name, n.xy)
+        if cur is None:
+            refuse("slot_not_found")
+        assert cur is not None and canonical is not None
+
+        def identity_ok(row: dict[str, Any]) -> bool:
+            return (
+                str(row.get("slot_id")) == str(n.slot_id)
+                and (row.get("village_id") is None or int(row["village_id"]) == village.village_id)
+                and (row.get("list_id") is None or int(row["list_id"]) == int(n.list_id))
+            )
+
+        if not identity_ok(cur):
+            refuse("slot_identity_changed")
+        # The live read is authoritative when it reports the target type.
+        live_is_oasis = cur.get("is_oasis")
+        named_oasis = oasis_list_name(n.list_name)
+        source_known_oasis = getattr(self, "_oasis_cutover_sources", set())
+        if not (live_is_oasis or named_oasis or normalization_key(n) in source_known_oasis):
+            refuse("not_an_oasis_row")
+
+        before = clean_troops(cur.get("troops"))
+        if before == canonical:
+            refuse("already_canonical")
+        if before != clean_troops(n.before):
+            refuse(f"troops_changed_since_plan:{n.before}->{before}")
+        cleaned = self._validate_troops(role, action, village, dict(canonical))
+
+        key = normalization_key(n)
+        if key in ledger["rows"]:
+            refuse("already_attempted")
+        ledger["rows"][key] = {"status": "attempted", "before": before, "after": cleaned}
+        save()
+        self.action_logger.log(
+            phase="intent", role=role, action=action, result="pending",
+            list_name=n.list_name, slot_id=cur.get("slot_id"), xy=n.xy,
+            intent="normalize_oasis_troops", reason="cutover",
+            params_before={"troops": before, "village_id": village.village_id},
+            params_after={"troops": cleaned, "village_id": village.village_id},
+        )
+        write_error = ""
+        try:
+            self.page.edit_slot_troops(n.list_name, cur["slot_id"], dict(cleaned))
+        except Exception as exc:
+            write_error = str(exc) or type(exc).__name__
+        try:
+            after = self.page.read_slot_by_xy(n.list_name, n.xy)
+        except Exception as exc:
+            after = None
+            write_error = write_error or f"readback_error:{exc}"
+        got = clean_troops(after.get("troops")) if after else {}
+        ok = (
+            after is not None and got == cleaned and identity_ok(after)
+            and bool(after.get("active")) == bool(cur.get("active"))
+        )
+        rk: ActionResult = "ok" if ok else ("failed" if write_error else "mismatch")
+        err = "" if ok else (write_error or f"readback_mismatch:want={cleaned},got={got}")
+        res = WriteResult(
+            ok=ok, action=action, role=role, reason="ok" if ok else err, result_kind=rk,
+            new_slot_id=after.get("slot_id") if after else None,
+            verified_troops=got,
+            verified_active=bool(after.get("active")) if after else None,
+        )
+        ledger["rows"][key]["status"] = "verified" if ok else rk
+        save()
+        self.action_logger.log(
+            phase="outcome", role=role, action=action, result=rk,
+            list_name=n.list_name, slot_id=res.new_slot_id, xy=n.xy,
+            intent="normalize_oasis_troops", reason="cutover",
+            params_before={"troops": before, "village_id": village.village_id},
+            params_after={"troops": cleaned, "village_id": village.village_id},
+            readback={"troops": got, "slot_id": res.new_slot_id, "verified": ok},
+            duration_ms=(time.monotonic() - t0) * 1000.0, error=err,
+        )
+        if not ok:
+            self._record_refusal(role, action, err, list_name=n.list_name, xy=n.xy, result_kind=rk if rk == "mismatch" else "refused")
+        self.audit_log.append(res)
+        return res
+
     def atomic_move_slot(
         self,
         role: Role,
@@ -499,6 +696,11 @@ class WriteGateway:
             if dst is None or bool(dst.get("active")):
                 return _fail("post_move_still_active", "mismatch", {"active": dst.get("active") if dst else None})
 
+        if (src.get("is_oasis") or dst.get("is_oasis") or oasis_list_name(src_list)) and (
+            clean_troops(src.get("troops")) != clean_troops(dst.get("troops"))
+        ):
+            return _fail("oasis_troops_changed_during_move", "mismatch")
+
         dur_ms = (time.monotonic() - t0) * 1000.0
         res = WriteResult(
             ok=True, action="atomic_move_slot", role=role, reason="ok", result_kind="ok",
@@ -531,9 +733,9 @@ class WriteGateway:
         self._check_role(role, "add_slot", list_name)
         self._check_village_and_target(role, "add_slot", village, target)
         cleaned = self._validate_troops(role, "add_slot", village, troops)
-        if oasis_list_name(list_name) and not is_fixed_oasis_111(cleaned):
-            self._record_refusal(role, "add_slot", f"oasis_troops_not_111:{cleaned}", list_name=list_name, xy=xy)
-            raise RuleViolationError(f"Standing rule violation: new oasis row {list_name} {xy} must be 111")
+        if oasis_list_name(list_name) and not is_canonical_oasis(cleaned, village.village_id, village.name, village.tribe):
+            self._record_refusal(role, "add_slot", f"oasis_troops_not_canonical:{cleaned}", list_name=list_name, xy=xy)
+            raise RuleViolationError(f"Standing rule violation: new oasis row {list_name} {xy} must use the village canonical composition")
         t0 = time.monotonic()
         self.action_logger.log(
             phase="intent", role=role, action="add_slot", result="pending",

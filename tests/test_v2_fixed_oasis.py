@@ -1,4 +1,4 @@
-"""Peter 2026-12-31 17:22: oasis row troops are fixed at 111."""
+"""Peter 2026-12-31 17:29: per-village canonical oasis troops."""
 from __future__ import annotations
 
 import math
@@ -10,7 +10,7 @@ from travian.v2.invariants import check_plan_invariants
 from travian.v2.list_organizer import ListOrganizer
 from travian.v2.models import DiffOp, OasisMeta, SlotRecord, VillageState
 from travian.v2.orchestrator import V2Orchestrator
-from travian.v2.rules import is_fixed_oasis_111, round_trip_hours, slot_target_is_oasis
+from travian.v2.rules import is_canonical_oasis, round_trip_hours, slot_target_is_oasis
 
 FIXED = {"t4": 1, "t5": 1, "t6": 1}
 
@@ -58,11 +58,13 @@ class TestFixedOasis(unittest.TestCase):
                 plan, meta = self.plan(slots, mode)
                 got = self.all_rows(plan)
                 for s in slots:
-                    self.assertEqual(got[s.xy].troops, s.troops)
+                    self.assertEqual(got[s.xy].troops, FIXED)
+                    self.assertEqual(got[s.xy].orig_troops, s.troops)
                 self.assertFalse([d for d in plan.villages[1].diffs if d.op == "edit_troops"])
+                self.assertEqual([n.xy for n in plan.oasis_normalizations], ["2|1", "3|1", "4|1", "5|1"])
                 _, _, counts = self.check(plan, slots, meta)
                 self.assertEqual(counts["oasis_troops_unchanged"], 0)
-                self.assertEqual(counts["oasis_troops_fixed_111"], 4)
+                self.assertEqual(counts["oasis_troops_canonical"], 0)
 
     def test_budget_commits_fixed_111_times_waves(self):
         s = oasis(1)
@@ -93,10 +95,13 @@ class TestFixedOasis(unittest.TestCase):
             with self.subTest(troops=troops):
                 s = oasis(1, troops)
                 plan, meta = self.plan([s])
+                # A plan that retains the non-canonical live composition must fail.
+                self.all_rows(plan)[s.xy].troops = dict(troops)
+                plan.oasis_normalizations.clear()
                 violations, _, counts = self.check(plan, [s], meta)
-                self.assertEqual(counts["oasis_troops_fixed_111"], 1)
+                self.assertEqual(counts["oasis_troops_canonical"], 1)
                 self.assertEqual(counts["oasis_troops_unchanged"], 0)
-                self.assertTrue(any(v.startswith("[oasis_troops_fixed_111]") for v in violations))
+                self.assertTrue(any(v.startswith("[oasis_troops_canonical]") for v in violations))
 
     def test_invariant_detects_hidden_change_and_edit_diff(self):
         s = oasis(1)
@@ -111,7 +116,7 @@ class TestFixedOasis(unittest.TestCase):
         )
         _, _, counts = self.check(plan, [s], meta)
         self.assertEqual(counts["oasis_troops_unchanged"], 2)
-        self.assertEqual(counts["oasis_troops_fixed_111"], 1)
+        self.assertEqual(counts["oasis_troops_canonical"], 1)
 
     def test_explicit_oasis_type_protects_unusually_named_list(self):
         self.assertTrue(slot_target_is_oasis({"target": {"type": 3}}))
@@ -122,10 +127,13 @@ class TestFixedOasis(unittest.TestCase):
             villages={1: self.v}, slots=[s], targets={}, oasis_meta={}, raid_stats={})
         r = self.all_rows(plan)[s.xy]
         self.assertTrue(r.is_oasis)
-        self.assertEqual(r.troops, {"t5": 1})
+        self.assertEqual(r.troops, FIXED)
+        self.assertEqual(len(plan.oasis_normalizations), 1)
         _, _, counts = self.check(plan, [s], {})
-        self.assertEqual(counts["oasis_troops_fixed_111"], 1)
-        # The separate attack-floor rule is still reported; the conflict is not resolved here.
+        self.assertEqual(counts["oasis_troops_canonical"], 0)
+        r.troops = {"t5": 1}
+        _, _, counts = self.check(plan, [s], {})
+        self.assertEqual(counts["oasis_troops_canonical"], 1)
         self.assertEqual(counts["min_troop_floor"], 1)
 
     def test_orchestrator_never_writes_oasis_troop_edit(self):
@@ -141,9 +149,9 @@ class TestFixedOasis(unittest.TestCase):
         o.run_cycle(villages={1: self.v}, slots=[s], targets={}, oasis_meta={}, raid_stats={})
         gateway.edit_slot_troops.assert_not_called()
 
-    def test_111_definition(self):
-        self.assertTrue(is_fixed_oasis_111({"t4": 1, "t5": 1, "t6": 1, "t1": 0}))
-        self.assertFalse(is_fixed_oasis_111({}))
+    def test_canonical_definition(self):
+        self.assertTrue(is_canonical_oasis({"t4": 1, "t5": 1, "t6": 1, "t1": 0}, 18818))
+        self.assertFalse(is_canonical_oasis({}, 18818))
 
 
     def test_gateway_refuses_oasis_troop_edit(self):
@@ -157,7 +165,7 @@ class TestFixedOasis(unittest.TestCase):
             gw.edit_slot_troops("ListOrganizer", list_name="v2-oasis-other-1", xy="1|1",
                                 troops={"t4": 2, "t5": 1, "t6": 1}, village=self.v)
         self.assertEqual(page.read_slot_by_xy("v2-oasis-other-1", "1|1")["troops"], FIXED)
-        with self.assertRaisesRegex(RuleViolationError, "must be 111"):
+        with self.assertRaisesRegex(RuleViolationError, "must use the village canonical composition"):
             gw.add_slot("ListOrganizer", village=self.v, list_name="v2-oasis-other-1", xy="2|1",
                         troops={"t4": 4})
 

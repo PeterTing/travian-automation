@@ -319,6 +319,8 @@ class GamePort:
                     "troops": dict(sl.troops),
                     "active": bool(sl.active),
                     "is_oasis": classify_slot_is_oasis(sl, {}),
+                    "village_id": sl.village_id,
+                    "list_id": sl.list_id,
                 }
                 break
         dur_ms = (time.monotonic() - t0) * 1000.0

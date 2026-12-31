@@ -17,7 +17,7 @@ from travian.v2.rules import (
     round_trip_hours,
     waves_in_flight,
 )
-from travian.v2.rules import clean_troops, classify_slot_is_oasis, is_fixed_oasis_111
+from travian.v2.rules import canonical_oasis_troops, clean_troops, classify_slot_is_oasis, is_canonical_oasis, oasis_cutover_started
 
 INVARIANT_NAMES = (
     "disabled_village",
@@ -35,7 +35,7 @@ INVARIANT_NAMES = (
     "no_duplicate_rows",
     "quarantine_rows_inactive",
     "oasis_troops_unchanged",
-    "oasis_troops_fixed_111",
+    "oasis_troops_canonical",
 )
 
 
@@ -156,12 +156,42 @@ def check_plan_invariants(
                 contradictions.append(f"vid={vid} xy={qr.xy} both in planned list and quarantine")
             if qr.active:
                 v["quarantine_rows_inactive"].append(f"vid={vid} active_in_quarantine:{qr.xy}")
-        # Peter 17:22: oasis rows must remain 111 and must never have their troops changed.
+        # Peter 17:29: each village has one canonical oasis composition.
+        # The only allowed change is a recorded cutover normalization to that composition.
+        from travian.v2.oasis_normalization import normalization_key, slot_key
+
+        vname = village.name if village is not None else vp.village_name
         oasis_xy: set[str] = set()
         live_oasis = [
             s for s in slots
             if s.village_id == vid and classify_slot_is_oasis(s, oasis_meta)
         ]
+        live_by_key = {slot_key(s): s for s in live_oasis}
+        valid_normalizations: dict[str, Any] = {}
+        seen_normalizations: set[str] = set()
+        for n in plan.oasis_normalizations:
+            if n.village_id != vid:
+                continue
+            key = normalization_key(n)
+            src = live_by_key.get(key)
+            canonical = canonical_oasis_troops(vid, vname)
+            valid = (
+                not oasis_cutover_started()
+                and key not in seen_normalizations
+                and src is not None
+                and canonical is not None
+                and n.list_name == src.list_name
+                and clean_troops(n.before) == clean_troops(src.troops)
+                and clean_troops(src.troops) != canonical
+                and clean_troops(n.after) == canonical
+            )
+            seen_normalizations.add(key)
+            if valid:
+                valid_normalizations[key] = n
+            else:
+                v["oasis_troops_unchanged"].append(
+                    f"vid={vid} xy={n.xy} invalid_oasis_normalization:{n.before}->{n.after}"
+                )
         planned = [r for _, r in _planned_rows(vp)] + list(vp.quarantine_red) + list(vp.quarantine_yellow)
         checked_sources: set[int] = set()
         for r in planned:
@@ -177,19 +207,22 @@ def check_plan_invariants(
                 checked_sources.add(id(source))
             original = clean_troops(source.troops if source is not None else r.orig_troops)
             actual = clean_troops(r.troops)
-            if actual != original:
+            allowed = valid_normalizations.get(slot_key(source)) if source is not None else None
+            if actual != original and not (allowed is not None and actual == clean_troops(allowed.after)):
                 v["oasis_troops_unchanged"].append(
                     f"vid={vid} xy={r.xy} oasis_troops_changed:{original}->{actual}"
                 )
-            if not is_fixed_oasis_111(actual):
-                v["oasis_troops_fixed_111"].append(
-                    f"vid={vid} xy={r.xy} oasis_troops_not_111:{actual}"
+            if vid not in DISABLED_VILLAGES and not is_canonical_oasis(actual, vid, vname, tribe):
+                v["oasis_troops_canonical"].append(
+                    f"vid={vid} xy={r.xy} oasis_troops_not_canonical:{actual}"
                 )
-        # Existing deviations remain visible even if the planner excluded the row.
+        # Excluded rows must still be canonical or have a valid planned cutover normalization.
         for s in live_oasis:
-            if id(s) not in checked_sources and not is_fixed_oasis_111(s.troops):
-                v["oasis_troops_fixed_111"].append(
-                    f"vid={vid} xy={s.xy} oasis_troops_not_111:{clean_troops(s.troops)}"
+            if (id(s) not in checked_sources and vid not in DISABLED_VILLAGES
+                    and not is_canonical_oasis(s.troops, vid, vname, tribe)
+                    and slot_key(s) not in valid_normalizations):
+                v["oasis_troops_canonical"].append(
+                    f"vid={vid} xy={s.xy} oasis_troops_not_canonical:{clean_troops(s.troops)}"
                 )
             oasis_xy.add(s.xy)
         for d in vp.diffs:
@@ -206,6 +239,14 @@ def check_plan_invariants(
                     v["affordable_within_total_troops"].append(
                         f"vid={vid} steady_need {u}={n} > total_minus_clearing_reserve {budget_u}"
                     )
+
+    # Normalizations for villages absent from the plan can never be valid.
+    from travian.v2.oasis_normalization import normalization_key
+    for n in plan.oasis_normalizations:
+        if n.village_id not in plan.villages:
+            v["oasis_troops_unchanged"].append(
+                f"vid={n.village_id} xy={n.xy} invalid_oasis_normalization:{normalization_key(n)}"
+            )
 
     # Live game state: an active row sitting in a holding list is a violation the plan must clear.
     for s in slots:

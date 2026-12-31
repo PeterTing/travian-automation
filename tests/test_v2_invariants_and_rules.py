@@ -172,7 +172,7 @@ class TestPlannerRules(unittest.TestCase):
         self.assertEqual(counts["clearing_before_oasis_open"], 0)
 
     def test_closed_oasis_opened_after_verified_clearing(self):
-        v = VillageState(18818, "09-3C", 7, 0, 0, {"t5": 1000, "t4": 1000}, {"t5": 1000})
+        v = VillageState(18818, "09-3C", 7, 0, 0, {"t5": 1000, "t4": 1000, "t6": 1000}, {"t5": 1000})
         slots = [_slot("116|142", 1398, "oasis-wood-crop", {"t5": 1}, False, vid=18818)]
         om = {"116|142": OasisMeta("116|142", "wood_crop", {}, clearing_verified=True)}
         plan = ListOrganizer(mode="same_unit").organize(

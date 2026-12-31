@@ -242,6 +242,9 @@ class OrganizePlan:
     villages: dict[int, VillagePlan] = field(default_factory=dict)
     cross_village_revived_players: set[int] = field(default_factory=set)
     cross_village_revived_xys: dict[int, list[str]] = field(default_factory=dict)
+    # Separate from per-cycle diffs: executed only by the one-time cutover.
+    oasis_normalizations: list[Any] = field(default_factory=list)
+    disabled_oasis_report: dict[str, Any] = field(default_factory=dict)
 
     @property
     def total_res_hr(self) -> float:
