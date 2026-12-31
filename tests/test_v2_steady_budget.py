@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from travian.v2.budget_loader import load_v1_budget_data_ro
+from travian.v2.budget_loader import apply_v1_budget_data, load_v1_budget_data_ro
 from travian.v2.invariants import check_plan_invariants
 from travian.v2.list_organizer import ListOrganizer
 from travian.v2.models import OasisMeta, SlotRecord, VillageState
@@ -58,8 +58,8 @@ class TestSteadyBudget(unittest.TestCase):
         ra, rb = rows(plan, 1)[0], rows(plan, 2)[0]
         self.assertAlmostEqual(ra.rt_hours, 2 * (20 / 16 + 48 / (16 * 5.0)) / 2.0)
         self.assertAlmostEqual(rb.rt_hours, 2 * (68 / 16))
-        self.assertEqual(ra.waves, math.ceil(ra.rt_hours * 3600 / 570))
-        self.assertEqual(rb.waves, math.ceil(rb.rt_hours * 3600 / 570))
+        self.assertEqual(ra.waves, math.ceil(ra.rt_hours * 3600 / 613))
+        self.assertEqual(rb.waves, math.ceil(rb.rt_hours * 3600 / 613))
         self.assertLess(round_trip_hours(10, 7, {"t4": 1}, artifact=2, ts_level=0),
                         round_trip_hours(10, 7, {"t4": 1}, ts_level=0))
 
@@ -71,10 +71,11 @@ class TestSteadyBudget(unittest.TestCase):
         s = slot(1, 68)
         default = rows(organize([v], [s]))[0]
         custom = rows(organize([v], [s], send_interval_seconds=1000))[0]
-        self.assertEqual(default.waves, math.ceil(default.rt_hours * 3600 / 570))
+        self.assertEqual(ListOrganizer().send_interval_seconds, 613)
+        self.assertEqual(default.waves, math.ceil(default.rt_hours * 3600 / 613))
         self.assertEqual(custom.waves, math.ceil(custom.rt_hours * 3600 / 1000))
-        with mock.patch.dict(os.environ, {"TRAVIAN_V2_SEND_INTERVAL_SECONDS": "613"}):
-            self.assertEqual(ListOrganizer().send_interval_seconds, 613)
+        with mock.patch.dict(os.environ, {"TRAVIAN_V2_SEND_INTERVAL_SECONDS": "570"}):
+            self.assertEqual(ListOrganizer().send_interval_seconds, 570)
         for bad in (0, -1, float("nan")):
             with self.assertRaises(ValueError):
                 ListOrganizer(send_interval_seconds=bad)
@@ -95,7 +96,7 @@ class TestSteadyBudget(unittest.TestCase):
         self.assertFalse(r.active)
         self.assertGreater(new_commit + v.clearing_reserve()["t4"], v.total_troops["t4"])
 
-        # With artifact correction, the interval alone still makes 660 s commit less than 570 s.
+        # With artifact correction, the interval alone still makes 660 s commit less than 613 s.
         v2 = village(artifact_factor=2.0, tournament_level=20)
         new = rows(organize([v2], [slot(1, 100)]))[0]
         old_interval = rows(organize([v2], [slot(1, 100)], send_interval_seconds=660))[0]
@@ -172,7 +173,8 @@ class TestSteadyBudget(unittest.TestCase):
             v = vs[1]
             self.assertEqual((v.artifact_factor, v.tournament_level), (2.0, 20))
             self.assertEqual(v.clearing_inflight, {"t4": 50, "t6": 3})  # no duplicate, no returned wave
-            self.assertEqual(v.clearing_planned["1|1"], {"t4": 50})  # distinct new wave to same oasis
+            # The outbound wave to 1|1 already covers this queued entry.
+            self.assertNotIn("1|1", v.clearing_planned)
             self.assertEqual(v.clearing_planned["2|1"], {"t5": 7})
             self.assertTrue(any("planned clearing 3|1" in x for x in v.budget_uncertainties))
             self.assertIsNone(vs[2].tournament_level)
@@ -183,8 +185,94 @@ class TestSteadyBudget(unittest.TestCase):
             plan = organize([vs[3]], [slot(1, 30, vid=3)])
             self.assertTrue(plan.villages[3].budget_uncertainties)
             self.assertEqual(v.clearing_planned["3|1"], {"t4": 999})
-            self.assertEqual(v.steady_budget()["t4"], 0)
+            self.assertEqual(v.clearing_planned_limit, 1)
+            self.assertEqual(v.reserved_planned_clearing(), {"2|1": {"t5": 7}})
+            self.assertEqual(v.steady_budget()["t4"], 950)
 
+
+    def _load(self, queue, dispatches, active=True):
+        v = village(total={"t4": 10000, "t5": 1000})
+        ss = [slot(1, 30, active=active)]
+        apply_v1_budget_data({1: v}, ss, rules={"clear_queue": queue},
+                             clear_dispatches=dispatches, now=NOW)
+        return v
+
+    def test_queued_clearing_covered_by_inflight_wave_is_not_counted_twice(self):
+        wave = {"village_id": 1, "row_key": "11:1:1", "troops_json": '{"t4": 100}',
+                "sent_at": NOW - 100, "return_at": NOW + 900}
+        # Entry was queued before dispatch: the in-flight wave fulfilled it.
+        v = self._load({"11:1:1": {"list_id": "11", "queued_at": NOW - 500}}, [wave])
+        self.assertEqual(v.clearing_planned, {})
+        self.assertEqual(v.clearing_reserve(), {"t4": 100})
+        self.assertEqual(v.steady_budget()["t4"], 9900)
+
+        # A larger explicit wave needs only the additional troops.
+        v = self._load({"11:1:1": {"list_id": "11", "queued_at": NOW - 50,
+                                   "units": {"t4": 130}}}, [wave])
+        self.assertEqual(v.clearing_reserve(), {"t4": 130})
+
+        # New request after the earlier wave landed and returned needs its own reserve.
+        returned = dict(wave, sent_at=NOW - 2000, return_at=NOW - 1000)
+        v = self._load({"11:1:1": {"list_id": "11", "queued_at": NOW - 50}}, [returned])
+        self.assertEqual(v.clearing_reserve(), {"t4": 100})
+        self.assertEqual(v.clearing_planned, {"1|1": {"t4": 100}})
+
+        # New request after landing but before returning is a separate wave.
+        returning = dict(wave, sent_at=NOW - 900, return_at=NOW + 100)
+        v = self._load({"11:1:1": {"list_id": "11", "queued_at": NOW - 50}}, [returning])
+        self.assertEqual(v.clearing_reserve(), {"t4": 200})
+
+    def test_planned_reserve_covers_one_cycle_not_entire_backlog(self):
+        queue = {
+            f"11:{x}:1": {"list_id": "11", "planned": True, "queued_at": NOW - 1000 + x,
+                          "units": {"t4": 100}}
+            for x in range(1, 38)
+        }
+        dispatches = [{
+            "village_id": 1, "row_key": f"11:{100+i}:1", "troops_json": '{"t4": 40}',
+            "sent_at": NOW - 50 - i * 300, "return_at": NOW + 3000,
+        } for i in range(42)]
+        v = self._load(queue, dispatches)
+        # 42 waves / 4 hours * 613 s = about 1.79 -> 2 waves per cycle.
+        self.assertEqual(len(v.clearing_planned), 37)
+        self.assertEqual(list(v.reserved_planned_clearing()), ["1|1", "2|1"])
+        self.assertEqual(v.clearing_inflight, {"t4": 1680})
+        self.assertEqual(v.clearing_reserve(), {"t4": 1880})
+        self.assertEqual(v.steady_budget()["t4"], 10000 - 1880)
+
+        # The v2 orchestrator uses the same bound and does not re-add covered waves.
+        tasks = [ClearingTask(village_id=1, xy=f"{x}|1", efficiency=float(100-x),
+                              queued_at=NOW, troops={"t4": 100}) for x in (3, 4, 5)]
+        tasks.append(ClearingTask(village_id=1, xy="100|1", efficiency=1000.0,
+                                  queued_at=NOW, troops={"t4": 40}))
+        o = V2Orchestrator(organizer=ListOrganizer(mode="baseline"), wall_clock=lambda: NOW)
+        for t in tasks:
+            o.enqueue_clearing(t)
+        ss = [slot(20, 30)]
+        rep = o.run_cycle(villages={1: v}, slots=ss, targets={},
+                          oasis_meta={ss[0].xy: OasisMeta(ss[0].xy, oasis_type="wood")}, raid_stats={})
+        self.assertEqual(rep.plan.villages[1].clearing_reserve, {"t4": 1880})
+
+    def test_closed_oasis_awaiting_clearing_does_not_consume_budget(self):
+        active = slot(1, 30, troops={"t4": 10}, active=True)
+        waiting = slot(2, 30, troops={"t4": 10}, active=False)
+        v = village()
+        probe = rows(organize([v], [active]))[0]
+        need = 10 * probe.waves
+        dead = SlotRecord(village_id=1, list_id=50, list_name="dead", slot_id=99,
+                          x=30, y=30, xy="30|30", distance=30, troops={"t4": 10},
+                          active=True, icon=1)
+        v.total_troops = {"t4": need * 2}
+        plan = ListOrganizer(mode="baseline").organize(
+            villages={1: v}, slots=[active, waiting, dead], targets={},
+            oasis_meta={active.xy: OasisMeta(active.xy, oasis_type="wood"),
+                        waiting.xy: OasisMeta(waiting.xy, oasis_type="wood")},
+            raid_stats={})
+        state = {r.xy: r for r in rows(plan)}
+        self.assertFalse(state[waiting.xy].active)
+        self.assertTrue(state[waiting.xy].needs_clearing)
+        self.assertTrue(state[active.xy].active)
+        self.assertTrue(state[dead.xy].active)
 
 if __name__ == "__main__":
     unittest.main()

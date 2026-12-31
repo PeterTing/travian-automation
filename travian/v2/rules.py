@@ -14,11 +14,11 @@ ASI_ALLIANCE_NAME = "ASI"
 KOALA_ALLIANCE_NAME = "KOALA"
 
 CYCLE_SECONDS = 660.0  # nominal Sender schedule (11-minute Start-all cycle)
-DEFAULT_SEND_INTERVAL_SECONDS = 570.0  # shortest interval previously reported for budget planning
+DEFAULT_SEND_INTERVAL_SECONDS = 613.0  # measured median actual dispatch interval (09-3C, 2026-12-31)
 
 
 def configured_send_interval(value: float | None = None) -> float:
-    """Budget planning interval: explicit value > TRAVIAN_V2_SEND_INTERVAL_SECONDS > 570 s."""
+    """Budget planning interval: explicit value > TRAVIAN_V2_SEND_INTERVAL_SECONDS > 613 s."""
     raw = value if value is not None else os.environ.get("TRAVIAN_V2_SEND_INTERVAL_SECONDS")
     interval = DEFAULT_SEND_INTERVAL_SECONDS if raw is None or str(raw).strip() == "" else float(raw)
     if not math.isfinite(interval) or interval <= 0:

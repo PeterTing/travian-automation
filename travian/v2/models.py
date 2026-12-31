@@ -45,12 +45,22 @@ class VillageState:
     clearing_inflight: dict[str, int] = field(default_factory=dict)
     clearing_planned: dict[str, dict[str, int]] = field(default_factory=dict)
     budget_uncertainties: list[str] = field(default_factory=list)
+    # Number of queued clearing waves expected to leave in one send cycle. None = reserve all.
+    clearing_planned_limit: int | None = None
+    # Oases already covered by an in-flight clearing wave -> troops of that wave.
+    clearing_covered: dict[str, dict[str, int]] = field(default_factory=dict)
+
+    def reserved_planned_clearing(self) -> dict[str, dict[str, int]]:
+        items = list(self.clearing_planned.items())
+        if self.clearing_planned_limit is not None:
+            items = items[: max(0, int(self.clearing_planned_limit))]
+        return dict(items)
 
     def clearing_reserve(self) -> dict[str, int]:
         out: dict[str, int] = {}
         for u, n in self.clearing_inflight.items():
             out[u] = out.get(u, 0) + max(0, int(n or 0))
-        for troops in self.clearing_planned.values():
+        for troops in self.reserved_planned_clearing().values():
             for u, n in troops.items():
                 out[u] = out.get(u, 0) + max(0, int(n or 0))
         return out
@@ -169,7 +179,7 @@ class PlannedList:
     rows: list[PlannedRow] = field(default_factory=list)
     band_name: str = ""
     close_reason: str = ""
-    send_interval_seconds: float = 570.0
+    send_interval_seconds: float = 613.0
 
     @property
     def avg_efficiency(self) -> float:
@@ -213,7 +223,7 @@ class VillagePlan:
     clearing_reserve: dict[str, int] = field(default_factory=dict)
     budget: dict[str, int] = field(default_factory=dict)
     committed: dict[str, int] = field(default_factory=dict)
-    send_interval_seconds: float = 570.0
+    send_interval_seconds: float = 613.0
     budget_uncertainties: list[str] = field(default_factory=list)
 
     @property

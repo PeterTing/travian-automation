@@ -42,6 +42,34 @@ def _snap(measured: float) -> float | None:
     return measured if measured < 1 else None
 
 
+# Recent window used to estimate how many clearing waves a village sends per cycle.
+CLEAR_RATE_WINDOW_SECONDS = 4 * 3600
+
+
+def _time(value: Any) -> float:
+    try:
+        result = float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return result if math.isfinite(result) else 0.0
+
+
+def _budget_interval() -> float:
+    from travian.v2.rules import configured_send_interval
+    return configured_send_interval()
+
+
+def _covering_wave(
+    waves: list[tuple[float, float, dict[str, int]]], now: float, queued_at: float
+) -> tuple[float, float, dict[str, int]] | None:
+    for sent, ret, troops in sorted(waves, key=lambda w: w[0], reverse=True):
+        if queued_at > 0 and sent >= queued_at:
+            return sent, ret, troops
+        if not ret or now < sent + (ret - sent) / 2.0:
+            return sent, ret, troops
+    return None
+
+
 def apply_v1_budget_data(
     villages: dict[int, VillageState],
     slots: list[SlotRecord],
@@ -103,10 +131,13 @@ def apply_v1_budget_data(
 
         v.clearing_inflight = {}
         v.clearing_planned = {}
+        v.clearing_planned_limit = None
+        v.clearing_covered = {}
 
     inflight: dict[int, Counter] = defaultdict(Counter)
     history: dict[int, list[tuple[float, str, dict[str, int]]]] = defaultdict(list)
     seen_in_flight: set[tuple[int, str]] = set()
+    active_waves: dict[tuple[int, str], list[tuple[float, float, dict[str, int]]]] = defaultdict(list)
 
     records: list[dict[str, Any]] = list(clear_dispatches or [])
     ledger_keys: list[tuple[int, str, float]] = []
@@ -146,6 +177,7 @@ def apply_v1_budget_data(
         ret = float(r.get("return_at") or 0)
         history[vid].append((sent, xy, t))
         if ret > now or (not ret and now - sent <= HISTORY_SECONDS):
+            active_waves[(vid, xy)].append((sent, ret, t))
             inflight[vid].update(t)
             seen_in_flight.add((vid, xy))
             if not ret:
@@ -154,6 +186,7 @@ def apply_v1_budget_data(
                 )
 
     unknown_queue: list[str] = []
+    queue_order: dict[tuple[int, str], tuple[int, float]] = {}
     queue = rules.get("clear_queue") or {}
     items = queue.items() if isinstance(queue, dict) else []
     for key, q in items:
@@ -187,11 +220,48 @@ def apply_v1_budget_data(
             elif (vid, xy) in slot_by:
                 t = dict(slot_by[(vid, xy)].troops)
             v.budget_uncertainties.append(f"uncertain: planned clearing {xy} has no known size; estimated {t}")
+        # A queued row may still be recorded after its clearing wave was dispatched.
+        # v1 also reuses a wave that has not landed yet instead of sending another one.
+        covered = _covering_wave(active_waves.get((vid, xy), []), now, _time(q.get("queued_at")))
+        if covered is not None:
+            sent, ret, previous = covered
+            dispatched_for_entry = _time(q.get("queued_at")) > 0 and sent >= _time(q.get("queued_at"))
+            if dispatched_for_entry:
+                t = {}
+            else:
+                t = {u: n - int(previous.get(u, 0)) for u, n in t.items()
+                     if n > int(previous.get(u, 0))}
         if t:
             v.clearing_planned[xy] = t
+            queue_order[(vid, xy)] = (
+                0 if q.get("planned") is False else 1,
+                _time(q.get("queued_at")) or now,
+            )
 
+    interval = _budget_interval()
     for vid, v in villages.items():
         v.clearing_inflight = dict(inflight.get(vid, {}))
+        v.clearing_planned = dict(sorted(
+            v.clearing_planned.items(),
+            key=lambda item: queue_order.get((vid, item[0]), (1, now)),
+        ))
+        for (wave_vid, xy), waves in active_waves.items():
+            if wave_vid == vid:
+                covered = _covering_wave(waves, now, 0.0)
+                if covered is not None:
+                    v.clearing_covered[xy] = dict(covered[2])
+        # The queue is a backlog processed over many cycles, not one simultaneous dispatch.
+        # Reserve only the number of queued waves this village actually sends per cycle.
+        sent_times = [h[0] for h in history[vid] if h[0] <= now]
+        recent = [t0 for t0 in sent_times if t0 >= now - CLEAR_RATE_WINDOW_SECONDS]
+        window = CLEAR_RATE_WINDOW_SECONDS
+        if not recent:
+            recent = [t0 for t0 in sent_times if t0 >= now - HISTORY_SECONDS]
+            window = HISTORY_SECONDS
+            if recent:
+                window = max(CLEAR_RATE_WINDOW_SECONDS, now - min(recent))
+        rate = len(recent) / (window / interval)
+        v.clearing_planned_limit = max(1, int(math.ceil(rate)))
     if unknown_queue:
         for v in villages.values():
             v.budget_uncertainties.append(f"uncertain: {len(unknown_queue)} queued clearing waves have no known village")
@@ -201,6 +271,7 @@ def apply_v1_budget_data(
             "tournament_level": v.tournament_level,
             "clearing_inflight": dict(v.clearing_inflight),
             "clearing_planned_waves": len(v.clearing_planned),
+            "clearing_planned_reserved_waves": len(v.reserved_planned_clearing()),
             "clearing_reserve": v.clearing_reserve(),
             "uncertainties": list(v.budget_uncertainties),
         }
@@ -256,6 +327,7 @@ def load_v1_budget_data_ro(
             "tournament_level": v.tournament_level,
             "clearing_inflight": dict(v.clearing_inflight),
             "clearing_planned_waves": len(v.clearing_planned),
+            "clearing_planned_reserved_waves": len(v.reserved_planned_clearing()),
             "clearing_reserve": v.clearing_reserve(),
             "uncertainties": list(v.budget_uncertainties),
         }

@@ -833,7 +833,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--interval-s", type=float, default=660.0)
     ap.add_argument("--out-dir", default="data/v2")
     ap.add_argument("--send-interval-s", type=float, default=None,
-                    help="Send interval used for steady-state troop budget (default 570 s or TRAVIAN_V2_SEND_INTERVAL_SECONDS)")
+                    help="Send interval used for steady-state troop budget (default 613 s or TRAVIAN_V2_SEND_INTERVAL_SECONDS)")
     ap.add_argument("--mode", choices=("same_unit", "unit_aware", "baseline"), default="same_unit")
     ap.add_argument("--v1-data-dir", default=None, help="v1 data dir to read SQLite caches in strict mode=ro")
     ap.add_argument("--snapshot-json", default=None, help="Base snapshot JSON for Plan B zero-browser shadow")

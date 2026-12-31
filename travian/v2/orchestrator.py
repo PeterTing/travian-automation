@@ -101,20 +101,37 @@ class V2Orchestrator:
         planning_villages = dict(villages)
         reserved_vids = {t.village_id for t in self.clearing_queue} | {c[0] for c in self._dispatched_clearing}
         slots_xy = {(s.village_id, s.xy): s for s in slots}
+        self.clearing_queue.sort(
+            key=lambda t: -(t.efficiency + (now_wall - t.queued_at) / 600.0)
+        )
         for vid in reserved_vids:
             v = villages.get(vid)
             if v is None:
                 continue
             planned = dict(v.clearing_planned)
             inflight = dict(v.clearing_inflight)
+            # v2's own queue is dispatched by priority, so reserve those tasks first.
+            own: dict[str, dict[str, int]] = {}
             for t in self.clearing_queue:
                 if t.village_id == vid:
                     # v1 and v2 may queue the same oasis: reserve the larger troop count per unit.
                     prev = planned.get(t.xy, {})
-                    planned[t.xy] = {
-                        u: max(int(prev.get(u, 0)), int(t.troops.get(u, 0)))
-                        for u in set(prev) | set(t.troops)
-                    }
+                    covered = v.clearing_covered.get(t.xy)
+                    if covered is not None and t.xy not in planned:
+                        merged = {
+                            u: int(n) - int(covered.get(u, 0))
+                            for u, n in t.troops.items()
+                            if int(n) > int(covered.get(u, 0))
+                        }
+                        if not merged:
+                            continue
+                    else:
+                        merged = {
+                            u: max(int(prev.get(u, 0)), int(t.troops.get(u, 0)))
+                            for u in set(prev) | set(t.troops)
+                        }
+                    own[t.xy] = merged
+            planned = {**own, **{xy: t for xy, t in planned.items() if xy not in own}}
             for cvid, _cxy, ctroops, _ret in self._dispatched_clearing:
                 if cvid == vid:
                     for u, n in ctroops.items():
@@ -172,6 +189,12 @@ class V2Orchestrator:
                 vstate = villages.get(task.village_id)
                 if vstate is None:
                     continue
+                planning = planning_villages[task.village_id]
+                if planning.clearing_planned_limit is not None:
+                    # Do not dispatch more clearing than this cycle's plan reserved.
+                    if task.xy not in planning.reserved_planned_clearing():
+                        remaining.append(task)
+                        continue
                 res = self.gateway.send_clearing(
                     "ListOrganizer",
                     source_village=vstate,

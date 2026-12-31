@@ -469,6 +469,12 @@ class ListOrganizer:
                             )
             else:
                 r: PlannedRow = payload  # type: ignore[assignment]
+                # A closed oasis cannot open before verified clearing. Do not let it occupy
+                # budget that other rows could use; its clearing wave is reserved separately.
+                if not r.source_was_active and not r.clearing_verified:
+                    r.active = False
+                    r.needs_clearing = True
+                    continue
                 ns, nr = _row_needs(r)
                 if _can_afford(ns, nr, rem_steady, rem_round):
                     _deduct(ns, nr, rem_steady, rem_round)
