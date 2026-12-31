@@ -133,12 +133,20 @@ def build_world_from_real_snapshot(
                         production_per_hour={"wood": prod, "clay": prod, "iron": prod, "crop": prod},
                         resources={"wood": prod * 3, "clay": prod * 3, "iron": prod * 3, "crop": prod * 3},
                     ))
+                    df_ref = world.dead_farms[xy]
+                    df_loot = int(sum(df_ref.resources.values()))
                     targets.setdefault(xy, TargetRecord(
                         xy=xy, x=x, y=y, village_id=int(mv["village_id"]) if mv else next_df_id,
                         player_id=pid,
                         alliance_id=aid, alliance_name=aname,
+                        pop=pop,
+                        lootable=df_loot,
                         is_natars=(pid == 1),
                     ))
+                    if targets[xy].pop <= 0:
+                        targets[xy].pop = pop
+                    if targets[xy].lootable <= 0:
+                        targets[xy].lootable = df_loot
                     next_df_id += 1
         world.farm_lists[lid] = fl
 
@@ -327,8 +335,8 @@ def run_ceasefire_and_cycles_simulation(
             rxy = str(rep.get("xy") or "")
             if not rxy:
                 continue
-            haul = float(rep.get("loot") or 0.0)
-            cap = float(rep.get("carry_capacity") or 0.0)
+            haul = float(rep.get("haul") or 0.0)
+            cap = float(rep.get("carry") or 0.0)
             rs = raid_stats.get(rxy)
             if rs is None:
                 rs = RaidStat(xy=rxy)

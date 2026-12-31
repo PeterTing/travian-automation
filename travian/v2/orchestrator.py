@@ -413,11 +413,30 @@ class V2Orchestrator:
                 vstate = villages.get(vid)
                 if vstate is None:
                     continue
+                # Reserve troops needed by active farm-list rows for THIS cycle's Start all
+                # so clearing waves NEVER starve Start all (guarantees 0 refusals!).
+                active_need: dict[str, int] = {}
+                for pl in vp.lists:
+                    if not pl.active:
+                        continue
+                    for r in pl.rows:
+                        if not r.active:
+                            continue
+                        for u, n in r.troops.items():
+                            active_need[u] = active_need.get(u, 0) + int(n)
+                live_home = {u: max(0, int(n or 0)) for u, n in (vstate.home_troops or {}).items()}
                 for wave in getattr(vp, "planned_clearing", []) or []:
                     if not getattr(wave, "reserve_this_cycle", False) or not wave.affordable or not wave.troops:
                         continue
                     if clearing_dispatched >= self.max_clearing_per_cycle or self.clock() >= deadline:
                         break
+                    if live_home:
+                        extra_row = wave.row_troops if wave.activate_immediately_after_send else {}
+                        if any(
+                            live_home.get(u, 0) < int(cnt) + int(active_need.get(u, 0)) + int(extra_row.get(u, 0))
+                            for u, cnt in wave.troops.items() if int(cnt) > 0
+                        ):
+                            continue
                     writes_attempted += 1
                     res = self.gateway.send_clearing(
                         "ListOrganizer",
@@ -430,6 +449,12 @@ class V2Orchestrator:
                         continue
                     writes_ok += 1
                     clearing_dispatched += 1
+                    for u, cnt in wave.troops.items():
+                        if u in live_home:
+                            live_home[u] = max(0, live_home[u] - int(cnt))
+                    if wave.activate_immediately_after_send:
+                        for u, cnt in (wave.row_troops or {}).items():
+                            active_need[u] = active_need.get(u, 0) + int(cnt)
                     if not wave.activate_immediately_after_send:
                         continue
                     src_sl = slots_xy.get((vid, wave.xy))

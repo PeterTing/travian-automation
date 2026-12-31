@@ -291,7 +291,7 @@ class ListOrganizer:
                     "brick_iron" if is_brick_iron_oasis(otype, sl.list_name) else "other"
                 )
             else:
-                exp_res = estimate_dead_farm_cycle_loot(sl, tgt, rstat)
+                exp_res = estimate_dead_farm_cycle_loot(sl, tgt, rstat, tribe=vstate.tribe)
                 oasis_kind = None
 
             eff_res, eff = compute_row_efficiency(

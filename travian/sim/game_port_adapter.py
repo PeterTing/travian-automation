@@ -58,6 +58,12 @@ class SimGamePage:
         return out
 
     def fetch_live_villages(self) -> dict[int, VillageState]:
+        inflight_clear: dict[int, dict[str, int]] = {}
+        for mv in self.world.movements:
+            if mv.kind == "clearing" and not mv.returned:
+                c = inflight_clear.setdefault(mv.source_vid, {})
+                for u, n in mv.troops.items():
+                    c[u] = c.get(u, 0) + int(n)
         out: dict[int, VillageState] = {}
         for vid, v in self.world.villages.items():
             out[vid] = VillageState(
@@ -68,6 +74,7 @@ class SimGamePage:
                 y=v.y,
                 home_troops=dict(v.home_troops),
                 total_troops=dict(v.total_troops),
+                clearing_inflight=dict(inflight_clear.get(vid, {})),
                 tournament_level=v.tournament_level,
                 artifact_factor=v.artifact_factor,
             )

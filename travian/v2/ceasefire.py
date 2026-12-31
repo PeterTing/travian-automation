@@ -94,6 +94,10 @@ def run_ceasefire_recovery(
     for vid, v in villages.items():
         base_home = dict(v.home_troops) if v.home_troops else dict(v.total_troops)
         remaining_home[vid] = {u: int(n) for u, n in base_home.items() if int(n) > 0}
+    # Reserve troops needed by active non-oasis rows for the first Start all
+    for sl in slots:
+        if sl.active and sl.village_id not in DISABLED_VILLAGES and not classify_slot_is_oasis(sl, oasis_meta):
+            _subtract_troops(remaining_home.get(sl.village_id, {}), sl.troops)
 
     # Sort active oasis rows by nearest distance first (fastest clearing & highest efficiency).
     active_oases: list[SlotRecord] = []
@@ -134,12 +138,15 @@ def run_ceasefire_recovery(
             observed_here=meta.animals if meta is not None else None,
         )
         home = remaining_home.get(sl.village_id, {})
+        combined_need = dict(plan.troops)
+        for u, n in sl.troops.items():
+            combined_need[u] = combined_need.get(u, 0) + int(n)
         can_send_now = (
             plan.affordable
             and bool(plan.troops)
             and plan.clearing_arrives_before_raid
             and result.clearing_dispatched < max_clearing_waves
-            and _can_afford(home, plan.troops)
+            and _can_afford(home, combined_need)
         )
 
         if can_send_now and not is_canonical_oasis(sl.troops, v.village_id, v.name, v.tribe):
@@ -155,7 +162,7 @@ def run_ceasefire_recovery(
             if res.ok:
                 result.clearing_dispatched += 1
                 result.oases_kept_active_cleared += 1
-                _subtract_troops(home, plan.troops)
+                _subtract_troops(home, combined_need)
                 rt_s = round_trip_hours(
                     sl.distance,
                     v.tribe,

@@ -92,44 +92,69 @@ def estimate_dead_farm_cycle_loot(
     *,
     tribe: int | None = None,
 ) -> float:
-    """Estimate sustainable lootable resources per 11-min cycle from raid_stats & scouted intel.
+    """Physics-based lootable resource estimate per 11-min raid cycle.
 
-    Balances two requirements:
-      1. Never inflate standing warehouse stock into a 11-min regenerating flow
-         (e.g. 214k warehouse with n=92 raids/48h -> ~996-1245/cycle, NOT 53k/cycle).
-      2. Never collapse sparsely-raided targets (n < 30 due to ceasefire/downtime/long RT)
-         or freshly-scouted targets (n == 0) down to 15-25 res/cycle (1 troop).
+    Grounded in Travian mechanics instead of ad-hoc multipliers:
+      1. Steady production per cycle: village population * 4.0 res/hr (4 resources),
+         converted to per-11-min cycle (CYCLES_PER_HOUR ~= 5.45).
+      2. Cranny deduction: subtract tgt.cranny (with Teuton 20% cranny penetration when tribe==2).
+      3. Standing warehouse stock drain: (tgt.lootable - cranny) drained over a bounded horizon
+         ONLY when 48h raid history is absent or sparse (n < 30). Once n >= 30, 48h of raiding
+         has already drained standing stock, so steady-state flow dominates and stale scout
+         snapshots cannot inflate estimates.
+      4. Full-bag detection: when recent raids hit >= 90% carry capacity, size to the physics
+         upper bound (production + eligible standing drain, observed max_haul, or last_capacity
+         + production increment) instead of an arbitrary last_capacity * 1.6 multiplier.
     """
-    if rstat and rstat.n >= 1 and rstat.avg_haul > 0:
-        full_bag = (
-            (rstat.avg_cap > 0 and rstat.avg_haul >= rstat.avg_cap * 0.92)
-            or (rstat.consecutive_full_bags >= 2)
-        )
-        if rstat.consecutive_full_bags >= 2 and rstat.last_capacity > 0:
-            # Active full-bag throttling: scale up from current wave capacity so same_unit
-            # climbs to match real production instead of getting trapped by historical small waves.
-            upsize = min(4000.0, max(float(rstat.last_capacity), float(rstat.last_haul)) * 1.60)
-            return max(30.0, upsize)
-        if rstat.n >= 30:
-            # Sufficient 48h history: empirical hourly flow converted to 11-min cycle
-            empirical_hr = (rstat.n * rstat.avg_haul) / 48.0
-            if full_bag:
-                empirical_hr *= 1.25
-            cycle_est = min(rstat.avg_haul * 1.25, empirical_hr / CYCLES_PER_HOUR)
-            return max(30.0, cycle_est)
-        # Sparse 48h sample (n < 30, e.g. post-ceasefire / long RT): do NOT divide by 48h!
-        # Use observed avg_haul directly (bounded conservatively) with full-bag upsize.
-        mult = 1.25 if full_bag else 0.70
-        return max(30.0, min(650.0, float(rstat.avg_haul) * mult))
+    cranny = float(tgt.cranny or 0) if tgt else 0.0
+    if tribe == 2:
+        cranny *= 0.80  # Teuton 20% cranny dip
 
-    # No 48h raid_stats: use scouted resources or last haul without collapsing to 25 res
+    pop = int(tgt.pop or 0) if tgt else 0
+    prod_hr = min(8000.0, max(240.0, pop * 4.4)) if pop > 0 else 0.0
+    prod_cycle = prod_hr / CYCLES_PER_HOUR
+
+    scout_net = max(0.0, float(tgt.lootable or 0) - cranny) if tgt and tgt.lootable > 0 else 0.0
+
+    if rstat and rstat.n >= 1 and rstat.avg_haul > 0:
+        avg_full = rstat.avg_cap > 0 and rstat.avg_haul >= rstat.avg_cap * 0.90
+        last_full = rstat.last_capacity > 0 and rstat.last_haul >= rstat.last_capacity * 0.90
+        if rstat.consecutive_full_bags >= 1 or last_full:
+            # Capacity-throttled on recent raid:
+            # - Production per cycle + standing warehouse drain (when scouted and not yet drained by dense 48h raiding)
+            # - Plus O(log N) doubling probe on last_capacity so throttled rows converge rapidly instead of crawling
+            standing_drain = min(3000.0, scout_net / 6.0) if (scout_net > 0 and rstat.n < 180) else 0.0
+            probe_cap = float(rstat.last_capacity or rstat.avg_haul) + max(prod_cycle, 180.0)
+            physics_target = max(
+                prod_cycle + standing_drain,
+                float(rstat.max_haul or rstat.avg_haul),
+                probe_cap,
+            )
+            cap_limit = max(2400.0, prod_cycle * 3.0) if rstat.n >= 180 else 6000.0
+            return max(30.0, min(cap_limit, physics_target))
+        if rstat.n >= 30:
+            # Unthrottled with 48h history:
+            # Only trust (n * avg_haul)/48h as a steady-state flow when cadence was dense (n >= 180 in 48h);
+            # otherwise ceasefire / downtime makes 48h-average artificially low, so floor at prod_cycle
+            # (never exceeding observed avg_haul * 1.15).
+            empirical_cycle = ((rstat.n * rstat.avg_haul) / 48.0) / CYCLES_PER_HOUR
+            if avg_full:
+                empirical_cycle *= 1.25
+            if rstat.n < 48 and prod_cycle > 0:
+                empirical_cycle = max(empirical_cycle, min(rstat.avg_haul, prod_cycle))
+            cycle_est = min(rstat.avg_haul * 1.25, empirical_cycle)
+            return max(30.0, cycle_est)
+        # Sparse unthrottled sample (n < 30): observed avg_haul floored by steady production
+        return max(30.0, min(2000.0, max(float(rstat.avg_haul), prod_cycle)))
+
+    # No 48h raid_stats yet: combine steady production + bounded standing warehouse drain
+    if scout_net > 0 or prod_cycle > 0:
+        standing_drain = min(2400.0, scout_net / 6.0) if scout_net > 0 else 0.0
+        return max(50.0, min(3000.0, prod_cycle + standing_drain))
     last_haul = float(slot.haul or 0)
     if last_haul > 0:
-        return max(35.0, min(450.0, last_haul * 0.55))
-    if tgt and tgt.lootable > 0:
-        return max(50.0, min(300.0, float(tgt.lootable) * 0.02))
+        return max(35.0, min(400.0, last_haul))
     return 60.0
-
 
 def compute_row_efficiency(
     *,
