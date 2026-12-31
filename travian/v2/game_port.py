@@ -468,10 +468,32 @@ class GamePort:
     def read_start_all_verification(self, per_list: dict[str, dict[str, int]]) -> dict[str, Any]:
         """Independent readback confirming Start all dispatched active rows (zero silent no-op)."""
         t0 = time.monotonic()
-        total_sent = sum(int((v or {}).get("sent", 0)) for v in (per_list or {}).values())
-        total_refused = sum(int((v or {}).get("refused", 0)) for v in (per_list or {}).values())
+        # v1 click_start_all_farm_lists_ui reports raids_sent/targets_total/errors_count per list;
+        # FakeGamePage reports sent/refused. Reading only "sent" made every real press look like
+        # zero sent (15:06 CST 12-31 payload shape), and a per-list 0/60 oasis list was invisible.
+        total_sent = 0
+        total_refused = 0
+        unsent_lists: dict[str, dict[str, int]] = {}
+        for lid, v in (per_list or {}).items():
+            v = v or {}
+            sent = int(v.get("raids_sent", v.get("sent", 0)) or 0)
+            if "targets_total" in v:
+                total = int(v.get("targets_total") or 0)
+                refused = max(0, total - sent)
+            else:
+                refused = int(v.get("refused", 0) or 0)
+                total = sent + refused
+            total_sent += sent
+            total_refused += refused
+            if total > sent:
+                unsent_lists[str(lid)] = {"sent": sent, "total": total}
         verified = total_sent > 0 or len(per_list) == 0
-        rb = {"verified": verified, "total_sent": total_sent, "total_refused": total_refused}
+        rb = {
+            "verified": verified,
+            "total_sent": total_sent,
+            "total_refused": total_refused,
+            "unsent_lists": unsent_lists,
+        }
         dur_ms = (time.monotonic() - t0) * 1000.0
         self.action_logger.log(
             phase="outcome", role="GamePort", action="read_start_all_verification",

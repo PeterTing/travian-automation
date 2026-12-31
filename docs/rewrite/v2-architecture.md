@@ -128,6 +128,37 @@
 
 ---
 
+### 5.3 15:05 Patrol 根因與 v2 驗收案例（2026-12-31，只讀調查；v1 不動）
+
+證據來源：GCP `/tmp/travian-bot.log`（14:31–15:16 CST）、`data/troop_ledger.sqlite3`（唯讀）、`/tmp/patrol_farmlists_1505.json`（15:06 GraphQL 傾印）。
+
+**根因 1：15:06 Start all 時綠洲列仍啟用卻沒派出（09-3C #2210 0/60、#763 24/52）**
+- 已確認：兵力超額。09-3C 一輪 Start all 的啟用列合計要 t4 439／t5 273／t6 158，但當下在家只有 t4 146、t5 496（14:44 快照），15:11 讀到 t4 95、t5 282。
+- 已確認：重疊輪次的穩態需求遠超總兵力。t4 總數 8,782，按「每列兵數 × 來回時間 ÷ 週期」估算，t4 需要 10.8k–12.6k（TS 3.0 倍、神器 2.0 倍、週期 570–660 秒）。其中 auto-tier-low #2287 只有 5 列，卻吃掉 6.3k–7.3k。v1 ledger 自己的數字也超額：oasis_need 3,483 + non_oasis_need 4,746 + 清兵在途 1,966 = 10,195 > 8,782。
+- 已確認：14:10:59 是 v1 最後一次跑 `farm manager plan`。當時在家 t4=931，所以把 #2287 打開；之後到 15:16，farm_list 任務每段大約 2 分鐘就被搶占（暫停點：oasis_cache batch、farm_disposition._add_row/_delete、deactivate_slot），一次也沒跑到整單規劃。
+- 已確認：coverage 收斂是一列一列寫入 UI，每段只能關約 5–8 列（15:11:38 關 5 列、15:16:15 關 8 列），追不上每 9.5 分鐘一次的 Start all。
+- 已確認：清兵波在兩次 Start all 之間從同一批在家兵力派出（15:04 約 110 t4、15:13 約 600 t4），沒有預留給綠洲列。
+- 日誌缺口：`send start_all refused rows` 最多只取樣 12 列，而且 `home={}` 全是空的，所以 #2210 根本沒出現在拒絕清單裡。
+
+**根因 2：兵力不足時沒有整張關掉效率最低的羊單**
+- 已確認：唯一做整單決策的 `plan_unified_village_budget` 在 14:10:59 之後被搶占餓死，所以效率最低的 #2287 auto-tier-low 一直開著。
+- 已確認：08 村 #708 `-64|85` 需要 t1=396；t1 移動速度 6，穩態需求 55k–110k，遠超擁有量，幾乎每輪都派不出去。v1 想把它改成 t4（08 有 t4 8,544），但換兵種寫入 100% 失敗（見根因 3），所以這列一直卡在啟用但派不出去。
+
+**根因 3：寫入讀回不符**
+- 已確認：換兵種的 edit（`manager_unit_convert`）在最近 3,000 筆寫入裡有 52 筆 readback_mismatch、7 筆 rejected、0 筆 verified；同兵種調數量（upsize、trim、repair）都正常 verified。快速 JS 路徑在沒驗證 DOM 的情況下回報 `(True,'')`，後備的 Playwright retry 一律 TimeoutError，遊戲裡的兵數沒變。為什麼遊戲不接受換兵種，還無法確認，需要瀏覽器實測 Edit dialog。
+- 已確認：`restore_add`（v1 `farm_disposition._add_row`）只填目標兵種，其他兵種欄位保留 dialog 預填值，所以讀回多出 `t4:1, t5:1`，例如 #708 `-151|151` 要求 `{t1:2}`、實際是 `{t1:2,t4:1,t5:1}`。預填值從哪來還不確定。
+
+**v2 是否能防住（逐條對照程式碼）**
+| 案例 | v2 現況 | 結論 |
+|---|---|---|
+| 一輪兵力超過在家兵力 | `_organize_village` 的 `rem_round = dict(total)`，`home` 讀了但沒用 | 防不住（屬於 §8 分配規格，待 Peter 審閱） |
+| 重疊輪次穩態需求 | 每列用 `troops × ceil(RT/660)` 扣總兵力 | 方向對，但 RT 沒乘神器倍率、TS 固定 2.2，週期 660 秒也和實際約 570 秒不符；也沒扣在途清兵 |
+| 整單關掉效率最低的羊單 | 規劃會產生 deactivate／activate diff，但 orchestrator 非 shadow 模式只套用 `edit_troops` | 規劃上能做到，正式上線前必須接上執行（並且要整單、要讀回） |
+| 規劃被其他任務餓死 | Sender 走獨立 lane；ListOrganizer 一輪有預算上限 | 尚未在真實瀏覽器搶占下驗證 |
+| Start all 某張單 0/60 | 修好前 `read_start_all_verification` 只讀 `sent`，但 v1 payload 是 `raids_sent/targets_total`，所以每次真實按下都被判成 0 sent | **已修**：讀兩種格式，並回報 `unsent_lists`（測試 `tests/test_v2_t88_1505_patrol.py`）；patrol 還要把 `unsent_lists` 裡的綠洲單當成錯誤 |
+| 換兵種讀回不符 | `edit_slot_troops` 直接包 v1 `edit_slot_troops_ui` → v1 troop_gateway（含 recreate 刪掉再重加） | 能偵測但防不住；而且會帶入 v1 的決策邏輯，違反只做薄包裝的原則 |
+| 新增列多出預填兵種 | `add_slot` 還是 `NotImplementedError` | 接上時必須把所有非目標兵種欄位設成 0，並讀回整個兵種 map |
+
 ## 6. 四階段測試與上線切換計畫（Peter 12:08 授權定案）
 
 1. **Stage 1 — 離線實路徑測試（已完成 Step 1）**：以真實線上快照執行實際模組程式碼，`exit code == 0`。
