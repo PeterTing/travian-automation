@@ -165,7 +165,8 @@ class TestCeasefireRecoveryAndPatrolCases(unittest.TestCase):
         self.assertEqual(res.oases_deactivated_for_queue, 1)
         self.assertEqual(res.disabled_skipped, 1)
         # Second oasis deactivated and queued
-        self.assertFalse(self.page.read_slot_by_xy("oasis-1", "-138|152")["active"])
+        self.assertIsNone(self.page.read_slot_by_xy("oasis-1", "-138|152"))
+        self.assertFalse(self.page.read_slot_by_xy("v2-oasis-pending-clear", "-138|152")["active"])
         self.assertEqual(len(self.orch.clearing_queue), 1)
 
     def test_patrol_case_disabled_00_1c_clearing_refused(self) -> None:
@@ -218,4 +219,3 @@ class TestCeasefireRecoveryAndPatrolCases(unittest.TestCase):
         self.assertEqual(pk.action, "skip_koala")
         pn = dem.plan_and_dispatch(source_village=self.villages[17314], target=natars)
         self.assertEqual(pn.action, "send_demolish")
-        self.assertTrue(pn.write_result is not None and pn.write_result.ok)

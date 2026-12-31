@@ -89,35 +89,46 @@ def estimate_dead_farm_cycle_loot(
     slot: SlotRecord,
     tgt: TargetRecord | None,
     rstat: RaidStat | None,
+    *,
+    tribe: int | None = None,
 ) -> float:
-    """Conservative sustainable loot per 11-min cycle.
+    """Estimate sustainable lootable resources per 11-min cycle from raid_stats & scouted intel.
 
-    Fixes the v1 sandbox overestimation bugs:
-      1. NEVER treat standing warehouse stock (tgt.lootable * 0.25) as an 11-min regenerating flow.
-      2. When 48h raid_stats exist (n >= 1), use empirical hourly flow = (n * avg_haul) / 48h,
-         converted to per-11-min cycle. Only apply a bounded <=1.25x upside if 48h avg_haul
-         consistently hit >=92% of avg_cap (persistent full-bag throttling, not one stale spike).
-      3. When no 48h raid_stats exist (n == 0), use a conservative prior from last_haul capped
-         at 600 * 0.35 per 11-min cycle (or 40 baseline), avoiding 5.45x extrapolation of one-off hauls.
+    Balances two requirements:
+      1. Never inflate standing warehouse stock into a 11-min regenerating flow
+         (e.g. 214k warehouse with n=92 raids/48h -> ~996-1245/cycle, NOT 53k/cycle).
+      2. Never collapse sparsely-raided targets (n < 30 due to ceasefire/downtime/long RT)
+         or freshly-scouted targets (n == 0) down to 15-25 res/cycle (1 troop).
     """
     if rstat and rstat.n >= 1 and rstat.avg_haul > 0:
-        empirical_hr = (rstat.n * rstat.avg_haul) / 48.0
-        # If consistently full-bag over >=5 raids in 48h, allow conservative 1.25x upside
-        if rstat.n >= 5 and rstat.avg_cap > 0 and rstat.avg_haul >= rstat.avg_cap * 0.92:
-            empirical_hr *= 1.25
-        # Never exceed a single raid's avg_haul per cycle even if n > 260
-        cycle_est = min(rstat.avg_haul * 1.25, empirical_hr / CYCLES_PER_HOUR)
-        return max(15.0, cycle_est)
+        full_bag = (
+            (rstat.avg_cap > 0 and rstat.avg_haul >= rstat.avg_cap * 0.92)
+            or (rstat.consecutive_full_bags >= 2)
+        )
+        if rstat.consecutive_full_bags >= 2 and rstat.last_capacity > 0:
+            # Active full-bag throttling: scale up from current wave capacity so same_unit
+            # climbs to match real production instead of getting trapped by historical small waves.
+            upsize = min(4000.0, max(float(rstat.last_capacity), float(rstat.last_haul)) * 1.60)
+            return max(30.0, upsize)
+        if rstat.n >= 30:
+            # Sufficient 48h history: empirical hourly flow converted to 11-min cycle
+            empirical_hr = (rstat.n * rstat.avg_haul) / 48.0
+            if full_bag:
+                empirical_hr *= 1.25
+            cycle_est = min(rstat.avg_haul * 1.25, empirical_hr / CYCLES_PER_HOUR)
+            return max(30.0, cycle_est)
+        # Sparse 48h sample (n < 30, e.g. post-ceasefire / long RT): do NOT divide by 48h!
+        # Use observed avg_haul directly (bounded conservatively) with full-bag upsize.
+        mult = 1.25 if full_bag else 0.70
+        return max(30.0, min(650.0, float(rstat.avg_haul) * mult))
 
-    # No 48h raid history: conservative prior
+    # No 48h raid_stats: use scouted resources or last haul without collapsing to 25 res
     last_haul = float(slot.haul or 0)
     if last_haul > 0:
-        # Assume last_haul accumulated over ~3 cycles (~33 min) and cap single-sample optimism
-        return max(15.0, min(last_haul, 600.0) * 0.35)
+        return max(35.0, min(450.0, last_haul * 0.55))
     if tgt and tgt.lootable > 0:
-        # Unraided scouted stock: conservative 1% per 11-min cycle capped at 180 until 24h observation runs
-        return max(15.0, min(180.0, float(tgt.lootable) * 0.01))
-    return 25.0
+        return max(50.0, min(300.0, float(tgt.lootable) * 0.02))
+    return 60.0
 
 
 def compute_row_efficiency(

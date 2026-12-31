@@ -99,23 +99,34 @@ def size_worst_case_clearing(
     capacity_by_type: dict[str, int],
     observed_here: dict[str, int] | None = None,
 ) -> PlannedClearing:
+    # Exact per-animal timers from 'Oasis farming from a nerd' (seconds)
+    EXACT_TIMERS_S = {
+        "rat": 300, "spider": 360, "snake": 420, "bat": 480, "boar": 540,
+        "wolf": 600, "bear": 660, "croc": 720, "tiger": 780, "elephant": 840,
+    }
     otype = str(oasis_type or "").strip().lower()
-    animal, interval_s = strongest_spawn_for_oasis(otype)
+    animal, fallback_interval_s = strongest_spawn_for_oasis(otype)
+    interval_s = float(EXACT_TIMERS_S.get(animal, fallback_interval_s))
     here = 0
+    assumed: dict[str, int] = {}
     for name, n in (observed_here or {}).items():
-        if str(name).lower() == animal:
-            here = max(here, int(n or 0))
+        sp = str(name).lower()
+        cnt = int(n or 0)
+        if cnt > 0:
+            assumed[sp] = max(assumed.get(sp, 0), cnt)
+            if sp == animal:
+                here = max(here, cnt)
     standing = max(int(capacity_by_type.get(otype, 0)), here)
     unit = CLEAR_UNIT.get(int(village.tribe or 0))
     clear_troops_probe = {unit: 1} if unit else {"t4": 1}
     one_way_h = _one_way_hours(village, distance, clear_troops_probe)
     travel_s = one_way_h * 3600.0
-    spawn = math.ceil(travel_s / float(interval_s)) if travel_s > 0 else 0
+    spawn = math.ceil(travel_s / interval_s) if travel_s > 0 else 0
     assumed_n = standing + spawn
     if assumed_n <= 0:
         assumed_n = 1
         spawn = max(spawn, 1)
-    assumed = {animal: assumed_n}
+    assumed[animal] = max(assumed.get(animal, 0), assumed_n)
     farm = {u: int(n) for u, n in row_troops.items() if int(n or 0) > 0}
     if not unit:
         return PlannedClearing(

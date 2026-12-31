@@ -18,6 +18,7 @@ from travian.v2.list_organizer import ListOrganizer
 from travian.v2.models import OasisMeta, OrganizePlan, RaidStat, SlotRecord, TargetRecord, VillageState
 from travian.v2.observation import ObservationTracker
 from travian.v2.rules import classify_slot_is_oasis, round_trip_hours
+from travian.v2.rules import is_canonical_oasis
 from travian.v2.write_gateway import WriteGateway
 
 
@@ -190,6 +191,7 @@ class V2Orchestrator:
 
         failed_moves_by_vid: dict[int, set[str]] = {vid: set() for vid in plan.villages}
         moved_to_list: dict[tuple[int, str], str] = {}
+        already_activated: set[tuple[int, str]] = set()
         planned_row_active: dict[tuple[int, str], bool] = {}
         for vid, vp in plan.villages.items():
             for pl in vp.lists:
@@ -207,6 +209,19 @@ class V2Orchestrator:
             if d.op == "move_slot":
                 if not src_list or src_list == d.target_list:
                     return
+                dst_is_open = bool(planned_row_active.get((vid, d.xy), False))
+                is_oasis_row = (d.xy in oasis_meta) or (
+                    source_slot is not None and classify_slot_is_oasis(source_slot, oasis_meta)
+                )
+                # Never move a row waiting for clearing into an OPEN list (zero mixed lists!)
+                if dst_is_open and any(t.village_id == vid and t.xy == d.xy for t in self.clearing_queue):
+                    failed_moves.add(d.xy)
+                    return
+                # Never move a non-canonical oasis row into an OPEN list before cutover normalizes it!
+                if dst_is_open and is_oasis_row and source_slot is not None:
+                    if not is_canonical_oasis(source_slot.troops, vstate.village_id, vstate.name, vstate.tribe):
+                        failed_moves.add(d.xy)
+                        return
                 if hasattr(self.gateway, "ensure_list"):
                     ens = self.gateway.ensure_list(
                         "ListOrganizer",
@@ -234,6 +249,35 @@ class V2Orchestrator:
                 if res.ok:
                     writes_ok += 1
                     moved_to_list[(vid, d.xy)] = d.target_list
+                    # Atomically activate inside OPEN list so open lists NEVER hold an inactive row!
+                    if dst_is_open:
+                        writes_attempted += 1
+                        act = self.gateway.set_slot_active(
+                            "ListOrganizer",
+                            list_name=d.target_list,
+                            xy=d.xy,
+                            active=True,
+                            village=vstate,
+                            target=tgt,
+                            reason="atomic_activate_in_open_list",
+                        )
+                        if act.ok:
+                            writes_ok += 1
+                            already_activated.add((vid, d.xy))
+                        else:
+                            writes_failed += 1
+                            self.gateway.atomic_move_slot(
+                                "ListOrganizer",
+                                src_list=d.target_list,
+                                dst_list=src_list,
+                                xy=d.xy,
+                                village=vstate,
+                                target=tgt,
+                                require_inactive=True,
+                                reason="rollback_failed_open_activate",
+                            )
+                            moved_to_list.pop((vid, d.xy), None)
+                            failed_moves.add(d.xy)
                 else:
                     writes_failed += 1
                     failed_moves.add(d.xy)
@@ -288,10 +332,16 @@ class V2Orchestrator:
                 else:
                     writes_failed += 1
             elif d.op == "activate":
-                if d.xy in failed_moves:
+                if d.xy in failed_moves or (vid, d.xy) in already_activated:
                     return
                 if any(t.village_id == vid and t.xy == d.xy for t in self.clearing_queue):
                     return
+                is_oasis_row = (d.xy in oasis_meta) or (
+                    source_slot is not None and classify_slot_is_oasis(source_slot, oasis_meta)
+                )
+                if is_oasis_row and source_slot is not None:
+                    if not is_canonical_oasis(source_slot.troops, vstate.village_id, vstate.name, vstate.tribe):
+                        return
                 writes_attempted += 1
                 res = self.gateway.set_slot_active(
                     "ListOrganizer",
@@ -391,8 +441,13 @@ class V2Orchestrator:
                                 break
                     if not list_name:
                         continue
-                    if "-closed-" in list_name:
-                        open_list = list_name.replace("-closed-", "-")
+                    if src_sl is not None and not is_canonical_oasis(src_sl.troops, vstate.village_id, vstate.name, vstate.tribe):
+                        # Keep non-canonical oasis in closed list until ledgered cutover normalizes it
+                        continue
+                    orig_closed_list = list_name
+                    moved_to_open = False
+                    if "-closed-" in list_name or "pending-clear" in list_name:
+                        open_list = list_name.replace("-closed-", "-") if "-closed-" in list_name else "v2-oasis-other-1"
                         self.gateway.ensure_list("ListOrganizer", village=vstate, list_name=open_list, only_losses=True, reason="open_oasis_after_clearing")
                         mv = self.gateway.atomic_move_slot(
                             "ListOrganizer",
@@ -407,6 +462,7 @@ class V2Orchestrator:
                         if mv.ok:
                             list_name = open_list
                             moved_to_list[(vid, wave.xy)] = open_list
+                            moved_to_open = True
                         else:
                             continue
                     writes_attempted += 1
@@ -421,8 +477,21 @@ class V2Orchestrator:
                     )
                     if act.ok:
                         writes_ok += 1
+                        already_activated.add((vid, wave.xy))
                     else:
                         writes_failed += 1
+                        if moved_to_open:
+                            self.gateway.atomic_move_slot(
+                                "ListOrganizer",
+                                src_list=list_name,
+                                dst_list=orig_closed_list,
+                                xy=wave.xy,
+                                village=vstate,
+                                target=targets.get(wave.xy),
+                                require_inactive=True,
+                                reason="rollback_oasis_activate_after_clearing",
+                            )
+                            moved_to_list[(vid, wave.xy)] = orig_closed_list
 
         # Pass 3: Remaining open-row reorganization / edit_troops / activate within remaining budget.
         if not self.shadow_mode and self.gateway is not None and not budget_exceeded:

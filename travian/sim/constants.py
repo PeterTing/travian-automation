@@ -178,23 +178,46 @@ OASIS_BONUSES: dict[str, dict[str, float]] = {
     "crop50":    {"crop": 0.50},
 }
 
-# Oasis animal pools by type (Verified: oasis_combat.py:80 / Travian Answers)
-OASIS_ANIMAL_POOLS: dict[str, tuple[str, ...]] = {
-    "wood":      ("rat", "boar", "wolf", "bear"),
-    "wood_crop": ("rat", "boar", "wolf", "bear"),
-    "clay":      ("rat", "spider", "boar", "wolf"),
-    "clay_crop": ("rat", "spider", "boar", "wolf", "bear"),
-    "iron":      ("rat", "spider", "bat", "boar", "wolf"),
-    "iron_crop": ("rat", "spider", "bat", "boar", "wolf", "bear"),
-    "crop":      ("rat", "spider", "snake", "croc", "tiger", "elephant"),
-    "crop50":    ("rat", "spider", "snake", "croc", "tiger", "elephant"),
+# Exact sequential oasis animal respawn rules ("Oasis farming from a nerd", verified against VM oasis_cache.sqlite3)
+ANIMAL_SPAWN_ORDER: tuple[str, ...] = (
+    "rat", "spider", "snake", "bat", "boar", "wolf", "bear", "croc", "tiger", "elephant",
+)
+
+# Exact per-animal respawn timers in seconds (precise to the second)
+ANIMAL_SPAWN_TIMERS_S: dict[str, int] = {
+    "rat": 300,       # 5:00
+    "spider": 360,    # 6:00
+    "snake": 420,     # 7:00
+    "bat": 480,       # 8:00
+    "boar": 540,      # 9:00
+    "wolf": 600,      # 10:00
+    "bear": 660,      # 11:00
+    "croc": 720,      # 12:00
+    "tiger": 780,     # 13:00
+    "elephant": 840,  # 14:00
 }
 
-# UNCERTAIN ("不確定"): Travian Legends does not publish exact server-side T4.6
-# animal respawn rates or exact per-species spawn caps. Values below are configurable
-# simulation defaults calibrated against VM oasis_cache.sqlite3 snapshots.
-OASIS_RESPAWN_PER_HOUR_UNCERTAIN = 1.6  # 不確定: average animals respawned/hr on x1
-OASIS_MAX_ANIMALS_UNCERTAIN = 25        # 不確定: soft cap per unoccupied oasis
+# Normal species by oasis type (cross-checked on 111 non-empty VM oases: 92.5% normal, 7.5% anomaly)
+OASIS_ANIMAL_POOLS: dict[str, tuple[str, ...]] = {
+    "iron":      ("rat", "spider", "bat"),
+    "iron_crop": ("rat", "spider", "bat"),
+    "clay":      ("rat", "spider", "boar"),
+    "clay_crop": ("rat", "spider", "boar"),
+    "wood":      ("boar", "wolf", "bear"),
+    "wood_crop": ("boar", "wolf", "bear"),
+    "crop":      ANIMAL_SPAWN_ORDER,
+    "crop50":    ANIMAL_SPAWN_ORDER,
+}
+
+# Empirical anomaly spawn probability on non-crop oases (6/80 non-empty VM oases = 7.5%)
+OASIS_ANOMALY_PROB = 0.075
+OASIS_ANOMALY_SPECIES: tuple[str, ...] = ("snake", "bat", "bear", "croc", "tiger", "elephant")
+OASIS_COOLDOWN_RANGE_S: tuple[float, float] = (3.0 * 3600.0, 36.0 * 3600.0)
+OASIS_RAID_TRIGGER_PROB = 0.45
+
+# Kept as legacy alias only for backward compatibility with older imports
+OASIS_RESPAWN_PER_HOUR_UNCERTAIN = 1.6
+OASIS_MAX_ANIMALS_UNCERTAIN = 25
 
 # Warehouse capacity by level 0..20 (Verified: Travian Legends official table)
 WAREHOUSE_CAPACITY: tuple[int, ...] = (
@@ -210,8 +233,7 @@ TEUTON_RAID_CRANNY_DIP = 0.20  # Verified: T4.6 Teuton raids bypass 20% of crann
 GAUL_CRANNY_MULTIPLIER = 1.50  # Verified: T4.6 Gaul cranny holds 1.5x
 
 UNCERTAIN_ITEMS: tuple[str, ...] = (
-    "綠洲動物精確重生速率與各物種上限（官方未公開 T4.6 伺服器端公式，採可調參數並以 VM oasis_cache.sqlite3 校準）",
-    "斯巴達 t1/t2/t3/t7/t8 與埃及 t7/t8 之防禦值（目前我方主力搶劫僅用 21-2C t4/t6 與 00-1C 停用，對主流程影響為零）",
+    "綠洲冷卻時間精確機率分佈與觸發重生機率（順序與每隻秒數已依實測表鎖定，冷卻長度從數小時到數天不等）",
     "斯巴達城牆每級加成（近似 1.02/級，待官方實測確認）",
     "死羊村莊個別產量與山洞等級（依真實 raid_history 與 scout_reports 統計分佈生成）",
     "競爭者實際派兵頻率（由 map.sql 鄰近玩家人口／距離／族別與 oasis_cache 空洲率推估）",

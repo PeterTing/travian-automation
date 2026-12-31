@@ -165,3 +165,55 @@ def collect(page, config: dict, *, store=None, server: str | None = None, now: f
         flush=True,
     )
     return result
+
+
+def ensure_oasis_report_animals_schema(store) -> None:
+    """Create table storing per-report oasis animal kill details (code-only; for post-ceasefire reports)."""
+    with store._connect() as c:
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS oasis_report_animals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                server TEXT NOT NULL,
+                report_id TEXT NOT NULL,
+                x INTEGER NOT NULL,
+                y INTEGER NOT NULL,
+                oasis_type TEXT,
+                observed_at REAL NOT NULL,
+                animals_json TEXT NOT NULL,
+                total_animals INTEGER NOT NULL,
+                UNIQUE(server, report_id)
+            )
+            """
+        )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_ora_xy_time ON oasis_report_animals(server, x, y, observed_at)"
+        )
+
+
+def record_oasis_report_animals(
+    store,
+    server: str,
+    *,
+    report_id: str,
+    x: int,
+    y: int,
+    animals: dict[str, int],
+    oasis_type: str | None = None,
+    observed_at: float | None = None,
+) -> bool:
+    """Persist defender animal breakdown from an oasis battle report into dead_farms.sqlite3."""
+    ensure_oasis_report_animals_schema(store)
+    clean = {str(k).lower(): int(v) for k, v in (animals or {}).items() if int(v or 0) > 0}
+    tot = sum(clean.values())
+    ts = time.time() if observed_at is None else float(observed_at)
+    with store._connect() as c:
+        cur = c.execute(
+            """
+            INSERT OR IGNORE INTO oasis_report_animals
+            (server, report_id, x, y, oasis_type, observed_at, animals_json, total_animals)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (str(server).rstrip("/"), str(report_id), int(x), int(y), oasis_type, ts, json.dumps(clean, sort_keys=True), tot),
+        )
+        return cur.rowcount > 0

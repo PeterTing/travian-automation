@@ -215,6 +215,7 @@ def run_ceasefire_and_cycles_simulation(
     )
 
     per_cycle_checks: list[dict[str, Any]] = []
+    processed_reports = 0
     cutover_done = False
 
     for c_idx in range(1, cycles + 1):
@@ -272,6 +273,7 @@ def run_ceasefire_and_cycles_simulation(
         low_atk_single = 0
         holding_active = 0
         non_canonical_oasis = 0
+        active_non_canonical_oasis = 0
         for sl in live_slots:
             if sl.village_id in DISABLED_VILLAGES:
                 continue
@@ -286,6 +288,8 @@ def run_ceasefire_and_cycles_simulation(
             if classify_slot_is_oasis(sl, oasis_meta) and v is not None:
                 if not is_canonical_oasis(sl.troops, v.village_id, v.name, v.tribe):
                     non_canonical_oasis += 1
+                    if sl.active:
+                        active_non_canonical_oasis += 1
 
         mixed_lists = sum(
             1 for rows in by_lid.values()
@@ -306,6 +310,7 @@ def run_ceasefire_and_cycles_simulation(
             "holding_active": holding_active,
             "low_atk_single": low_atk_single,
             "non_canonical_oasis": non_canonical_oasis,
+            "active_non_canonical_oasis": active_non_canonical_oasis,
             "disabled_writes": disabled_writes,
             "gateway_refusals": sum(1 for r in gw.action_logger.records if r.result == "refused"),
             "writes_ok": orch_rep.writes_ok,
@@ -315,6 +320,31 @@ def run_ceasefire_and_cycles_simulation(
 
         # 4. Advance simulated world by 11 minutes (660s)
         world.advance(cycle_seconds)
+        # Feed new dead-farm battle reports back into raid_stats (like report_collector)
+        for rep in world.reports[processed_reports:]:
+            if rep.get("is_oasis"):
+                continue
+            rxy = str(rep.get("xy") or "")
+            if not rxy:
+                continue
+            haul = float(rep.get("loot") or 0.0)
+            cap = float(rep.get("carry_capacity") or 0.0)
+            rs = raid_stats.get(rxy)
+            if rs is None:
+                rs = RaidStat(xy=rxy)
+                raid_stats[rxy] = rs
+            rs.n += 1
+            rs.avg_haul = ((rs.avg_haul * (rs.n - 1)) + haul) / rs.n if rs.n > 1 else haul
+            rs.max_haul = max(rs.max_haul, haul)
+            if cap > 0:
+                rs.avg_cap = ((rs.avg_cap * (rs.n - 1)) + cap) / rs.n if rs.n > 1 else cap
+                if haul >= cap * 0.90:
+                    rs.consecutive_full_bags += 1
+                else:
+                    rs.consecutive_full_bags = 0
+            rs.last_haul = haul
+            rs.last_capacity = cap
+        processed_reports = len(world.reports)
 
     sim_hours = (cycles * cycle_seconds) / 3600.0
     oasis_clearing_total = sum(
@@ -370,6 +400,7 @@ def run_ceasefire_and_cycles_simulation(
             "max_low_atk_single": max(c["low_atk_single"] for c in per_cycle_checks),
             "max_disabled_writes": max(c["disabled_writes"] for c in per_cycle_checks),
             "final_non_canonical_oasis": per_cycle_checks[-1]["non_canonical_oasis"],
+            "max_active_non_canonical_oasis": max(c["active_non_canonical_oasis"] for c in per_cycle_checks),
             "cutover_completed": cutover_done,
         },
         "per_cycle": per_cycle_checks,

@@ -8,8 +8,14 @@ from typing import Any
 from travian.sim.competitors import CompetitorAgent
 from travian.sim.constants import (
     ANIMAL_KILL_REWARD_PER_RES,
+    ANIMAL_SPAWN_ORDER,
+    ANIMAL_SPAWN_TIMERS_S,
     OASIS_ANIMAL_POOLS,
+    OASIS_ANOMALY_PROB,
+    OASIS_ANOMALY_SPECIES,
+    OASIS_COOLDOWN_RANGE_S,
     OASIS_MAX_ANIMALS_UNCERTAIN,
+    OASIS_RAID_TRIGGER_PROB,
     OASIS_RESPAWN_PER_HOUR_UNCERTAIN,
     WAREHOUSE_CAPACITY,
 )
@@ -64,6 +70,67 @@ class SimOasis:
     respawn_per_hour: float = OASIS_RESPAWN_PER_HOUR_UNCERTAIN
     max_animals: int = OASIS_MAX_ANIMALS_UNCERTAIN
     last_cleared_at: float = 0.0
+    # Exact "Oasis farming from a nerd" state machine:
+    spawn_plan: list[str] = field(default_factory=list)
+    spawn_timer_s: float = 0.0
+    cooldown_until: float = 0.0
+
+    def roll_spawn_plan(self, rng) -> list[str]:
+        pool = OASIS_ANIMAL_POOLS.get(self.oasis_type, ("rat", "spider", "boar"))
+        counts: dict[str, int] = {}
+        for sp in pool:
+            if self.oasis_type in ("crop", "crop50"):
+                if rng.random() < 0.45:
+                    hi = 6 if sp in ("rat", "spider", "snake") else (4 if sp in ("bear", "croc", "tiger") else 2)
+                    counts[sp] = rng.randint(1, hi)
+            else:
+                hi = 7 if sp in ("rat", "spider") else (5 if sp in ("bat", "boar", "wolf") else 3)
+                counts[sp] = rng.randint(1, hi)
+        if not counts:
+            counts[pool[0]] = rng.randint(2, 5)
+        # Occasional anomaly spawn on non-crop oases (empirically 7.5% in VM oasis_cache)
+        if self.oasis_type not in ("crop", "crop50") and rng.random() < OASIS_ANOMALY_PROB:
+            anom = rng.choice(OASIS_ANOMALY_SPECIES)
+            counts[anom] = counts.get(anom, 0) + rng.randint(1, 2)
+        plan: list[str] = []
+        for sp in ANIMAL_SPAWN_ORDER:
+            n = counts.get(sp, 0)
+            if n > 0:
+                plan.extend([sp] * n)
+        self.spawn_plan = plan
+        self.spawn_timer_s = 0.0
+        return plan
+
+    def advance_spawn(self, dt_s: float, now: float, rng) -> int:
+        if not self.spawn_plan:
+            return 0
+        spawned = 0
+        rem = dt_s
+        while rem > 0 and self.spawn_plan:
+            nxt = self.spawn_plan[0]
+            need = float(ANIMAL_SPAWN_TIMERS_S.get(nxt, 600)) - self.spawn_timer_s
+            if rem >= need:
+                rem -= need
+                self.spawn_plan.pop(0)
+                self.spawn_timer_s = 0.0
+                if sum(self.animals.values()) < self.max_animals:
+                    self.animals[nxt] = self.animals.get(nxt, 0) + 1
+                    spawned += 1
+            else:
+                self.spawn_timer_s += rem
+                rem = 0.0
+        if not self.spawn_plan:
+            lo, hi = OASIS_COOLDOWN_RANGE_S
+            self.cooldown_until = now + rng.uniform(lo, hi)
+        return spawned
+
+    def maybe_trigger_respawn(self, now: float, rng) -> bool:
+        if self.spawn_plan or now < self.cooldown_until:
+            return False
+        if rng.random() < OASIS_RAID_TRIGGER_PROB:
+            self.roll_spawn_plan(rng)
+            return True
+        return False
 
     @property
     def xy(self) -> str:
@@ -248,16 +315,18 @@ class TravianSimWorld:
         return created
 
     def simulate_ceasefire_respawn(self, hours: float = 4.0) -> int:
-        """Simulate oasis animals respawning during a ceasefire pause."""
+        """Simulate synchronized oasis respawn during a truce/ceasefire.
+
+        Per 'Oasis farming from a nerd': after truce/update/server start, all oases
+        are synchronized—they start respawning together in strict animal order with
+        exact per-species timers (5:00..14:00), and enter cooldown together once done.
+        """
         spawned_total = 0
+        dt_s = max(0.0, float(hours) * 3600.0)
         for o in self.oases.values():
-            pool = OASIS_ANIMAL_POOLS.get(o.oasis_type, ("rat", "boar", "wolf"))
-            expected = o.respawn_per_hour * hours
-            n_spawn = min(o.max_animals - sum(o.animals.values()), max(1, int(round(expected))))
-            for _ in range(max(0, n_spawn)):
-                a = self.rng.choice(pool)
-                o.animals[a] = o.animals.get(a, 0) + 1
-                spawned_total += 1
+            o.cooldown_until = 0.0
+            o.roll_spawn_plan(self.rng)
+            spawned_total += o.advance_spawn(dt_s, self.now, self.rng)
         return spawned_total
 
     def inject_event_conquest(self, xy: str, *, new_player_id: int, new_player_name: str, alliance_name: str = "") -> bool:
@@ -348,15 +417,9 @@ class TravianSimWorld:
             for r in ("wood", "clay", "iron", "crop"):
                 df.resources[r] = min(cap, df.resources.get(r, 0.0) + df.production_per_hour.get(r, 0.0) * dt_h)
 
-        # 2. Oasis animal respawn
+        # 2. Exact sequential oasis animal respawn (spawn plan + fixed timer + cooldown)
         for o in self.oases.values():
-            cur_n = sum(o.animals.values())
-            if cur_n < o.max_animals and o.respawn_per_hour > 0:
-                prob = min(1.0, o.respawn_per_hour * dt_h)
-                if self.rng.random() < prob:
-                    pool = OASIS_ANIMAL_POOLS.get(o.oasis_type, ("rat", "boar", "wolf"))
-                    a = self.rng.choice(pool)
-                    o.animals[a] = o.animals.get(a, 0) + 1
+            o.advance_spawn(dt_s, self.now, self.rng)
 
         # 3. Competitor oasis raids (steal animals before our waves arrive)
         for comp in self.competitors:
@@ -382,6 +445,7 @@ class TravianSimWorld:
                             stolen += take
                         if stolen >= 2:
                             break
+                    target_o.maybe_trigger_respawn(self.now, self.rng)
                     comp.raids_completed += 1
                     comp.animals_stolen += stolen
 
@@ -418,6 +482,7 @@ class TravianSimWorld:
                 oasis.animals = dict(c.animal_survivors)
                 if not oasis.animals:
                     oasis.last_cleared_at = self.now
+                oasis.maybe_trigger_respawn(self.now, self.rng)
                 mv.survivors = dict(c.attacker_survivors)
                 lost = sum(c.attacker_losses.values())
                 self.total_troops_lost += lost

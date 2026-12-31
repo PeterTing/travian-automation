@@ -27,7 +27,7 @@ from typing import Any
 from travian.v2.clearing_plan import observed_strongest_capacity, size_worst_case_clearing
 from travian.v2.models import OasisMeta, SlotRecord, TargetRecord, VillageState
 from travian.v2.orchestrator import ClearingTask, V2Orchestrator
-from travian.v2.rules import DISABLED_VILLAGES, classify_slot_is_oasis, is_asi, round_trip_hours
+from travian.v2.rules import DISABLED_VILLAGES, classify_slot_is_oasis, is_asi, is_canonical_oasis, planned_oasis_troops, round_trip_hours
 from travian.v2.write_gateway import WriteGateway
 
 
@@ -142,13 +142,15 @@ def run_ceasefire_recovery(
             and _can_afford(home, plan.troops)
         )
 
+        if can_send_now and not is_canonical_oasis(sl.troops, v.village_id, v.name, v.tribe):
+            # Never keep a non-canonical oasis row active before ledgered cutover normalizes it!
+            can_send_now = False
         if can_send_now:
             res = gateway.send_clearing(
                 "ListOrganizer",
                 source_village=v,
                 xy=sl.xy,
                 troops=dict(plan.troops),
-
             )
             if res.ok:
                 result.clearing_dispatched += 1
@@ -174,17 +176,38 @@ def run_ceasefire_recovery(
                 continue
             result.clearing_failed += 1
 
-        # Otherwise: deactivate this oasis row before Start all so no 111/11 wave dies,
-        # and enqueue it in V2Orchestrator.clearing_queue for subsequent cycles.
-        deact = gateway.set_slot_active(
-            "ListOrganizer",
-            list_name=sl.list_name,
-            xy=sl.xy,
-            active=False,
-            village=v,
-            target=targets.get(sl.xy),
-            reason="ceasefire_recovery_awaiting_clearing",
-        )
+        # Otherwise: move this oasis row to a dedicated CLOSED list (never leave an inactive
+        # row inside an active list -> zero mixed lists!), and enqueue it for subsequent clearing.
+        closed_list_name = "v2-oasis-pending-clear"
+        if hasattr(gateway, "ensure_list"):
+            gateway.ensure_list(
+                "ListOrganizer",
+                village=v,
+                list_name=closed_list_name,
+                only_losses=True,
+                reason="ensure_ceasefire_closed_oasis_list",
+            )
+        if sl.list_name != closed_list_name and hasattr(gateway, "atomic_move_slot"):
+            deact = gateway.atomic_move_slot(
+                "ListOrganizer",
+                src_list=sl.list_name,
+                dst_list=closed_list_name,
+                xy=sl.xy,
+                village=v,
+                target=targets.get(sl.xy),
+                require_inactive=True,
+                reason="ceasefire_move_to_closed_awaiting_clearing",
+            )
+        else:
+            deact = gateway.set_slot_active(
+                "ListOrganizer",
+                list_name=sl.list_name,
+                xy=sl.xy,
+                active=False,
+                village=v,
+                target=targets.get(sl.xy),
+                reason="ceasefire_awaiting_clearing",
+            )
         if deact.ok:
             result.oases_deactivated_for_queue += 1
             if plan.troops:
