@@ -11,6 +11,7 @@ It enforces:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -44,6 +45,7 @@ WriteAction = Literal[
     "set_slot_active",
     "atomic_move_slot",
     "set_only_losses",
+    "create_list",
     "add_slot",
     "delete_slot",
     "send_scout",
@@ -57,12 +59,13 @@ ROLE_ALLOWED_ACTIONS: dict[Role, frozenset[WriteAction]] = {
         "set_slot_active",
         "atomic_move_slot",
         "set_only_losses",
+        "create_list",
         "add_slot",
         "delete_slot",
         "send_clearing",
     }),
     "Sender": frozenset({"press_start_all"}),
-    "QuarantineHandler": frozenset({"set_slot_active", "atomic_move_slot", "delete_slot"}),
+    "QuarantineHandler": frozenset({"set_slot_active", "atomic_move_slot", "delete_slot", "create_list"}),
     "DiscoveryScouter": frozenset({"edit_slot_troops", "set_slot_active", "atomic_move_slot", "add_slot", "send_scout"}),
     "Demolisher": frozenset({"atomic_move_slot", "send_demolish"}),
 }
@@ -271,17 +274,84 @@ class WriteGateway:
         self.audit_log.append(res)
         return res
 
-    def set_only_losses(self, role: Role, list_name: str, enabled: bool = True, *, reason: str = "enforce_only_losses") -> WriteResult:
-        self._check_role(role, "set_only_losses", list_name)
+    @contextmanager
+    def _village_scope(self, village: VillageState | None):
+        if village is None or not hasattr(self.page, "_active_village_id"):
+            yield
+            return
+        prev = getattr(self.page, "_active_village_id", None)
+        setattr(self.page, "_active_village_id", int(village.village_id))
+        try:
+            yield
+        finally:
+            setattr(self.page, "_active_village_id", prev)
+
+    def ensure_list(
+        self,
+        role: Role,
+        *,
+        village: VillageState,
+        list_name: str,
+        only_losses: bool = True,
+        reason: str = "ensure_target_list",
+    ) -> WriteResult:
+        self._check_role(role, "create_list", list_name)
+        self._check_village_and_target(role, "create_list", village, None)
+        has_fn = getattr(self.page, "has_list", None)
+        if callable(has_fn) and has_fn(village.village_id, list_name):
+            return WriteResult(ok=True, action="create_list", role=role, reason="already_exists", result_kind="ok")
+        create_fn = getattr(self.page, "create_list", None)
+        if not callable(create_fn):
+            return WriteResult(ok=True, action="create_list", role=role, reason="adapter_auto_creates", result_kind="ok")
         t0 = time.monotonic()
-        before = self.page.read_only_losses(list_name)
         self.action_logger.log(
-            phase="intent", role=role, action="set_only_losses", result="pending",
-            list_name=list_name, intent="set_only_losses", reason=reason,
-            params_before={"only_losses": before}, params_after={"only_losses": enabled},
+            phase="intent", role=role, action="create_list", result="pending",
+            list_name=list_name, intent="create_list", reason=reason,
+            params_after={"village_id": village.village_id, "only_losses": bool(only_losses)},
         )
-        self.page.set_only_losses(list_name, enabled)
-        got = self.page.read_only_losses(list_name)
+        created = create_fn(village.village_id, list_name, only_losses=bool(only_losses))
+        present = bool(has_fn(village.village_id, list_name)) if callable(has_fn) else bool(created)
+        with self._village_scope(village):
+            ol_got = self.page.read_only_losses(list_name) if present else None
+        dur_ms = (time.monotonic() - t0) * 1000.0
+        ok = bool(created) and present and (ol_got is bool(only_losses))
+        rk: ActionResult = "ok" if ok else "mismatch"
+        err = "" if ok else f"create_list_readback_mismatch:present={present},only_losses={ol_got}"
+        res = WriteResult(ok=ok, action="create_list", role=role, reason="ok" if ok else err, result_kind=rk)
+        self.action_logger.log(
+            phase="outcome", role=role, action="create_list", result=rk,
+            list_name=list_name, intent="create_list", reason=reason,
+            params_after={"village_id": village.village_id, "only_losses": bool(only_losses)},
+            readback={"present": present, "only_losses": ol_got, "verified": ok},
+            duration_ms=dur_ms, error=err,
+        )
+        if not ok:
+            self._record_refusal(role, "create_list", err, list_name=list_name, result_kind=rk)
+        self.audit_log.append(res)
+        return res
+
+    def set_only_losses(
+        self,
+        role: Role,
+        list_name: str,
+        enabled: bool = True,
+        *,
+        village: VillageState | None = None,
+        reason: str = "enforce_only_losses",
+    ) -> WriteResult:
+        self._check_role(role, "set_only_losses", list_name)
+        if village is not None:
+            self._check_village_and_target(role, "set_only_losses", village, None)
+        t0 = time.monotonic()
+        with self._village_scope(village):
+            before = self.page.read_only_losses(list_name)
+            self.action_logger.log(
+                phase="intent", role=role, action="set_only_losses", result="pending",
+                list_name=list_name, intent="set_only_losses", reason=reason,
+                params_before={"only_losses": before}, params_after={"only_losses": enabled},
+            )
+            self.page.set_only_losses(list_name, enabled)
+            got = self.page.read_only_losses(list_name)
         dur_ms = (time.monotonic() - t0) * 1000.0
         ok = got == enabled
         rk: ActionResult = "ok" if ok else "mismatch"
@@ -310,6 +380,9 @@ class WriteGateway:
         reason: str = "",
     ) -> WriteResult:
         self._check_role(role, "set_slot_active", list_name)
+        if village is not None and village.village_id in DISABLED_VILLAGES:
+            self._record_refusal(role, "set_slot_active", f"disabled_village:{village.village_id}", list_name=list_name, xy=xy)
+            raise RuleViolationError(f"Standing rule violation: village {village.village_id} ({village.name}) is disabled")
         if active:
             self._check_village_and_target(role, "set_slot_active", village, target)
             if is_holding_list_name(list_name):
@@ -317,7 +390,8 @@ class WriteGateway:
                 raise RuleViolationError(f"Holding/quarantine list {list_name!r} can never be activated")
 
         t0 = time.monotonic()
-        cur = self.page.read_slot_by_xy(list_name, xy)
+        with self._village_scope(village):
+            cur = self.page.read_slot_by_xy(list_name, xy)
         self.action_logger.log(
             phase="intent", role=role, action="set_slot_active", result="pending",
             list_name=list_name, slot_id=cur.get("slot_id") if cur else None, xy=xy,
@@ -336,8 +410,9 @@ class WriteGateway:
             self.audit_log.append(res)
             return res
 
-        self.page.set_slot_active(list_name, cur["slot_id"], active)
-        after = self.page.read_slot_by_xy(list_name, xy)
+        with self._village_scope(village):
+            self.page.set_slot_active(list_name, cur["slot_id"], active)
+            after = self.page.read_slot_by_xy(list_name, xy)
         dur_ms = (time.monotonic() - t0) * 1000.0
         ok = after is not None and bool(after.get("active")) == active
         rk: ActionResult = "ok" if ok else "mismatch"
@@ -377,7 +452,8 @@ class WriteGateway:
         self._check_role(role, "edit_slot_troops", list_name)
         self._check_village_and_target(role, "edit_slot_troops", village, target)
         t0 = time.monotonic()
-        cur = self.page.read_slot_by_xy(list_name, xy)
+        with self._village_scope(village):
+            cur = self.page.read_slot_by_xy(list_name, xy)
         before_troops = dict(cur.get("troops") or {}) if cur else {}
         if cur is not None and (cur.get("is_oasis") or oasis_list_name(list_name)):
             if clean_troops(before_troops) != clean_troops(troops):
@@ -409,8 +485,9 @@ class WriteGateway:
             self.audit_log.append(res)
             return res
 
-        self.page.edit_slot_troops(list_name, cur["slot_id"], cleaned)
-        after = self.page.read_slot_by_xy(list_name, xy)
+        with self._village_scope(village):
+            self.page.edit_slot_troops(list_name, cur["slot_id"], cleaned)
+            after = self.page.read_slot_by_xy(list_name, xy)
         dur_ms = (time.monotonic() - t0) * 1000.0
         got_troops = {u: int(n) for u, n in (after.get("troops") or {}).items() if int(n or 0) > 0} if after else {}
         ok = after is not None and got_troops == cleaned
@@ -640,13 +717,17 @@ class WriteGateway:
         reason: str = "",
     ) -> WriteResult:
         self._check_role(role, "atomic_move_slot", src_list)
+        if village is not None and village.village_id in DISABLED_VILLAGES:
+            self._record_refusal(role, "atomic_move_slot", f"disabled_village:{village.village_id}", list_name=src_list, xy=xy)
+            raise RuleViolationError(f"Standing rule violation: village {village.village_id} ({village.name}) is disabled")
         if not require_inactive:
             self._check_village_and_target(role, "atomic_move_slot", village, target)
             if is_holding_list_name(dst_list):
                 require_inactive = True
 
         t0 = time.monotonic()
-        src = self.page.read_slot_by_xy(src_list, xy)
+        with self._village_scope(village):
+            src = self.page.read_slot_by_xy(src_list, xy)
         self.action_logger.log(
             phase="intent", role=role, action="atomic_move_slot", result="pending",
             list_name=src_list, slot_id=src.get("slot_id") if src else None, xy=xy,
@@ -672,27 +753,28 @@ class WriteGateway:
         if src is None:
             return _fail("src_slot_not_found")
 
-        # Step 1: Deactivate BEFORE moving
-        if require_inactive and bool(src.get("active")):
-            self.page.set_slot_active(src_list, src["slot_id"], False)
-            chk = self.page.read_slot_by_xy(src_list, xy)
-            if chk is None or bool(chk.get("active")):
-                return _fail("pre_move_deactivate_failed", "mismatch", {"active": chk.get("active") if chk else None})
-            src = chk
+        with self._village_scope(village):
+            # Step 1: Deactivate BEFORE moving
+            if require_inactive and bool(src.get("active")):
+                self.page.set_slot_active(src_list, src["slot_id"], False)
+                chk = self.page.read_slot_by_xy(src_list, xy)
+                if chk is None or bool(chk.get("active")):
+                    return _fail("pre_move_deactivate_failed", "mismatch", {"active": chk.get("active") if chk else None})
+                src = chk
 
-        # Step 2: Move via Edit dialog dropdown
-        if not self.page.move_slot(src_list, src["slot_id"], dst_list):
-            return _fail("move_failed")
+            # Step 2: Move via Edit dialog dropdown
+            if not self.page.move_slot(src_list, src["slot_id"], dst_list):
+                return _fail("move_failed")
 
-        # Step 3: Read back by (x, y) in destination list (new slot_id!)
-        dst = self.page.read_slot_by_xy(dst_list, xy)
-        if dst is None:
-            return _fail("dst_readback_missing", "mismatch")
-
-        # Step 4: Verify inactive (if still active, deactivate by NEW slot_id and re-read)
-        if require_inactive and bool(dst.get("active")):
-            self.page.set_slot_active(dst_list, dst["slot_id"], False)
+            # Step 3: Read back by (x, y) in destination list (new slot_id!)
             dst = self.page.read_slot_by_xy(dst_list, xy)
+            if dst is None:
+                return _fail("dst_readback_missing", "mismatch")
+
+            # Step 4: Verify inactive (if still active, deactivate by NEW slot_id and re-read)
+            if require_inactive and bool(dst.get("active")):
+                self.page.set_slot_active(dst_list, dst["slot_id"], False)
+                dst = self.page.read_slot_by_xy(dst_list, xy)
             if dst is None or bool(dst.get("active")):
                 return _fail("post_move_still_active", "mismatch", {"active": dst.get("active") if dst else None})
 
@@ -742,8 +824,9 @@ class WriteGateway:
             list_name=list_name, xy=xy, intent="add_slot", reason=reason,
             params_after={"troops": cleaned, "active": bool(active)},
         )
-        new_id = self.page.add_slot(list_name, xy, cleaned, bool(active))
-        after = self.page.read_slot_by_xy(list_name, xy)
+        with self._village_scope(village):
+            new_id = self.page.add_slot(list_name, xy, cleaned, bool(active))
+            after = self.page.read_slot_by_xy(list_name, xy)
         dur_ms = (time.monotonic() - t0) * 1000.0
         got_troops = {k: int(v) for k, v in (after.get("troops", {}) if after else {}).items() if int(v) > 0}
         got_active = bool(after.get("active")) if after else None
@@ -781,7 +864,8 @@ class WriteGateway:
         self._check_role(role, "delete_slot", list_name)
         self._check_village_and_target(role, "delete_slot", village, None)
         t0 = time.monotonic()
-        cur = self.page.read_slot_by_xy(list_name, xy)
+        with self._village_scope(village):
+            cur = self.page.read_slot_by_xy(list_name, xy)
         if cur is None:
             res = WriteResult(ok=False, action="delete_slot", role=role, reason="slot_not_found", result_kind="failed")
             self._record_refusal(role, "delete_slot", "slot_not_found", list_name=list_name, xy=xy, result_kind="failed")
@@ -792,8 +876,9 @@ class WriteGateway:
             list_name=list_name, slot_id=cur["slot_id"], xy=xy, intent="delete_slot", reason=reason,
             params_before={"slot_id": cur["slot_id"], "troops": cur.get("troops"), "active": bool(cur.get("active"))},
         )
-        self.page.delete_slot(list_name, cur["slot_id"])
-        after = self.page.read_slot_by_xy(list_name, xy)
+        with self._village_scope(village):
+            self.page.delete_slot(list_name, cur["slot_id"])
+            after = self.page.read_slot_by_xy(list_name, xy)
         dur_ms = (time.monotonic() - t0) * 1000.0
         ok = after is None
         rk: ActionResult = "ok" if ok else "mismatch"

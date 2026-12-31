@@ -184,6 +184,147 @@ class V2Orchestrator:
         writes_ok = 0
         writes_failed = 0
 
+        failed_moves_by_vid: dict[int, set[str]] = {vid: set() for vid in plan.villages}
+        moved_to_list: dict[tuple[int, str], str] = {}
+        planned_row_active: dict[tuple[int, str], bool] = {}
+        for vid, vp in plan.villages.items():
+            for pl in vp.lists:
+                for r in pl.rows:
+                    planned_row_active[(vid, r.xy)] = bool(pl.active and r.active)
+
+        def _apply_diff(vid: int, d) -> None:
+            nonlocal writes_attempted, writes_ok, writes_failed
+            failed_moves = failed_moves_by_vid[vid]
+            source_slot = slots_xy.get((vid, d.xy))
+            src_list = d.source_list or (source_slot.list_name if source_slot is not None else d.target_list)
+            tgt = targets.get(d.xy)
+            vstate = villages[vid]
+
+            if d.op == "move_slot":
+                if not src_list or src_list == d.target_list:
+                    return
+                if hasattr(self.gateway, "ensure_list"):
+                    ens = self.gateway.ensure_list(
+                        "ListOrganizer",
+                        village=vstate,
+                        list_name=d.target_list,
+                        only_losses=True,
+                        reason="ensure_planned_list",
+                    )
+                    if not ens.ok:
+                        writes_attempted += 1
+                        writes_failed += 1
+                        failed_moves.add(d.xy)
+                        return
+                writes_attempted += 1
+                res = self.gateway.atomic_move_slot(
+                    "ListOrganizer",
+                    src_list=src_list,
+                    dst_list=d.target_list,
+                    xy=d.xy,
+                    village=vstate,
+                    target=tgt,
+                    require_inactive=True,
+                    reason=d.reason or "reorganize_list",
+                )
+                if res.ok:
+                    writes_ok += 1
+                    moved_to_list[(vid, d.xy)] = d.target_list
+                else:
+                    writes_failed += 1
+                    failed_moves.add(d.xy)
+            elif d.op == "quarantine_move":
+                if not src_list or src_list == d.target_list:
+                    return
+                if hasattr(self.gateway, "ensure_list"):
+                    ens = self.gateway.ensure_list(
+                        "QuarantineHandler",
+                        village=vstate,
+                        list_name=d.target_list,
+                        only_losses=True,
+                        reason="ensure_quarantine_list",
+                    )
+                    if not ens.ok:
+                        writes_attempted += 1
+                        writes_failed += 1
+                        failed_moves.add(d.xy)
+                        return
+                writes_attempted += 1
+                res = self.gateway.atomic_move_slot(
+                    "QuarantineHandler",
+                    src_list=src_list,
+                    dst_list=d.target_list,
+                    xy=d.xy,
+                    village=vstate,
+                    target=tgt,
+                    require_inactive=True,
+                    reason=d.reason or "quarantine",
+                )
+                if res.ok:
+                    writes_ok += 1
+                    moved_to_list[(vid, d.xy)] = d.target_list
+                else:
+                    writes_failed += 1
+                    failed_moves.add(d.xy)
+            elif d.op == "deactivate":
+                if d.xy in failed_moves:
+                    return
+                writes_attempted += 1
+                res = self.gateway.set_slot_active(
+                    "ListOrganizer",
+                    list_name=src_list or d.target_list,
+                    xy=d.xy,
+                    active=False,
+                    village=vstate,
+                    target=tgt,
+                    reason=d.reason or "close_list",
+                )
+                if res.ok:
+                    writes_ok += 1
+                else:
+                    writes_failed += 1
+            elif d.op == "activate":
+                if d.xy in failed_moves:
+                    return
+                writes_attempted += 1
+                res = self.gateway.set_slot_active(
+                    "ListOrganizer",
+                    list_name=d.target_list,
+                    xy=d.xy,
+                    active=True,
+                    village=vstate,
+                    target=tgt,
+                    reason=d.reason or "open_list",
+                )
+                if res.ok:
+                    writes_ok += 1
+                else:
+                    writes_failed += 1
+            elif d.op == "edit_troops" and d.troops:
+                if d.xy in failed_moves:
+                    return
+                if (d.xy in oasis_meta) or (
+                    source_slot is not None and classify_slot_is_oasis(source_slot, oasis_meta)
+                ):
+                    return
+                writes_attempted += 1
+                res = self.gateway.edit_slot_troops(
+                    "ListOrganizer",
+                    list_name=d.target_list,
+                    xy=d.xy,
+                    troops=d.troops,
+                    village=vstate,
+                    target=tgt,
+                    reason=d.reason or "resize",
+                )
+                if res.ok:
+                    writes_ok += 1
+                else:
+                    writes_failed += 1
+
+        # Pass 1: Safety & budget enforcement across all active villages first
+        # (quarantine_move, deactivate, and moving rows planned CLOSED out of open/mixed lists).
+        deferred: dict[int, list] = {vid: [] for vid in plan.villages}
         for vid, vp in plan.villages.items():
             vt0 = self.clock()
             if vt0 >= deadline:
@@ -191,110 +332,18 @@ class V2Orchestrator:
                 break
             villages_processed += 1
             if not self.shadow_mode and self.gateway is not None:
-                failed_moves: set[str] = set()
-                # Apply diff-only writes within budget via WriteGateway
                 for d in vp.diffs:
+                    is_urgent = (
+                        d.op in ("quarantine_move", "deactivate")
+                        or (d.op == "move_slot" and not planned_row_active.get((vid, d.xy), True))
+                    )
+                    if not is_urgent:
+                        deferred[vid].append(d)
+                        continue
                     if self.clock() >= deadline:
                         budget_exceeded = True
                         break
-                    source_slot = slots_xy.get((vid, d.xy))
-                    src_list = d.source_list or (source_slot.list_name if source_slot is not None else d.target_list)
-                    tgt = targets.get(d.xy)
-                    vstate = villages[vid]
-
-                    if d.op == "move_slot":
-                        if not src_list or src_list == d.target_list:
-                            continue
-                        writes_attempted += 1
-                        res = self.gateway.atomic_move_slot(
-                            "ListOrganizer",
-                            src_list=src_list,
-                            dst_list=d.target_list,
-                            xy=d.xy,
-                            village=vstate,
-                            target=tgt,
-                            require_inactive=True,
-                            reason=d.reason or "reorganize_list",
-                        )
-                        if res.ok:
-                            writes_ok += 1
-                        else:
-                            writes_failed += 1
-                            failed_moves.add(d.xy)
-                    elif d.op == "quarantine_move":
-                        if not src_list or src_list == d.target_list:
-                            continue
-                        writes_attempted += 1
-                        res = self.gateway.atomic_move_slot(
-                            "QuarantineHandler",
-                            src_list=src_list,
-                            dst_list=d.target_list,
-                            xy=d.xy,
-                            village=vstate,
-                            target=tgt,
-                            require_inactive=True,
-                            reason=d.reason or "quarantine",
-                        )
-                        if res.ok:
-                            writes_ok += 1
-                        else:
-                            writes_failed += 1
-                            failed_moves.add(d.xy)
-                    elif d.op == "deactivate":
-                        if d.xy in failed_moves:
-                            continue
-                        writes_attempted += 1
-                        res = self.gateway.set_slot_active(
-                            "ListOrganizer",
-                            list_name=src_list or d.target_list,
-                            xy=d.xy,
-                            active=False,
-                            village=vstate,
-                            target=tgt,
-                            reason=d.reason or "close_list",
-                        )
-                        if res.ok:
-                            writes_ok += 1
-                        else:
-                            writes_failed += 1
-                    elif d.op == "activate":
-                        if d.xy in failed_moves:
-                            continue
-                        writes_attempted += 1
-                        res = self.gateway.set_slot_active(
-                            "ListOrganizer",
-                            list_name=d.target_list,
-                            xy=d.xy,
-                            active=True,
-                            village=vstate,
-                            target=tgt,
-                            reason=d.reason or "open_list",
-                        )
-                        if res.ok:
-                            writes_ok += 1
-                        else:
-                            writes_failed += 1
-                    elif d.op == "edit_troops" and d.troops:
-                        if d.xy in failed_moves:
-                            continue
-                        if (d.xy in oasis_meta) or (
-                            source_slot is not None and classify_slot_is_oasis(source_slot, oasis_meta)
-                        ):
-                            continue
-                        writes_attempted += 1
-                        res = self.gateway.edit_slot_troops(
-                            "ListOrganizer",
-                            list_name=d.target_list,
-                            xy=d.xy,
-                            troops=d.troops,
-                            village=vstate,
-                            target=tgt,
-                            reason=d.reason or "resize",
-                        )
-                        if res.ok:
-                            writes_ok += 1
-                        else:
-                            writes_failed += 1
+                    _apply_diff(vid, d)
             per_v_elapsed[vid] = max(0.0, self.clock() - vt0)
 
         # 2. Step 6: Graduate dead farms that completed fixed 24h observation
@@ -302,9 +351,7 @@ class V2Orchestrator:
 
         clearing_dispatched = 0
 
-        # 3a. v2-owned clearing: send this cycle's reserved waves from the plan,
-        # verify via rally-point readback inside WriteGateway.send_clearing, then
-        # activate the oasis row when the clearing wave arrives before the raid.
+        # 3a. v2-owned clearing BEFORE bulk open-row reorganization so clearing is never starved.
         if plan is not None and not self.shadow_mode and self.gateway is not None and not budget_exceeded:
             for vid, vp in plan.villages.items():
                 vstate = villages.get(vid)
@@ -329,11 +376,13 @@ class V2Orchestrator:
                     clearing_dispatched += 1
                     if not wave.activate_immediately_after_send:
                         continue
-                    list_name = ""
-                    for pl in vp.lists:
-                        if any(r.xy == wave.xy for r in pl.rows):
-                            list_name = pl.name
-                            break
+                    src_sl = slots_xy.get((vid, wave.xy))
+                    list_name = moved_to_list.get((vid, wave.xy)) or (src_sl.list_name if src_sl is not None else "")
+                    if not list_name:
+                        for pl in vp.lists:
+                            if any(r.xy == wave.xy for r in pl.rows):
+                                list_name = pl.name
+                                break
                     if not list_name:
                         continue
                     writes_attempted += 1
@@ -350,6 +399,19 @@ class V2Orchestrator:
                         writes_ok += 1
                     else:
                         writes_failed += 1
+
+        # Pass 3: Remaining open-row reorganization / edit_troops / activate within remaining budget.
+        if not self.shadow_mode and self.gateway is not None and not budget_exceeded:
+            for vid, rem_diffs in deferred.items():
+                vt0 = self.clock()
+                for d in rem_diffs:
+                    if self.clock() >= deadline:
+                        budget_exceeded = True
+                        break
+                    _apply_diff(vid, d)
+                per_v_elapsed[vid] = per_v_elapsed.get(vid, 0.0) + max(0.0, self.clock() - vt0)
+                if budget_exceeded:
+                    break
 
         # 3. Prioritized bounded oasis clearing queue (efficiency + staleness age)
         self.clearing_queue.sort(

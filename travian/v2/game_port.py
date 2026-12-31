@@ -136,8 +136,12 @@ class GamePort:
     action_logger: ActionLogger = field(default_factory=ActionLogger)
     primitives: V1Primitives | None = None
     server: str = ""
+    _active_village_id: int | None = field(default=None, init=False, repr=False)
     _list_cache: dict[str, dict[str, Any]] = field(default_factory=dict, init=False)
+    _list_cache_by_vid: dict[tuple[int, str], dict[str, Any]] = field(default_factory=dict, init=False)
     _only_losses_cache: dict[str, bool] = field(default_factory=dict, init=False)
+    _only_losses_cache_by_vid: dict[tuple[int, str], bool] = field(default_factory=dict, init=False)
+    _needs_refresh: bool = field(default=False, init=False, repr=False)
     _consent_handler_installed: bool = field(default=False, init=False, repr=False)
 
     def _p(self) -> V1Primitives:
@@ -270,7 +274,21 @@ class GamePort:
         )
         return True
 
-    def _resolve_list_id(self, list_name: str) -> int:
+    def has_list(self, village_id: int, list_name: str) -> bool:
+        if not self._list_cache_by_vid:
+            self.fetch_live_farm_lists(refresh=False)
+        return (int(village_id), list_name) in self._list_cache_by_vid
+
+    def _resolve_list_id(self, list_name: str, *, village_id: int | None = None) -> int:
+        vid = self._active_village_id if village_id is None else village_id
+        if vid is not None:
+            key = (int(vid), list_name)
+            if key not in self._list_cache_by_vid:
+                self.fetch_live_farm_lists(refresh=True)
+            fl = self._list_cache_by_vid.get(key)
+            if fl is not None:
+                return int(fl.get("list_id") or fl.get("id") or 0)
+            raise KeyError(f"Farm list {list_name!r} (village_id={vid}) not found in live game state")
         if list_name not in self._list_cache:
             self.fetch_live_farm_lists(refresh=True)
         fl = self._list_cache.get(list_name)
@@ -295,15 +313,23 @@ class GamePort:
                 p.open_farm_lists(self.page, fresh=True)
             assert p.list_farm_lists is not None
             raw_lists = p.list_farm_lists(self.page) or []
+            if refresh:
+                self._needs_refresh = False
             self._list_cache.clear()
+            self._list_cache_by_vid.clear()
             slots: list[SlotRecord] = []
             for fl in raw_lists:
                 lname = str(fl.get("name") or "")
                 lid = int(fl.get("list_id") or fl.get("id") or 0)
                 vid = int(fl.get("village_id") or 0)
                 self._list_cache[lname] = fl
+                if vid:
+                    self._list_cache_by_vid[(vid, lname)] = fl
                 if "only_losses" in fl:
-                    self._only_losses_cache[lname] = bool(fl["only_losses"])
+                    ol = bool(fl["only_losses"])
+                    self._only_losses_cache[lname] = ol
+                    if vid:
+                        self._only_losses_cache_by_vid[(vid, lname)] = ol
                 for sl in fl.get("slots") or fl.get("rows") or []:
                     x, y = sl.get("x"), sl.get("y")
                     if x is None or y is None:
@@ -454,10 +480,12 @@ class GamePort:
             phase="intent", role="GamePort", action="read_slot_by_xy", result="pending",
             list_name=list_name, xy=xy, intent="read_slot_by_xy",
         )
-        slots = self.fetch_live_farm_lists(refresh=False)
+        do_refresh = bool(self._needs_refresh and self._has_browser_ui())
+        slots = self.fetch_live_farm_lists(refresh=do_refresh)
+        vid = self._active_village_id
         found = None
         for sl in slots:
-            if sl.list_name == list_name and sl.xy == xy:
+            if sl.list_name == list_name and sl.xy == xy and (vid is None or sl.village_id == int(vid)):
                 found = {
                     "slot_id": sl.slot_id,
                     "xy": sl.xy,
@@ -483,7 +511,10 @@ class GamePort:
         p = self._p()
         assert p.open_slot_context_menu_and_click is not None
         entry = "activate" if active else "deactivate"
-        return bool(p.open_slot_context_menu_and_click(self.page, lid, slot_id, entry))
+        ok = bool(p.open_slot_context_menu_and_click(self.page, lid, slot_id, entry))
+        if ok:
+            self._needs_refresh = True
+        return ok
 
     def edit_slot_troops(self, list_name: str, slot_id: Any, troops: dict[str, int]) -> bool:
         self._guard_write("edit_slot_troops", list_name=list_name)
@@ -491,6 +522,8 @@ class GamePort:
         p = self._p()
         assert p.edit_slot_troops_ui is not None
         ok, _why = p.edit_slot_troops_ui(self.page, lid, slot_id, target_map=dict(troops))
+        if ok:
+            self._needs_refresh = True
         return bool(ok)
 
     def move_slot(self, src_list: str, slot_id: Any, dst_list: str) -> bool:
@@ -500,6 +533,8 @@ class GamePort:
         p = self._p()
         assert p.move_slot_via_edit is not None
         ok, _why = p.move_slot_via_edit(self.page, src_id, slot_id, dst_id)
+        if ok:
+            self._needs_refresh = True
         return bool(ok)
 
     def add_slot(self, list_name: str, xy: str, troops: dict[str, int], active: bool) -> Any:
@@ -590,7 +625,10 @@ class GamePort:
         lid = self._resolve_list_id(list_name)
         p = self._p()
         assert p.open_slot_context_menu_and_click is not None
-        return bool(p.open_slot_context_menu_and_click(self.page, lid, slot_id, "delete"))
+        ok = bool(p.open_slot_context_menu_and_click(self.page, lid, slot_id, "delete"))
+        if ok:
+            self._needs_refresh = True
+        return ok
 
     def _fresh_raw_lists(self) -> list[dict[str, Any]]:
         from travian.modules.farm_list import open_farm_lists
@@ -668,17 +706,24 @@ class GamePort:
 
     def set_only_losses(self, list_name: str, enabled: bool) -> bool:
         self._guard_write("set_only_losses", list_name=list_name)
+        vid = self._active_village_id
         p = self._p()
         if p.enable_only_losses_ui is not None:
-            lid = self._resolve_list_id(list_name)
+            lid = self._resolve_list_id(list_name, village_id=vid)
             ok = bool(p.enable_only_losses_ui(self.page, lid)) if enabled else False
             if ok:
                 self._only_losses_cache[list_name] = enabled
+                if vid is not None:
+                    self._only_losses_cache_by_vid[(int(vid), list_name)] = enabled
             return ok
 
         def body():
             lists = self._fresh_raw_lists()
-            matches = [fl for fl in lists if fl.get("name") == list_name]
+            matches = [
+                fl for fl in lists
+                if fl.get("name") == list_name
+                and (vid is None or int((fl.get("ownerVillage") or {}).get("id") or 0) == int(vid))
+            ]
             if len(matches) != 1:
                 raise RuntimeError(f"farm_list_not_unique:{list_name!r},count={len(matches)}")
             fl = matches[0]
@@ -696,6 +741,9 @@ class GamePort:
         ok = bool(self._list_action("set_only_losses", list_name, {"only_losses": bool(enabled)}, body))
         if ok:
             self._only_losses_cache[list_name] = bool(enabled)
+            if vid is not None:
+                self._only_losses_cache_by_vid[(int(vid), list_name)] = bool(enabled)
+            self._needs_refresh = True
         return ok
 
     def create_list(self, village_id: int, list_name: str, *, only_losses: bool = True) -> int | bool:
@@ -735,10 +783,14 @@ class GamePort:
                 "verified": ok, "list": self._list_readback(fl)
             }
 
-        return self._list_action(
+        res = self._list_action(
             "create_list", list_name,
             {"village_id": int(village_id), "only_losses": bool(only_losses)}, body,
         )
+        if res:
+            self._needs_refresh = True
+            self.fetch_live_farm_lists(refresh=True)
+        return res
 
     def delete_list(self, list_name: str, *, expected_list_id: int | None = None,
                     expected_village_id: int | None = None) -> bool:
@@ -803,9 +855,16 @@ class GamePort:
             phase="intent", role="GamePort", action="read_only_losses", result="pending",
             list_name=list_name, intent="read_only_losses",
         )
-        if list_name not in self._only_losses_cache:
-            self.fetch_live_farm_lists(refresh=False)
-        val = bool(self._only_losses_cache.get(list_name, False))
+        vid = self._active_village_id
+        if vid is not None:
+            key = (int(vid), list_name)
+            if key not in self._only_losses_cache_by_vid:
+                self.fetch_live_farm_lists(refresh=bool(self._needs_refresh and self._has_browser_ui()))
+            val = bool(self._only_losses_cache_by_vid.get(key, False))
+        else:
+            if list_name not in self._only_losses_cache:
+                self.fetch_live_farm_lists(refresh=bool(self._needs_refresh and self._has_browser_ui()))
+            val = bool(self._only_losses_cache.get(list_name, False))
         dur_ms = (time.monotonic() - t0) * 1000.0
         self.action_logger.log(
             phase="outcome", role="GamePort", action="read_only_losses", result="ok",
@@ -816,6 +875,11 @@ class GamePort:
     def press_start_all(self) -> dict[str, Any]:
         self._guard_write("press_start_all")
         p = self._p()
+        if self._has_browser_ui():
+            self.dismiss_consent_dialog()
+            if p.open_farm_lists is not None:
+                p.open_farm_lists(self.page, fresh=True)
+            self.dismiss_consent_dialog()
         assert p.click_start_all_farm_lists_ui is not None
         raw = p.click_start_all_farm_lists_ui(self.page) or {}
         return {"ok": bool(raw.get("ok", True)), "per_list": raw.get("per_list") or {}}

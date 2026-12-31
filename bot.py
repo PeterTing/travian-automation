@@ -369,15 +369,57 @@ def _retry_due_player_pause_alerts() -> None:
     retry_failed_player_pause_alerts(store, server)
 
 
-def scheduler_loop(tasks, inflight: Inflight, stopped: threading.Event) -> None:
+class _V2SkipStub:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def run(self, page, params=None):
+        print(f"[v2-guard] skipped stale v1 task: {self.name}")
+        return {"skipped": "v2_live_mode", "function": self.name}
+
+
+class _V2OrchestratorFeature:
+    def __init__(self) -> None:
+        self._state: dict = {}
+
+    def run(self, page, params=None):
+        from travian.v2.live_runner import run_v2_orchestrator_cycle
+
+        return run_v2_orchestrator_cycle(page, state=self._state, notify=print)
+
+
+def scheduler_loop(
+    tasks,
+    inflight: Inflight,
+    stopped: threading.Event,
+    *,
+    v2_start_all_done: threading.Event | None = None,
+) -> None:
+    from travian.v2.live_runner import is_v2_live_enabled
+
+    v2_live = is_v2_live_enabled()
     last_alert_retry = 0.0
+    v2_boot_enqueued = False
     while not stopped.is_set():
         try:
             enqueue_due(tasks, inflight)
         except Exception as error:
             print(f"scheduler failed: {error}")
+        if v2_live and (not v2_boot_enqueued or (v2_start_all_done is not None and v2_start_all_done.is_set())):
+            key = "v2:orchestrator"
+            if inflight.try_acquire(key):
+                if v2_start_all_done is not None:
+                    v2_start_all_done.clear()
+                v2_boot_enqueued = True
+                tasks.put({
+                    "function": "v2_orchestrator",
+                    "params": {},
+                    "requester": {"kind": "v2", "name": "v2_orchestrator"},
+                    "inflight": key,
+                })
+                print("queued v2_orchestrator")
         now = time.monotonic()
-        if now - last_alert_retry >= 60.0:
+        if not v2_live and now - last_alert_retry >= 60.0:
             last_alert_retry = now
             try:
                 _retry_due_player_pause_alerts()
@@ -387,31 +429,48 @@ def scheduler_loop(tasks, inflight: Inflight, stopped: threading.Event) -> None:
 
 
 def main() -> None:
+    from travian.v2.live_runner import V1_SUPPRESSED_AUTOMATIONS, is_v2_live_enabled
+
+    v2_live = is_v2_live_enabled()
     tasks = PersistentFairQueue()
     results: queue.Queue = queue.Queue()
     inflight = Inflight()
     tasks.restore_inflight(inflight)
     stopped = threading.Event()
+    v2_start_all_done = threading.Event()
 
-    # The farm check runs at once after login: its start-up troop check closes rows
-    # the troops cannot cover, then the send lane starts.
-    def check_now(data):
-        data["clocks"]["farm_list"] = 0
+    if v2_live:
+        print("[v2] TRAVIAN_V2_LIVE=1 enabled: suppressing v1 farm/oasis/dead_farm writers")
+        for fn_name in V1_SUPPRESSED_AUTOMATIONS:
+            FUNCTIONS[fn_name] = _V2SkipStub(fn_name)
+        FUNCTIONS["v2_orchestrator"] = _V2OrchestratorFeature()
+        sender = threading.Thread(
+            target=lambda: __import__("travian.v2.live_runner", fromlist=["v2_sender_loop"]).v2_sender_loop(
+                stopped, start_all_done=v2_start_all_done, notify=print
+            ),
+            name="v2-sender",
+            daemon=True,
+        )
+    else:
+        # The farm check runs at once after login: its start-up troop check closes rows
+        # the troops cannot cover, then the send lane starts.
+        def check_now(data):
+            data["clocks"]["farm_list"] = 0
 
-    update(check_now)
+        update(check_now)
 
-    def farm_alert(text: str) -> None:
-        results.put({
-            "task": {"function": "farm_list", "requester": {"kind": "automation", "name": "farm_list"}},
-            "result": {"alert_text": text},
-        })
+        def farm_alert(text: str) -> None:
+            results.put({
+                "task": {"function": "farm_list", "requester": {"kind": "automation", "name": "farm_list"}},
+                "result": {"alert_text": text},
+            })
 
-    sender = threading.Thread(
-        target=send_loop,
-        args=(stopped, LANE, farm_alert),
-        name="farm-send",
-        daemon=True,
-    )
+        sender = threading.Thread(
+            target=send_loop,
+            args=(stopped, LANE, farm_alert),
+            name="farm-send",
+            daemon=True,
+        )
     poller = threading.Thread(
         target=telegram_loop,
         args=(tasks, results, inflight, stopped),
@@ -421,6 +480,7 @@ def main() -> None:
     scheduler = threading.Thread(
         target=scheduler_loop,
         args=(tasks, inflight, stopped),
+        kwargs={"v2_start_all_done": v2_start_all_done if v2_live else None},
         name="scheduler",
         daemon=True,
     )

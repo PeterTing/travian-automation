@@ -9,9 +9,14 @@ from travian.store import load, update
 
 
 def enqueue_due(tasks, inflight, now: float | None = None) -> None:
+    from travian.v2.live_runner import V1_SUPPRESSED_AUTOMATIONS, is_v2_live_enabled
+
     now = time.time() if now is None else now
     config = load()
+    v2_live = is_v2_live_enabled()
     for module in AUTOMATIONS.values():
+        if v2_live and module.name in V1_SUPPRESSED_AUTOMATIONS:
+            continue
         task = module.run(config, now)
         if task is None:
             continue
