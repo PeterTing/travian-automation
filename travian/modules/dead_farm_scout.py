@@ -571,7 +571,7 @@ def scout_outstanding(target: dict | None, ts: float) -> bool:
     backoff). Requeueing such a target with next_scout_after=None makes the dispatcher send
     a second scout before the first one reports (live -69|62: defense scouts reported at
     01:48, 03:18 and 04:30 on 2026-12-31 for one stale-intel requeue). Long cooldowns
-    (more than a day ahead) are not an outstanding scout.
+    (beyond the in-flight deadline, e.g. 168h) are not an outstanding scout.
     """
     if not target:
         return False
@@ -584,7 +584,10 @@ def scout_outstanding(target: dict | None, ts: float) -> bool:
         pending = float(pending)
     except (TypeError, ValueError):
         return False
-    return float(ts) < pending <= float(ts) + 24 * 3600.0
+    # The in-flight deadline is SCOUT_INFLIGHT_HOURS (30h) after dispatch; a 24h bound treated
+    # every fresh dispatch as a cooldown, so the requeue still re-sent scouts every ~67 minutes.
+    horizon = max(SCOUT_INFLIGHT_HOURS, SCOUT_SEND_FAIL_BACKOFF_HOURS, SCOUT_OUTGOING_RECHECK_HOURS) * 3600.0 + 300.0
+    return float(ts) < pending <= float(ts) + horizon
 
 
 def is_cranny_hold_reason(reason: str | None) -> bool:

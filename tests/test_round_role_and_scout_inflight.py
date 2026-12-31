@@ -70,12 +70,14 @@ class ScoutInFlightTests(unittest.TestCase):
         now = 1000.0
         self.assertTrue(scout_outstanding({"state": "scout_def_queued", "next_scout_after": now + 3600}, now))
         self.assertTrue(scout_outstanding({"state": "scout_res_queued", "next_scout_after": now + 600}, now))
+        # A fresh dispatch has a 30h in-flight deadline; it is outstanding, not a cooldown.
+        self.assertTrue(scout_outstanding({"state": "scout_def_queued", "next_scout_after": now + 30 * 3600}, now))
 
     def test_not_outstanding_when_never_sent_expired_or_long_cooldown(self):
         now = 1000.0
         self.assertFalse(scout_outstanding({"state": "scout_def_queued", "next_scout_after": None}, now))
         self.assertFalse(scout_outstanding({"state": "scout_def_queued", "next_scout_after": now - 1}, now))
-        self.assertFalse(scout_outstanding({"state": "scout_res_queued", "next_scout_after": now + 30 * 3600}, now))
+        self.assertFalse(scout_outstanding({"state": "scout_res_queued", "next_scout_after": now + 168 * 3600}, now))
         self.assertFalse(scout_outstanding({"state": "scouted_ready", "next_scout_after": now + 600}, now))
 
     def test_stale_requeue_skips_inflight_targets_in_source(self):
@@ -88,6 +90,55 @@ class ScoutInFlightTests(unittest.TestCase):
         window = src[i:i + 1200]
         self.assertIn("_scout_outstanding(_ct, ts)", window)
         self.assertLess(window.index("_scout_outstanding"), window.index("next_scout_after=None"))
+
+
+class ParkUnreadyRowsTests(unittest.TestCase):
+    def _db(self, states):
+        import sqlite3
+        fd, path = tempfile.mkstemp(suffix=".sqlite3")
+        os.close(fd)
+        c = sqlite3.connect(path)
+        c.execute("CREATE TABLE dead_farm_targets (x INT, y INT, state TEXT)")
+        for (x, y), st in states.items():
+            c.execute("INSERT INTO dead_farm_targets VALUES (?,?,?)", (x, y, st))
+        c.commit(); c.close()
+        return path
+
+    def test_unready_rows_move_to_pending_before_open(self):
+        path = self._db({(1, 1): "scouted_ready", (2, 2): "scout_res_queued"})
+        rows = [
+            {"list_id": "10", "slot_id": 1, "x": 1, "y": 1, "active": False},
+            {"list_id": "10", "slot_id": 2, "x": 2, "y": 2, "active": False},
+        ]
+        lists = [
+            {"id": 10, "name": "auto-tier-low", "village_id": 5},
+            {"id": 11, "name": "auto-dead-pending", "village_id": 5},
+        ]
+        moves = []
+        summary = {"moved": [], "errors": []}
+        try:
+            with mock.patch("travian.modules.dead_farm_map.DEFAULT_DB_PATH", path):
+                ok = farm_manager._park_unready_rows(
+                    None, "10", rows, lists, summary,
+                    lambda page, a, sid, b: moves.append((a, sid, b)) or (True, ""),
+                )
+        finally:
+            os.unlink(path)
+        self.assertTrue(ok)
+        self.assertEqual(moves, [(10, 2, 11)])
+        self.assertEqual(rows[1]["list_id"], "11")
+
+    def test_open_is_deferred_without_a_holding_list(self):
+        path = self._db({(2, 2): "scout_def_queued"})
+        rows = [{"list_id": "10", "slot_id": 2, "x": 2, "y": 2, "active": False}]
+        lists = [{"id": 10, "name": "auto-tier-low", "village_id": 5}]
+        try:
+            with mock.patch("travian.modules.dead_farm_map.DEFAULT_DB_PATH", path):
+                ok = farm_manager._park_unready_rows(None, "10", rows, lists, {"moved": [], "errors": []},
+                                                     lambda *a: (True, ""))
+        finally:
+            os.unlink(path)
+        self.assertFalse(ok)
 
 
 class RefusedWritesCheckTests(unittest.TestCase):

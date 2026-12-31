@@ -276,6 +276,7 @@ def plan_lists_by_troops(
 
 
 MAX_WHOLE_LIST_TOGGLES_PER_PASS = 2
+COVERAGE_REOPEN_MIN_AGE = 30 * 60
 MAX_UPSIZES_PER_PASS = 16
 MAX_ADMITS_PER_PASS = 10
 
@@ -946,7 +947,13 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                     if sl.get("active"):
                         continue
                     key = row_key(sl)
-                    if ((state.get("closed") or {}).get(key) or {}).get("reason") != "oasis_coverage":
+                    _cov = (state.get("closed") or {}).get(key) or {}
+                    if _cov.get("reason") != "oasis_coverage":
+                        continue
+                    # A row closed for coverage is not queued for reopen in the same half hour:
+                    # the pass that just closed it for lack of troops re-queued it at once, and
+                    # the clearing it needs was never affordable (clear_queue grew to 229).
+                    if now_cov - float(_cov.get("at") or 0) < COVERAGE_REOPEN_MIN_AGE:
                         continue
                     closed_cov.append(sl)
                 closed_cov.sort(key=lambda sl: float(sl.get("distance") or 0))
@@ -1313,10 +1320,13 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
 
             # Opens follow this village's efficiency ranking, not list ids, so a
             # high-id list such as #2287 is never starved behind lower ids.
+            # Rank among this village's farm lists only: counting oasis rows put #2287 behind
+            # 57 oasis rows of 09-3C, so it sorted after every other village's lists.
             eff_rank = {
                 str(_iid): _pos
-                for _pos, (_kind, _iid, _eff) in enumerate(plan_u.get("ranked_items") or [])
-                if _kind == "farm_list"
+                for _pos, _iid in enumerate(
+                    _iid for (_kind, _iid, _eff) in (plan_u.get("ranked_items") or []) if _kind == "farm_list"
+                )
             }
             for lid, action in plan_u["farm_decisions"].items():
                 rows_l = rows_by_list.get(lid) or []
@@ -1361,6 +1371,11 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                         print(f"farm manager switched village={_vid} for list={lid}", flush=True)
             except Exception as exc:
                 print(f"farm manager village switch failed list={lid} {type(exc).__name__}", flush=True)
+            if action == "open":
+                if not _park_unready_rows(page, str(lid), rows_l, lists, summary, move_slot_via_edit):
+                    print(f"farm manager open deferred list={lid} reason=unready_rows_without_holding_list", flush=True)
+                    return
+                rows_l = rows_by_list[lid] = [r for r in rows_l if str(r.get("list_id")) == str(lid)]
             _ok = _apply_whole_list_state(page, str(lid), rows_l, action, summary, flmod, state=state)
             _after_active = sum(1 for r in rows_l if r.get("active"))
             print(
@@ -1394,18 +1409,6 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
 
         if close_toggles or planned_oasis_closes:
             _safe_checkpoint("farm_manager:closes_done")
-
-        # 5b. Execute whole-list OPENS (mixed convergence uncapped; non-mixed capped at 2/pass).
-        # The cap is per village: one village's opens never use up another village's turn.
-        non_mixed_toggles: dict[int, int] = {}
-        for mixed_rank, _act_rank, _eff_pos, _neg_act, lid, action, _vid in open_toggles:
-            capped_open = mixed_rank != 0 and action == "open"
-            if capped_open and non_mixed_toggles.get(_vid, 0) >= MAX_WHOLE_LIST_TOGGLES_PER_PASS:
-                continue
-            _run_toggle(lid, action)
-            if capped_open:
-                non_mixed_toggles[_vid] = non_mixed_toggles.get(_vid, 0) + 1
-            _safe_checkpoint(f"farm_manager:{action}:{lid}")
 
         # Attack floor: a low-attack unit is never left at 1.
         from travian.modules.troop_gateway import unit_attack_floor
@@ -1506,6 +1509,21 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             surplus_by_vid=village_surplus_steady,
         )
 
+        # 8. (was 5b) Whole-list OPENS run last, so floor, upsize and admission run every pass even
+        #    when a pass is sliced; a 32-row open takes about four minutes of UI work.
+        # Execute whole-list OPENS (mixed convergence uncapped; non-mixed capped at 2/pass).
+        # The cap is per village: one village's opens never use up another village's turn.
+        non_mixed_toggles: dict[int, int] = {}
+        for mixed_rank, _act_rank, _eff_pos, _neg_act, lid, action, _vid in open_toggles:
+            capped_open = mixed_rank != 0 and action == "open"
+            if capped_open and non_mixed_toggles.get(_vid, 0) >= MAX_WHOLE_LIST_TOGGLES_PER_PASS:
+                continue
+            _run_toggle(lid, action)
+            if capped_open:
+                non_mixed_toggles[_vid] = non_mixed_toggles.get(_vid, 0) + 1
+            _safe_checkpoint(f"farm_manager:{action}:{lid}")
+
+
     print(
         f"farm manager deleted={len(summary['deleted'])} moved={len(summary['moved'])} "
         f"opened={len(summary['opened'])} closed={len(summary['closed'])} upsized={len(summary['upsized'])} "
@@ -1513,6 +1531,62 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
         flush=True,
     )
     return summary
+
+
+UNREADY_TARGET_STATES = ("candidate", "scout_def_queued", "scout_res_queued")
+
+
+def _park_unready_rows(page, lid: str, rows: list[dict], lists: list[dict], summary: dict, move_fn) -> bool:
+    """Before a whole-list open, move rows still waiting for scout intel to the village's
+    pending (待偵查) or waiting list, so the open never raids a target without intel and the
+    list is not left mixed by rows the admission gateway refuses. False: some unready row
+    could not be parked, so the list must not be opened yet."""
+    import sqlite3
+    try:
+        from travian.modules.dead_farm_map import DEFAULT_DB_PATH
+        db = sqlite3.connect(f"file:{DEFAULT_DB_PATH}?mode=ro", uri=True, timeout=10)
+    except Exception:
+        return True
+    try:
+        unready = []
+        for sl in rows:
+            if sl.get("active"):
+                continue
+            xy = _xy(sl)
+            if xy is None:
+                continue
+            row = db.execute("SELECT state FROM dead_farm_targets WHERE x=? AND y=?", xy).fetchone()
+            if row is not None and str(row[0] or "") in UNREADY_TARGET_STATES:
+                unready.append(sl)
+    finally:
+        db.close()
+    if not unready:
+        return True
+    vid = next((fl.get("village_id") for fl in lists or [] if str(fl.get("id")) == str(lid)), None)
+    dest = None
+    for wanted in ("auto-dead-pending", "auto-dead-waiting"):
+        dest = next(
+            (fl for fl in lists or [] if fl.get("village_id") == vid and str(fl.get("name") or "") == wanted),
+            None,
+        )
+        if dest is not None:
+            break
+    if dest is None:
+        return False
+    ok_all = True
+    for sl in unready:
+        ok, why = move_fn(page, int(lid), sl.get("slot_id"), int(dest["id"]))
+        if ok:
+            sl["list_id"] = str(dest["id"])
+            summary["moved"].append(f"unready {sl.get('x')}|{sl.get('y')} -> {dest.get('name')}")
+            print(
+                f"farm manager parked unready row list={lid} {sl.get('x')}|{sl.get('y')} -> {dest.get('name')}#{dest['id']}",
+                flush=True,
+            )
+        else:
+            ok_all = False
+            summary["errors"].append(f"park_unready:{lid}:{sl.get('x')}|{sl.get('y')}:{why}")
+    return ok_all
 
 
 def _release_waiting(page, lists, slots, info, summary, move_fn, disabled_row) -> None:

@@ -113,6 +113,10 @@ MAX_GAP_SECONDS = 11 * 60
 MINS_IN_NAME = re.compile(r"(\d+)\s*mins?", re.IGNORECASE)
 
 
+# Planned (optional) oasis reopens still waiting for a clearing wave after this long go back to the manager.
+CLEAR_PLANNED_MAX_AGE = 3 * 3600
+
+
 def minutes_from_name(list_name: str) -> int | None:
     match = MINS_IN_NAME.search(list_name or "")
     return int(match.group(1)) if match else None
@@ -3533,6 +3537,7 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
         queue = state.setdefault("clear_queue", {})
         disabled = disabled_farm_list_ids(lists)
         current = {row_key(slot): slot for slot in slots}
+        expired_planned: list[str] = []
         for key in list(queue):
             slot = current.get(key)
             lid = str(key).split(":", 1)[0]
@@ -3544,6 +3549,21 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
             closed = (state.get("closed") or {}).get(key) or {}
             if not slot.get("active") and closed.get("reason") in ("ownership", "admission", "troops_unavailable", "oasis_coverage"):
                 queue.pop(key, None)
+                continue
+            entry = queue.get(key) or {}
+            # A planned reopen (row was not active) is optional: the village manager queued it
+            # when the row fitted. If it still has no clearing after CLEAR_PLANNED_MAX_AGE the
+            # village cannot afford it; hand it back to the manager as a coverage close so a
+            # later pass re-queues it when troops really fit. The row stays closed until cleared.
+            if (
+                entry.get("planned") and not entry.get("was_active") and not slot.get("active")
+                and time.time() - float(entry.get("queued_at") or 0) > CLEAR_PLANNED_MAX_AGE
+            ):
+                queue.pop(key, None)
+                state.setdefault("closed", {})[key] = {"reason": "oasis_coverage", "at": time.time()}
+                expired_planned.append(key)
+        if expired_planned:
+            print(f"farm clear queue returned {len(expired_planned)} stale planned reopens to the manager", flush=True)
 
         # Round-robin across lists in small batches, prioritizing unattempted red-sword
         # (was_active=True) entries first so no single list can starve other villages.
