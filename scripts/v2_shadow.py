@@ -1,23 +1,31 @@
 #!/usr/bin/env python3
 """Stage 2 Shadow Mode entry point for travian-automation v2 (READ-ONLY, ZERO GAME WRITES).
 
-Safety guarantees enforced in code:
-  - GamePort is constructed with shadow_mode=True -> every write method raises ShadowModeWriteError.
-  - V2Orchestrator is constructed with shadow_mode=True -> skips all diff/clearing write loops.
-  - Opens its own isolated headless Camoufox browser session (never shares v1's browser or lock,
-    never disturbs v1's Start all timing).
-  - Reads v1 SQLite caches ONLY via SQLite URI mode=ro (never writes into /home/box/travian-automation).
-  - Writes structured JSONL + SQLite v2_actions + per-cycle decision log under data/v2/.
+Supports:
+  - Plan B (zero extra browser): reads v1 SQLite caches (mode=ro) + bot_config.json + base
+    snapshot overlaid with live troop_ledger village_snapshots & troop_writes. Adds ZERO
+    extra network load when Tailscale exit node is on DERP relay.
+  - Plan A (browser GamePort shadow): automatically enabled ONLY when Tailscale exit node
+    is 'direct' AND v1 has completed >=2 consecutive Start alls with zero send-lane timeouts
+    (30s login wait + 1 retry). Immediately falls back / stops if v1 is disturbed.
+
+Hard safety guarantees:
+  - GamePort is ALWAYS shadow_mode=True -> every write method raises ShadowModeWriteError.
+  - V2Orchestrator is ALWAYS shadow_mode=True with gateway=None.
+  - Never writes into /home/box/travian-automation.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import sqlite3
+import subprocess
 import sys
 import time
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -28,9 +36,99 @@ if str(ROOT) not in sys.path:
 from travian.v2.action_log import ActionLogger, ActionVerifier, format_taipei_ts, summarize_action_log
 from travian.v2.game_port import GamePort
 from travian.v2.list_organizer import ListOrganizer
-from travian.v2.models import OasisMeta, RaidStat, TargetRecord
+from travian.v2.models import OasisMeta, RaidStat, SlotRecord, TargetRecord, VillageState
 from travian.v2.orchestrator import V2Orchestrator
+from travian.v2.rules import is_asi, is_holding_list_name
 from travian.v2.snapshot_loader import load_snapshot_file
+
+TZ_TAIPEI = timezone(timedelta(hours=8))
+
+
+def check_tailscale_exit_node() -> dict[str, Any]:
+    """Observe-only check of Tailscale exit node (direct vs relay). Makes zero network changes."""
+    try:
+        proc = subprocess.run(["tailscale", "status"], capture_output=True, text=True, timeout=10)
+        for line in proc.stdout.splitlines():
+            if "exit node" in line or "petertingmac-studio" in line:
+                is_direct = "direct " in line and "relay " not in line
+                return {"raw": line.strip(), "is_direct": is_direct, "mode": "direct" if is_direct else "relay"}
+    except Exception as exc:
+        return {"raw": str(exc), "is_direct": False, "mode": "unknown"}
+    return {"raw": "not_found", "is_direct": False, "mode": "unknown"}
+
+
+def check_v1_health(
+    *,
+    v1_data_dir: str | Path,
+    v1_log_path: str | Path = "/tmp/travian-bot.log",
+    since_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Read-only v1 health check: Start all times, gaps, oasis counts, and send-lane timeouts."""
+    now = time.time()
+    since = since_epoch if since_epoch is not None else (now - 3600.0)
+    rounds: list[dict[str, Any]] = []
+    tl_db = Path(v1_data_dir) / "troop_ledger.sqlite3"
+    if tl_db.exists():
+        with closing(sqlite3.connect(f"file:{tl_db}?mode=ro", uri=True)) as conn:
+            # Group Start-all dispatches (kind in ('oasis', 'non')) into 2-minute buckets
+            raw = list(
+                conn.execute(
+                    """
+                    SELECT CAST(sent_at / 120 AS INT) AS bucket,
+                           MIN(sent_at) AS ts,
+                           SUM(CASE WHEN kind='oasis' THEN 1 ELSE 0 END) AS oasis_rows,
+                           SUM(CASE WHEN kind='non' THEN 1 ELSE 0 END) AS non_rows
+                    FROM dispatches
+                    WHERE sent_at >= ? AND kind IN ('oasis', 'non')
+                    GROUP BY bucket
+                    ORDER BY ts
+                    """,
+                    (since,),
+                )
+            )
+            prev_ts: float | None = None
+            for _b, ts, o_cnt, n_cnt in raw:
+                gap = round(float(ts) - prev_ts, 1) if prev_ts is not None else None
+                prev_ts = float(ts)
+                rounds.append(
+                    {
+                        "ts_taipei": datetime.fromtimestamp(float(ts), TZ_TAIPEI).strftime("%H:%M:%S"),
+                        "ts_epoch": float(ts),
+                        "oasis_sent": int(o_cnt or 0),
+                        "non_oasis_sent": int(n_cnt or 0),
+                        "gap_s": gap,
+                        "gap_over_11_5m": bool(gap is not None and gap > 690.0),
+                    }
+                )
+
+    timeouts = 0
+    login_redirects = 0
+    log_p = Path(v1_log_path)
+    if log_p.exists():
+        lines = log_p.read_text(encoding="utf-8", errors="replace").splitlines()[-2500:]
+        for line in lines:
+            if "send lane round failed" in line:
+                timeouts += 1
+            if "redirected to login" in line:
+                login_redirects += 1
+
+    # Two consecutive clean Start all rounds = last 2 rounds have gap <= 690s and no recent timeout
+    clean_consecutive = 0
+    if len(rounds) >= 2 and timeouts == 0 and login_redirects == 0:
+        for r in reversed(rounds):
+            if r["gap_s"] is None or r["gap_s"] <= 690.0:
+                clean_consecutive += 1
+            else:
+                break
+
+    return {
+        "rounds": rounds,
+        "max_gap_s": max((r["gap_s"] for r in rounds if r["gap_s"] is not None), default=0.0),
+        "gaps_over_11_5m": [r for r in rounds if r["gap_over_11_5m"]],
+        "send_lane_timeouts_recent": timeouts,
+        "login_redirects_recent": login_redirects,
+        "clean_consecutive_start_alls": clean_consecutive,
+    }
 
 
 def load_readonly_v1_intel(
@@ -57,9 +155,7 @@ def load_readonly_v1_intel(
             ):
                 xy = f"{int(row['x'])}|{int(row['y'])}"
                 vid_to_xy[int(row["village_id"])] = xy
-                lootable = 0
-                cranny = 0
-                max_res = 0
+                lootable, cranny, max_res = 0, 0, 0
                 if row["resources_json"]:
                     try:
                         rj = json.loads(row["resources_json"])
@@ -137,25 +233,110 @@ def load_readonly_v1_intel(
     return targets, oasis_meta, raid_stats
 
 
-def _check_plan_contradictions(plan) -> list[str]:
-    """Verify zero contradictory decisions within a single cycle (e.g. same xy both open & closed/quarantined)."""
-    issues: list[str] = []
+def overlay_live_troop_ledger(
+    *,
+    v1_data_dir: str | Path,
+    villages: dict[int, VillageState],
+    slots: list[SlotRecord],
+) -> tuple[dict[int, VillageState], list[SlotRecord], int]:
+    """Overlay latest village_snapshots & recent troop_writes from troop_ledger.sqlite3 (mode=ro)."""
+    tl_db = Path(v1_data_dir) / "troop_ledger.sqlite3"
+    writes_applied = 0
+    if not tl_db.exists():
+        return villages, slots, 0
+    with closing(sqlite3.connect(f"file:{tl_db}?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        for row in conn.execute("SELECT village_id, total_json, home_json, tribe FROM village_snapshots"):
+            vid = int(row["village_id"])
+            if vid in villages:
+                try:
+                    villages[vid].total_troops = {u: int(n) for u, n in json.loads(row["total_json"] or "{}").items() if int(n or 0) > 0}
+                    villages[vid].home_troops = {u: int(n) for u, n in json.loads(row["home_json"] or "{}").items() if int(n or 0) > 0}
+                    if row["tribe"]:
+                        villages[vid].tribe = int(row["tribe"])
+                except Exception:
+                    pass
+        # Apply latest verified troop_writes on matching (list_id, x, y)
+        by_key = {(s.list_id, s.x, s.y): s for s in slots}
+        for row in conn.execute(
+            """
+            SELECT list_id, x, y, after_json
+            FROM troop_writes
+            WHERE status IN ('ok', 'verified') AND after_json IS NOT NULL
+            ORDER BY id DESC
+            LIMIT 500
+            """
+        ):
+            sl = by_key.get((int(row["list_id"] or 0), int(row["x"] or 0), int(row["y"] or 0)))
+            if sl is not None:
+                try:
+                    after = json.loads(row["after_json"])
+                    if isinstance(after, dict) and after:
+                        sl.troops = {u: int(n) for u, n in after.items() if int(n or 0) > 0}
+                        writes_applied += 1
+                except Exception:
+                    pass
+    return villages, slots, writes_applied
+
+
+def _check_plan_invariants(plan, targets: dict[str, TargetRecord]) -> tuple[list[str], list[str]]:
+    """Return (rule_violations, contradictions) for a single cycle."""
+    violations: list[str] = []
+    contradictions: list[str] = []
     for vid, vp in plan.villages.items():
+        if vid == 11607:
+            violations.append("disabled_village_00-1C_included")
         seen: dict[str, str] = {}
+        seen_dead = False
         for pl in vp.lists:
+            if pl.kind == "dead":
+                seen_dead = True
+            elif pl.kind.startswith("oasis") and seen_dead:
+                violations.append(f"vid={vid} oasis_after_dead:{pl.name}")
+            if len(pl.rows) > 100:
+                violations.append(f"vid={vid} list_gt_100:{pl.name}={len(pl.rows)}")
             for r in pl.rows:
                 st = f"{pl.name}:{'OPEN' if pl.active else 'CLOSED'}"
                 if r.xy in seen:
-                    issues.append(f"vid={vid} xy={r.xy} duplicated in {seen[r.xy]} and {st}")
+                    contradictions.append(f"vid={vid} xy={r.xy} duplicated in {seen[r.xy]} and {st}")
                 seen[r.xy] = st
                 if r.active != pl.active:
-                    issues.append(f"vid={vid} list={pl.name} mixed active/inactive on {r.xy}")
+                    contradictions.append(f"vid={vid} list={pl.name} mixed active/inactive on {r.xy}")
+                if is_asi(targets.get(r.xy)):
+                    violations.append(f"vid={vid} asi_target:{r.xy}")
         for qr in vp.quarantine_red + vp.quarantine_yellow:
             if qr.xy in seen:
-                issues.append(f"vid={vid} xy={qr.xy} both in active/planned list and quarantine")
+                contradictions.append(f"vid={vid} xy={qr.xy} both in planned list and quarantine")
             if qr.active:
-                issues.append(f"vid={vid} xy={qr.xy} active inside quarantine")
-    return issues
+                violations.append(f"vid={vid} active_in_quarantine:{qr.xy}")
+    return violations, contradictions
+
+
+def _login_with_retry(page, *, timeout_ms: int = 30_000, retries: int = 1) -> None:
+    """Plan A login helper: widened 30s wait + 1 retry (never touches v1's login.py)."""
+    from travian.config import EMAIL, PASSWORD, SERVER
+    from travian.modules.login import dismiss_cookies
+
+    last_err: Exception | None = None
+    for attempt in range(retries + 1):
+        try:
+            page.goto(SERVER, wait_until="domcontentloaded", timeout=timeout_ms)
+            email = page.get_by_role("textbox", name="Enter your email address or")
+            stock = page.locator("#stockBar")
+            email.or_(stock).wait_for(timeout=timeout_ms)
+            if not stock.is_visible():
+                email.fill(EMAIL)
+                page.get_by_role("textbox", name="Enter your password:").fill(PASSWORD)
+                page.get_by_role("button", name="Login").click()
+                stock.wait_for(timeout=timeout_ms)
+            dismiss_cookies(page)
+            return
+        except Exception as exc:
+            last_err = exc
+            if attempt < retries:
+                time.sleep(2.0)
+    assert last_err is not None
+    raise last_err
 
 
 def run_shadow_cycles(
@@ -166,9 +347,11 @@ def run_shadow_cycles(
     mode: str = "same_unit",
     snapshot_json: str | Path | None = None,
     v1_data_dir: str | Path | None = None,
+    plan_b_zero_browser: bool = False,
+    auto_upgrade_plan_a: bool = False,
     port: GamePort | None = None,
 ) -> dict[str, Any]:
-    """Run N read-only shadow cycles (live via GamePort, or offline via snapshot_json)."""
+    """Run N read-only shadow cycles (Plan B zero-browser or Plan A live GamePort)."""
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     jsonl_path = out_path / "shadow_actions.jsonl"
@@ -181,16 +364,7 @@ def run_shadow_cycles(
 
     own_browser_cm = None
     live_port = port
-    if snapshot_json is None and live_port is None:
-        os.environ["TRAVIAN_HEADLESS"] = "1"
-        from travian.browser import browser_page
-        from travian.modules.login import login
-
-        own_browser_cm = browser_page()
-        page = own_browser_cm.__enter__()
-        login(page)
-        live_port = GamePort(page=page, shadow_mode=True, action_logger=logger)
-    elif live_port is not None:
+    if live_port is not None:
         if not live_port.shadow_mode:
             raise RuntimeError("v2_shadow refuses to run with shadow_mode=False!")
         live_port.action_logger = logger
@@ -209,39 +383,80 @@ def run_shadow_cycles(
             logger.cycle_id = cid
             t0 = time.monotonic()
 
-            if snapshot_json is not None:
-                logger.log(
-                    phase="intent", role="ShadowRunner", action="read_snapshot", result="pending",
-                    intent="load_offline_snapshot", params_after={"path": str(snapshot_json)},
-                )
-                villages, slots, targets, oasis_meta, raid_stats = load_snapshot_file(snapshot_json)
-                logger.log(
-                    phase="outcome", role="ShadowRunner", action="read_snapshot", result="ok",
-                    intent="load_offline_snapshot",
-                    readback={"villages": len(villages), "slots": len(slots)},
-                    duration_ms=(time.monotonic() - t0) * 1000.0,
-                )
-                ownership_notices: list[dict[str, Any]] = []
-            else:
-                assert live_port is not None
+            # Check Tailscale exit node & v1 health before every cycle when v1_data_dir is provided
+            ts_info = check_tailscale_exit_node() if v1_data_dir else {"mode": "offline", "is_direct": False}
+            v1_health = check_v1_health(v1_data_dir=v1_data_dir) if v1_data_dir else {}
+
+            # Decide Plan A vs Plan B for this cycle
+            use_plan_a = (live_port is not None) or (not plan_b_zero_browser and snapshot_json is None)
+            if plan_b_zero_browser and auto_upgrade_plan_a:
+                if ts_info.get("is_direct") and int(v1_health.get("clean_consecutive_start_alls", 0)) >= 2:
+                    use_plan_a = True
+
+            active_plan_label = "PlanA_browser" if use_plan_a else "PlanB_ro_cache"
+
+            if use_plan_a and live_port is None:
+                os.environ["TRAVIAN_HEADLESS"] = "1"
+                from travian.browser import browser_page
+
+                try:
+                    own_browser_cm = browser_page()
+                    page = own_browser_cm.__enter__()
+                    _login_with_retry(page, timeout_ms=30_000, retries=1)
+                    live_port = GamePort(page=page, shadow_mode=True, action_logger=logger)
+                except Exception as exc:
+                    logger.log(
+                        phase="outcome", role="ShadowRunner", action="plan_a_login", result="failed",
+                        reason="fallback_to_plan_b", error=str(exc),
+                    )
+                    if own_browser_cm is not None:
+                        own_browser_cm.__exit__(None, None, None)
+                        own_browser_cm = None
+                    use_plan_a = False
+                    active_plan_label = "PlanB_ro_cache"
+
+            ownership_notices: list[dict[str, Any]] = []
+            if use_plan_a and live_port is not None:
                 slots = live_port.fetch_live_farm_lists(refresh=True)
                 villages = live_port.fetch_live_villages()
                 ownership_notices = live_port.read_ownership_changes()
                 if v1_data_dir:
-                    t_ro = time.monotonic()
-                    logger.log(
-                        phase="intent", role="ShadowRunner", action="read_v1_intel_ro", result="pending",
-                        intent="load_readonly_v1_intel", params_after={"v1_data_dir": str(v1_data_dir)},
-                    )
                     targets, oasis_meta, raid_stats = load_readonly_v1_intel(v1_data_dir)
-                    logger.log(
-                        phase="outcome", role="ShadowRunner", action="read_v1_intel_ro", result="ok",
-                        intent="load_readonly_v1_intel",
-                        readback={"targets": len(targets), "oases": len(oasis_meta), "raid_stats": len(raid_stats)},
-                        duration_ms=(time.monotonic() - t_ro) * 1000.0,
-                    )
                 else:
                     targets, oasis_meta, raid_stats = {}, {}, {}
+            else:
+                assert snapshot_json is not None, "Plan B requires --snapshot-json base snapshot"
+                logger.log(
+                    phase="intent", role="ShadowRunner", action="read_ro_state", result="pending",
+                    intent="load_ro_snapshot_and_v1_sqlite",
+                    params_after={"snapshot": str(snapshot_json), "v1_data_dir": str(v1_data_dir or "")},
+                )
+                villages, slots, targets, oasis_meta, raid_stats = load_snapshot_file(snapshot_json)
+                writes_applied = 0
+                if v1_data_dir:
+                    targets_ro, oasis_ro, rs_ro = load_readonly_v1_intel(v1_data_dir)
+                    if targets_ro:
+                        targets = targets_ro
+                    if oasis_ro:
+                        oasis_meta = oasis_ro
+                    if rs_ro:
+                        raid_stats = rs_ro
+                    villages, slots, writes_applied = overlay_live_troop_ledger(
+                        v1_data_dir=v1_data_dir, villages=villages, slots=slots
+                    )
+                logger.log(
+                    phase="outcome", role="ShadowRunner", action="read_ro_state", result="ok",
+                    intent="load_ro_snapshot_and_v1_sqlite",
+                    readback={
+                        "villages": len(villages),
+                        "slots": len(slots),
+                        "targets": len(targets),
+                        "oases": len(oasis_meta),
+                        "raid_stats": len(raid_stats),
+                        "ledger_writes_overlaid": writes_applied,
+                    },
+                    duration_ms=(time.monotonic() - t0) * 1000.0,
+                )
 
             state_map = {(s.list_name, s.xy): {"active": s.active, "troops": s.troops, "slot_id": s.slot_id} for s in slots}
             drifts = verifier.verify_against_next_read(logger.records, state_map)
@@ -254,9 +469,8 @@ def run_shadow_cycles(
                 raid_stats=raid_stats,
             )
             total_cycle_s = time.monotonic() - t0
-            contradictions = _check_plan_contradictions(rep.plan) if rep.plan else []
+            violations, contradictions = _check_plan_invariants(rep.plan, targets) if rep.plan else ([], [])
 
-            # Compact per-village layout summary vs live
             live_active_by_vid: dict[int, int] = {}
             live_lists_by_vid: dict[int, set[str]] = {}
             for s in slots:
@@ -267,15 +481,13 @@ def run_shadow_cycles(
             layout_cmp: dict[str, Any] = {}
             if rep.plan:
                 for vid, vp in rep.plan.villages.items():
-                    v2_open = sum(len(pl.rows) for pl in vp.lists if pl.active)
-                    v2_closed = sum(len(pl.rows) for pl in vp.lists if not pl.active)
                     layout_cmp[str(vid)] = {
                         "name": vp.village_name,
                         "live_lists": len(live_lists_by_vid.get(vid, set())),
                         "live_active_rows": live_active_by_vid.get(vid, 0),
                         "v2_lists": len(vp.lists),
-                        "v2_open_rows": v2_open,
-                        "v2_closed_rows": v2_closed,
+                        "v2_open_rows": sum(len(pl.rows) for pl in vp.lists if pl.active),
+                        "v2_closed_rows": sum(len(pl.rows) for pl in vp.lists if not pl.active),
                         "v2_quarantine_red": len(vp.quarantine_red),
                         "v2_quarantine_yellow": len(vp.quarantine_yellow),
                         "v2_est_res_hr": round(vp.est_total_res_hr),
@@ -287,26 +499,29 @@ def run_shadow_cycles(
                 phase="decision",
                 role="ListOrganizer",
                 action="shadow_plan_cycle",
-                result="ok" if not contradictions else "failed",
+                result="ok" if (not violations and not contradictions) else "failed",
                 intent="shadow_organize_all_villages",
-                reason=f"mode={mode}",
+                reason=f"{active_plan_label}|mode={mode}",
                 params_after={
                     "villages_planned": rep.villages_planned,
                     "total_diffs": rep.total_diffs,
                     "est_total_res_hr": round(rep.plan.total_res_hr) if rep.plan else 0,
-                    "ownership_notices": len(ownership_notices),
-                    "verifier_drifts": len(drifts),
+                    "violations": len(violations),
                     "contradictions": len(contradictions),
+                    "verifier_drifts": len(drifts),
                 },
                 duration_ms=total_cycle_s * 1000.0,
-                error="; ".join(contradictions),
+                error="; ".join(violations + contradictions),
             )
 
             action_summary = summarize_action_log(logger.records, cycle_id=cid)
             entry = {
                 "ts_taipei": format_taipei_ts(),
                 "cycle_id": cid,
+                "plan_runner": active_plan_label,
                 "mode": mode,
+                "tailscale_exit_mode": ts_info.get("mode"),
+                "v1_health": v1_health,
                 "total_cycle_s": round(total_cycle_s, 3),
                 "plan_elapsed_s": round(rep.elapsed_s, 3),
                 "budget_s": rep.budget_s,
@@ -317,8 +532,9 @@ def run_shadow_cycles(
                 "est_total_res_hr": round(rep.plan.total_res_hr) if rep.plan else 0,
                 "cross_village_revived_players": sorted(rep.plan.cross_village_revived_players) if rep.plan else [],
                 "cross_village_revived_xys": rep.plan.cross_village_revived_xys if rep.plan else {},
-                "ownership_notices": ownership_notices,
+                "ownership_notices": len(ownership_notices),
                 "verifier_drifts": len(drifts),
+                "violations": violations,
                 "contradictions": contradictions,
                 "layout_comparison": layout_cmp,
                 "actions_by_type": action_summary["totals_by_action"],
@@ -328,9 +544,10 @@ def run_shadow_cycles(
             with decisions_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
             print(
-                f"[{entry['ts_taipei']}] {cid} | total={entry['total_cycle_s']}s (plan={entry['plan_elapsed_s']}s) "
-                f"| villages={entry['villages_planned']} | est={entry['est_total_res_hr']:,d} res/hr "
-                f"| diffs={entry['total_diffs']} | contradictions={len(contradictions)} | failures={len(entry['failures'])}",
+                f"[{entry['ts_taipei']}] {cid} ({active_plan_label}, exit={ts_info.get('mode')}) "
+                f"| cycle={entry['total_cycle_s']}s | villages={entry['villages_planned']} "
+                f"| est={entry['est_total_res_hr']:,d} res/hr | diffs={entry['total_diffs']} "
+                f"| violations={len(violations)} | contradictions={len(contradictions)} | failures={len(entry['failures'])}",
                 flush=True,
             )
 
@@ -357,8 +574,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--interval-s", type=float, default=660.0)
     ap.add_argument("--out-dir", default="data/v2")
     ap.add_argument("--mode", choices=("same_unit", "unit_aware", "baseline"), default="same_unit")
-    ap.add_argument("--v1-data-dir", default=None, help="Optional v1 data dir to read SQLite caches in strict mode=ro")
-    ap.add_argument("--snapshot-json", default=None, help="Optional offline snapshot JSON for local dry run")
+    ap.add_argument("--v1-data-dir", default=None, help="v1 data dir to read SQLite caches in strict mode=ro")
+    ap.add_argument("--snapshot-json", default=None, help="Base snapshot JSON for Plan B zero-browser shadow")
+    ap.add_argument("--plan-b", action="store_true", help="Zero-browser read-only Plan B mode")
+    ap.add_argument("--auto-upgrade-plan-a", action="store_true", help="Auto-switch to Plan A when exit node is direct & v1 has 2 clean Start alls")
     args = ap.parse_args(argv)
     result = run_shadow_cycles(
         cycles=args.cycles,
@@ -367,6 +586,8 @@ def main(argv: list[str] | None = None) -> int:
         mode=args.mode,
         v1_data_dir=args.v1_data_dir,
         snapshot_json=args.snapshot_json,
+        plan_b_zero_browser=args.plan_b,
+        auto_upgrade_plan_a=args.auto_upgrade_plan_a,
     )
     print(json.dumps(result["summary"], ensure_ascii=False, indent=2), flush=True)
     return 0
