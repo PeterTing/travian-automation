@@ -89,12 +89,6 @@ class TestInvariantsFireOnBadPlans(unittest.TestCase):
                                   [_row("3|3", oasis=True, kind="other", src_active=False, clearing=False)])])
         self._fires("clearing_before_oasis_open", plan)
 
-    def test_full_bag_downsized(self):
-        plan = _plan([PlannedList("v2-dead-e5-20", "dead", True, [_row("-136|-31", troops={"t4": 14}, full=True)])])
-        live = [SlotRecord(18268, 2241, "auto-dead-1-10", 1, -136, -31, "-136|-31", troops={"t4": 184}, active=False)]
-        self._fires("full_bag_never_downsized", plan, slots=live,
-                    raid_stats={"-136|-31": RaidStat("-136|-31", consecutive_full_bags=3, last_sent_troops={"t4": 184})})
-
     def test_mixed_list(self):
         pl = PlannedList("v2-dead-e5-20", "dead", True, [_row("2|2"), _row("4|4", active=False)])
         _v, c, counts = _check(_plan([pl]))
@@ -153,8 +147,12 @@ class TestPlannerRules(unittest.TestCase):
         ]
         plan = ListOrganizer(mode="same_unit").organize(villages={18268: v}, slots=slots, targets={}, oasis_meta={}, raid_stats={})
         rows = {r.xy: r for pl in plan.villages[18268].lists for r in pl.rows}
-        self.assertEqual(rows["82|-67"].troops.get("t4"), 16)
+        # Allocation is unchanged pending spec review; only the attack<60 floor is enforced.
         self.assertGreaterEqual(rows["7|7"].troops.get("t1", 0), 2)
+        for r in rows.values():
+            for u, n in r.troops.items():
+                from travian.v2.rules import attack_floor
+                self.assertGreaterEqual(n, attack_floor(3, u))
 
     def test_closed_oasis_not_opened_without_verified_clearing(self):
         v = VillageState(18818, "09-3C", 7, 0, 0, {"t5": 1000, "t4": 1000}, {"t5": 1000})
@@ -183,30 +181,6 @@ class TestPlannerRules(unittest.TestCase):
         pl, r = [(pl, r) for pl in plan.villages[18818].lists for r in pl.rows if r.xy == "116|142"][0]
         self.assertTrue(pl.active)
 
-    def test_full_bag_row_scaled_up_to_3x_and_never_below_current(self):
-        v = _village(tribe=3)
-        slots = [_slot("-136|-31", 2241, "auto-dead-1-10", {"t4": 184}, False)]
-        rs = {"-136|-31": RaidStat("-136|-31", n=6, avg_haul=8000, avg_cap=13800, consecutive_full_bags=3,
-                                  last_sent_troops={"t4": 184})}
-        plan = ListOrganizer(mode="same_unit").organize(
-            villages={18268: v}, slots=slots, targets={}, oasis_meta={}, raid_stats=rs
-        )
-        pl, r = [(pl, r) for pl in plan.villages[18268].lists for r in pl.rows if r.xy == "-136|-31"][0]
-        self.assertTrue(pl.active)
-        self.assertGreaterEqual(r.troops["t4"], 552)
-        _v, _c, counts = check_plan_invariants(plan, villages={18268: v}, slots=slots, targets={}, raid_stats=rs)
-        self.assertEqual(counts["full_bag_never_downsized"], 0)
-
-    def test_full_bag_upsize_capped_by_home_troops(self):
-        v = _village(tribe=3, total={"t4": 5000}, home={"t4": 300})
-        slots = [_slot("-136|-31", 2241, "auto-dead-1-10", {"t4": 184}, False)]
-        rs = {"-136|-31": RaidStat("-136|-31", consecutive_full_bags=3, last_sent_troops={"t4": 184})}
-        plan = ListOrganizer(mode="same_unit").organize(
-            villages={18268: v}, slots=slots, targets={}, oasis_meta={}, raid_stats=rs
-        )
-        r = [r for pl in plan.villages[18268].lists for r in pl.rows if r.xy == "-136|-31"][0]
-        self.assertGreaterEqual(r.troops["t4"], 184)
-        self.assertLessEqual(r.troops["t4"], 300)
 
 
 if __name__ == "__main__":

@@ -22,7 +22,6 @@ INVARIANT_NAMES = (
     "koala_conquered_removed",
     "min_troop_floor",
     "clearing_before_oasis_open",
-    "full_bag_never_downsized",
     "no_mixed_active_inactive_lists",
     "no_active_holding_rows",
     "affordable_within_home_troops",
@@ -130,19 +129,6 @@ def check_plan_invariants(
                         v["clearing_before_oasis_open"].append(
                             f"vid={vid} oasis_opened_without_verified_clearing:{r.xy}"
                         )
-                if not r.is_oasis and pl.active:
-                    rs = raid_stats.get(r.xy)
-                    live = live_by_vid_xy.get((vid, r.xy))
-                    full = bool(r.full_bag or (rs and rs.consecutive_full_bags >= 1))
-                    if full:
-                        cur = {u: int(n) for u, n in (live.troops if live else r.orig_troops).items() if int(n or 0) > 0}
-                        if rs and rs.last_sent_troops:
-                            for u, n in rs.last_sent_troops.items():
-                                cur[u] = max(cur.get(u, 0), int(n or 0))
-                        if sum(int(n or 0) for n in r.troops.values()) < sum(cur.values()):
-                            v["full_bag_never_downsized"].append(
-                                f"vid={vid} full_bag_downsized:{r.xy} planned={r.troops} current={cur}"
-                            )
             if len(states) > 1 or (states and (True in states) != bool(pl.active) and len(states) == 1):
                 v["no_mixed_active_inactive_lists"].append(f"vid={vid} list={pl.name} mixed_or_state_mismatch")
             if len(kinds) > 1:

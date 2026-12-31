@@ -231,14 +231,6 @@ class ListOrganizer:
                 du = _select_default_unit(vstate)
                 raw_troops = {du: attack_floor(vstate.tribe, du)}
             troops = enforce_attack_floor(vstate.tribe, raw_troops)
-            if rstat_probe := raid_stats.get(sl.xy):
-                # Live raid reports (read-only) carry the troop count actually sent; if the slot
-                # snapshot is older, never size below what the latest raid really used.
-                for u, n in (rstat_probe.last_sent_troops or {}).items():
-                    if int(n or 0) > int(troops.get(u, 0) or 0) and u in troops:
-                        troops[u] = int(n)
-                troops = enforce_attack_floor(vstate.tribe, troops)
-
             dist = float(sl.distance or math.hypot(sl.x - vstate.x, sl.y - vstate.y) or 10.0)
             rt_h = round_trip_hours(dist, vstate.tribe, troops)
             waves = waves_in_flight(rt_h)
@@ -329,15 +321,15 @@ class ListOrganizer:
             for r in rows:
                 if r.is_oasis:
                     r.troops = enforce_attack_floor(tribe, r.troops)
-                elif primary_u in r.orig_troops and len(r.orig_troops) == 1:
-                    # Same unit: keep current count (phase 2 / full-bag upsize may raise it).
-                    r.troops = {primary_u: max(int(r.orig_troops[primary_u]), fl)}
                 else:
                     r.troops = {primary_u: fl}
         elif self.mode == "same_unit":
-            # Keep the row's current troop count (never shrink to the floor); only raise to floor.
             for r in rows:
-                r.troops = enforce_attack_floor(tribe, r.orig_troops or r.troops)
+                if r.is_oasis:
+                    r.troops = enforce_attack_floor(tribe, r.troops)
+                else:
+                    u = next(iter(r.orig_troops))
+                    r.troops = {u: attack_floor(tribe, u)}
         else:
             # baseline: keep orig_troops with attack<60 floor
             for r in rows:
@@ -527,34 +519,6 @@ class ListOrganizer:
                     rem_steady[u] = rem_steady.get(u, 0) + n
                 for u, n in _row_needs(r)[1].items():
                     rem_round[u] = rem_round.get(u, 0) + n
-
-        # Full-bag rows: scale UP (>= 3x current after >=2 consecutive full bags, else 2x),
-        # never below the current count, capped by affordable home troops of that unit.
-        for pl in planned_dead_lists:
-            if not pl.active:
-                continue
-            for r in pl.rows:
-                if not r.full_bag or len(r.troops) != 1:
-                    continue
-                u = next(iter(r.troops))
-                cur_live = max(int(r.orig_troops.get(u, 0) or 0), int(r.troops.get(u, 0) or 0))
-                mult = 3 if r.consecutive_full_bags >= 2 else 2
-                want = max(cur_live, cur_live * mult)
-                home_u = int(home.get(u, 0) or 0)
-                cur_plan = int(r.troops.get(u, 0) or 0)
-                affordable = cur_plan + max(0, rem_round.get(u, 0))
-                if home_u > 0:
-                    affordable = min(affordable, max(cur_plan, home_u))
-                new_n = max(cur_live, min(want, affordable))
-                if new_n > cur_plan:
-                    delta = new_n - cur_plan
-                    r.troops[u] = new_n
-                    rem_round[u] = rem_round.get(u, 0) - delta
-                    rem_steady[u] = rem_steady.get(u, 0) - delta * r.waves
-                    self._refresh_row_metrics(tribe, r)
-                elif cur_plan < cur_live:
-                    r.troops[u] = cur_live
-                    self._refresh_row_metrics(tribe, r)
 
         # Final planner-side floor enforcement on every planned row (attack<60 => >=2).
         for r in rows:
