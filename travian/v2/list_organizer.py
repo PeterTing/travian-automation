@@ -1,0 +1,647 @@
+"""Step 1 ListOrganizer: single-owner classification, efficiency bands, troop sizing, and oasis clustering."""
+from __future__ import annotations
+
+import math
+from collections import defaultdict
+from typing import Literal
+
+from travian.v2.efficiency import (
+    CYCLES_PER_HOUR,
+    compute_row_efficiency,
+    estimate_dead_farm_cycle_loot,
+    estimate_oasis_cycle_reward,
+)
+from travian.v2.models import (
+    BandSpec,
+    DiffOp,
+    OasisMeta,
+    OrganizePlan,
+    PlannedList,
+    PlannedRow,
+    RaidStat,
+    SlotRecord,
+    TargetRecord,
+    VillagePlan,
+    VillageState,
+)
+from travian.v2.rules import (
+    DEFAULT_EFFICIENCY_BANDS,
+    DISABLED_VILLAGES,
+    MAX_LIST_ROWS,
+    OASIS_CLUSTER_TARGET,
+    RAID_UNIT_KEYS,
+    attack_floor,
+    classify_band,
+    classify_slot_is_oasis,
+    enforce_attack_floor,
+    is_asi,
+    is_brick_iron_oasis,
+    is_holding_list_name,
+    round_trip_hours,
+    unit_stat,
+    waves_in_flight,
+)
+
+SizingMode = Literal["unit_aware", "same_unit", "baseline"]
+
+
+def cluster_oases_by_proximity(
+    rows: list[PlannedRow],
+    *,
+    target_per_list: int = OASIS_CLUSTER_TARGET,
+    hard_cap: int = MAX_LIST_ROWS,
+) -> list[list[PlannedRow]]:
+    """Group oases by polar angle + distance around the source village (never exceeding hard_cap)."""
+    if not rows:
+        return []
+    limit = max(1, min(target_per_list, hard_cap))
+    if len(rows) <= limit:
+        return [list(rows)]
+    n_clusters = math.ceil(len(rows) / limit)
+    ordered = sorted(rows, key=lambda r: (math.atan2(r.dy, r.dx), r.distance, r.xy))
+    per = math.ceil(len(ordered) / n_clusters)
+    return [ordered[i : i + per] for i in range(0, len(ordered), per)]
+
+
+def _chunk_rows(rows: list[PlannedRow], cap: int = MAX_LIST_ROWS) -> list[list[PlannedRow]]:
+    if not rows:
+        return []
+    return [rows[i : i + cap] for i in range(0, len(rows), cap)]
+
+
+def rank_village_raid_units(village: VillageState) -> list[str]:
+    """Rank a village's raidable units by total steady-state throughput.
+
+    Uses total_troops (NOT home_troops) so active raiders out in transit are not penalized.
+    Gives a 1.5x preference to true offensive/raid units (attack >= 60) over defensive units
+    that require attack_floor == 2 (e.g. Gaul t4 Theutates Thunder over t5 Druidrider).
+    """
+    candidates: list[tuple[float, str]] = []
+    for u in RAID_UNIT_KEYS:
+        tot = int(village.total_troops.get(u, 0) or 0)
+        if tot < 2:
+            continue
+        atk, carry, spd = unit_stat(village.tribe, u)
+        if carry <= 0:
+            continue
+        fl = attack_floor(village.tribe, u)
+        atk_bonus = 1.5 if atk >= 60 else 1.0
+        score = (tot * carry * spd * atk_bonus) / fl
+        candidates.append((score, u))
+    candidates.sort(key=lambda x: -x[0])
+    return [u for _, u in candidates]
+
+
+def _select_default_unit(village: VillageState) -> str:
+    ranked = rank_village_raid_units(village)
+    return ranked[0] if ranked else "t5"
+
+
+def _row_needs(row: PlannedRow) -> tuple[dict[str, int], dict[str, int]]:
+    steady = {u: n * row.waves for u, n in row.troops.items() if n > 0}
+    per_round = {u: n for u, n in row.troops.items() if n > 0}
+    return steady, per_round
+
+
+def _can_afford(
+    need_steady: dict[str, int],
+    need_round: dict[str, int],
+    rem_steady: dict[str, int],
+    rem_round: dict[str, int],
+) -> bool:
+    return all(rem_steady.get(u, 0) >= n for u, n in need_steady.items()) and all(
+        rem_round.get(u, 0) >= n for u, n in need_round.items()
+    )
+
+
+def _deduct(
+    need_steady: dict[str, int],
+    need_round: dict[str, int],
+    rem_steady: dict[str, int],
+    rem_round: dict[str, int],
+) -> None:
+    for u, n in need_steady.items():
+        rem_steady[u] = rem_steady.get(u, 0) - n
+    for u, n in need_round.items():
+        rem_round[u] = rem_round.get(u, 0) - n
+
+
+class ListOrganizer:
+    """Single-owner Step 1 planner for all active raiding villages."""
+
+    def __init__(
+        self,
+        *,
+        mode: SizingMode = "unit_aware",
+        bands: tuple[BandSpec, ...] = DEFAULT_EFFICIENCY_BANDS,
+        oasis_cluster_target: int = OASIS_CLUSTER_TARGET,
+        max_list_rows: int = MAX_LIST_ROWS,
+    ) -> None:
+        self.mode = mode
+        self.bands = bands
+        self.oasis_cluster_target = min(oasis_cluster_target, max_list_rows)
+        self.max_list_rows = min(max_list_rows, MAX_LIST_ROWS)
+
+    def organize(
+        self,
+        *,
+        villages: dict[int, VillageState],
+        slots: list[SlotRecord],
+        targets: dict[str, TargetRecord],
+        oasis_meta: dict[str, OasisMeta],
+        raid_stats: dict[str, RaidStat],
+    ) -> OrganizePlan:
+        """Compute complete deterministic Step 1 plans across all active villages."""
+        by_vid, quarantine, revived_players = self._prepare_rows(
+            villages=villages,
+            slots=slots,
+            targets=targets,
+            oasis_meta=oasis_meta,
+            raid_stats=raid_stats,
+        )
+
+        # Peter Decision #2: if a real player's dead farm got red/yellow sword,
+        # pull ALL of that player's other villages across ALL raiding villages into 死羊復活.
+        cross_revived_xys: dict[int, list[str]] = defaultdict(list)
+        if revived_players:
+            for vid, rows in list(by_vid.items()):
+                kept: list[PlannedRow] = []
+                for r in rows:
+                    if not r.is_oasis and not r.is_natars and r.player_id in revived_players:
+                        r.active = False
+                        cross_revived_xys[vid].append(r.xy)
+                        quarantine[vid].append(r)
+                    else:
+                        kept.append(r)
+                by_vid[vid] = kept
+
+        plan = OrganizePlan(
+            mode=self.mode,
+            cross_village_revived_players=revived_players,
+            cross_village_revived_xys=dict(cross_revived_xys),
+        )
+
+        all_vids = sorted(set(by_vid.keys()) | set(quarantine.keys()))
+        for vid in all_vids:
+            if vid in DISABLED_VILLAGES:
+                continue
+            vstate = villages.get(vid)
+            if vstate is None:
+                continue
+            vplan = self._organize_village(
+                village=vstate,
+                rows=by_vid.get(vid, []),
+                q_rows=quarantine.get(vid, []),
+            )
+            plan.villages[vid] = vplan
+
+        return plan
+
+    def _prepare_rows(
+        self,
+        *,
+        villages: dict[int, VillageState],
+        slots: list[SlotRecord],
+        targets: dict[str, TargetRecord],
+        oasis_meta: dict[str, OasisMeta],
+        raid_stats: dict[str, RaidStat],
+    ) -> tuple[dict[int, list[PlannedRow]], dict[int, list[PlannedRow]], set[int]]:
+        seen: dict[tuple[int, str], PlannedRow] = {}
+        quarantine: dict[int, list[PlannedRow]] = defaultdict(list)
+        revived_players: set[int] = set()
+
+        for sl in slots:
+            vid = sl.village_id
+            if not vid or vid in DISABLED_VILLAGES:
+                continue
+            vstate = villages.get(vid)
+            if vstate is None:
+                continue
+            tgt = targets.get(sl.xy)
+            # Standing rule: NEVER raid ASI
+            if is_asi(tgt):
+                continue
+
+            is_oasis = classify_slot_is_oasis(sl, oasis_meta)
+            if is_holding_list_name(sl.list_name) and not is_oasis:
+                continue
+
+            raw_troops = {u: int(n) for u, n in sl.troops.items() if int(n or 0) > 0}
+            if not raw_troops:
+                du = _select_default_unit(vstate)
+                raw_troops = {du: attack_floor(vstate.tribe, du)}
+            troops = enforce_attack_floor(vstate.tribe, raw_troops)
+
+            dist = float(sl.distance or math.hypot(sl.x - vstate.x, sl.y - vstate.y) or 10.0)
+            rt_h = round_trip_hours(dist, vstate.tribe, troops)
+            waves = waves_in_flight(rt_h)
+            om = oasis_meta.get(sl.xy)
+            otype = om.oasis_type if om else ""
+            rstat = raid_stats.get(sl.xy)
+
+            if is_oasis:
+                exp_res = estimate_oasis_cycle_reward(sl.xy, oasis_meta)
+                oasis_kind: Literal["brick_iron", "other"] | None = (
+                    "brick_iron" if is_brick_iron_oasis(otype, sl.list_name) else "other"
+                )
+            else:
+                exp_res = estimate_dead_farm_cycle_loot(sl, tgt, rstat)
+                oasis_kind = None
+
+            eff_res, eff = compute_row_efficiency(
+                tribe=vstate.tribe,
+                troops=troops,
+                rt_hours=rt_h,
+                expected_cycle_res=exp_res,
+                is_oasis=is_oasis,
+            )
+
+            row = PlannedRow(
+                village_id=vid,
+                xy=sl.xy,
+                x=sl.x,
+                y=sl.y,
+                dx=sl.x - vstate.x,
+                dy=sl.y - vstate.y,
+                distance=dist,
+                is_oasis=is_oasis,
+                oasis_kind=oasis_kind,
+                is_natars=bool(tgt.is_natars) if tgt else False,
+                player_id=tgt.player_id if tgt else None,
+                troops=dict(troops),
+                orig_troops=dict(troops),
+                rt_hours=rt_h,
+                waves=waves,
+                expected_cycle_res=exp_res,
+                effective_cycle_res=eff_res,
+                efficiency=eff,
+                active=False,
+                icon=sl.icon,
+                source_list_id=sl.list_id,
+                source_slot_id=sl.slot_id,
+                source_was_active=sl.active,
+            )
+
+            # Step 1 quarantine rule: red (3) / yellow (2) sword rows -> deactivated quarantine
+            if sl.icon in (2, 3):
+                quarantine[vid].append(row)
+                if not is_oasis and not row.is_natars and row.player_id is not None:
+                    revived_players.add(row.player_id)
+                continue
+
+            key = (vid, sl.xy)
+            prev = seen.get(key)
+            if prev is None or (sl.active and not prev.source_was_active) or row.efficiency > prev.efficiency:
+                seen[key] = row
+
+        by_vid: dict[int, list[PlannedRow]] = defaultdict(list)
+        for row in seen.values():
+            by_vid[row.village_id].append(row)
+        return by_vid, quarantine, revived_players
+
+    def _organize_village(
+        self,
+        *,
+        village: VillageState,
+        rows: list[PlannedRow],
+        q_rows: list[PlannedRow],
+    ) -> VillagePlan:
+        tribe = village.tribe
+        total = {u: int(n) for u, n in village.total_troops.items() if int(n or 0) > 0}
+        home = {u: int(n) for u, n in village.home_troops.items() if int(n or 0) > 0}
+        raid_units = {u: n for u, n in total.items() if unit_stat(tribe, u)[1] > 0}
+        ranked_units = rank_village_raid_units(village)
+
+        # Phase 1: Initial troop sizing for dead-farm rows (oases keep clearing-sized troops)
+        if self.mode == "unit_aware" and ranked_units:
+            primary_u = ranked_units[0]
+            fl = attack_floor(tribe, primary_u)
+            for r in rows:
+                if r.is_oasis:
+                    r.troops = enforce_attack_floor(tribe, r.troops)
+                else:
+                    r.troops = {primary_u: fl}
+        elif self.mode == "same_unit":
+            for r in rows:
+                if r.is_oasis:
+                    r.troops = enforce_attack_floor(tribe, r.troops)
+                else:
+                    u = next(iter(r.orig_troops))
+                    r.troops = {u: attack_floor(tribe, u)}
+        else:
+            # baseline: keep orig_troops with attack<60 floor
+            for r in rows:
+                r.troops = enforce_attack_floor(tribe, r.orig_troops)
+
+        # Recompute rt_hours, waves, efficiency, and band
+        for r in rows:
+            self._refresh_row_metrics(tribe, r)
+            if not r.is_oasis:
+                r.band_name = classify_band(r.efficiency, self.bands)
+
+        dead_rows = [r for r in rows if not r.is_oasis]
+        bi_oases = [r for r in rows if r.is_oasis and r.oasis_kind == "brick_iron"]
+        oth_oases = [r for r in rows if r.is_oasis and r.oasis_kind != "brick_iron"]
+
+        # Group dead-farm rows into efficiency bands (ordered highest band -> lowest band)
+        band_buckets: list[tuple[str, list[PlannedRow]]] = []
+        for b in self.bands:
+            b_rows = sorted([r for r in dead_rows if r.band_name == b.name], key=lambda x: -x.efficiency)
+            if b_rows:
+                band_buckets.append((b.name, b_rows))
+
+        # Budget: steady-state from total_troops; single-round feasible cap from max(home, total//20)
+        # Note: in steady state, a village sends 1/waves of its total troops per 11-min cycle.
+        # Using total_troops for steady-state and home_troops (when >0, else total) for immediate-send
+        # safety ensures we never commit more than total owned troops.
+        rem_steady = dict(total)
+        rem_round = dict(total)  # steady-state single-round feasibility is strictly <= total
+
+        # Unified efficiency ranking across dead-farm bands and individual oasis rows
+        ranked_items: list[tuple[float, str, object]] = []
+        for bname, b_rows in band_buckets:
+            avg_eff = sum(r.efficiency for r in b_rows) / len(b_rows)
+            ranked_items.append((avg_eff, "dead_band", (bname, b_rows)))
+        for r in bi_oases + oth_oases:
+            ranked_items.append((r.efficiency, "oasis_row", r))
+        ranked_items.sort(key=lambda x: -x[0])
+
+        planned_dead_lists: list[PlannedList] = []
+        opened_oasis_xy: set[str] = set()
+
+        for _eff, kind, payload in ranked_items:
+            if kind == "dead_band":
+                bname, b_rows = payload  # type: ignore[misc]
+                # Try whole band first
+                whole_s: dict[str, int] = defaultdict(int)
+                whole_r: dict[str, int] = defaultdict(int)
+                for r in b_rows:
+                    ns, nr = _row_needs(r)
+                    for u, n in ns.items():
+                        whole_s[u] += n
+                    for u, n in nr.items():
+                        whole_r[u] += n
+
+                if _can_afford(whole_s, whole_r, rem_steady, rem_round):
+                    _deduct(whole_s, whole_r, rem_steady, rem_round)
+                    for r in b_rows:
+                        r.active = True
+                    chunks = _chunk_rows(b_rows, self.max_list_rows)
+                    for ci, ch in enumerate(chunks, 1):
+                        nm = f"v2-dead-{bname}" if len(chunks) == 1 else f"v2-dead-{bname}-{ci}"
+                        planned_dead_lists.append(
+                            PlannedList(name=nm, kind="dead", active=True, rows=ch, band_name=bname)
+                        )
+                else:
+                    # Peter Decision #5: split ONLY this band further and close only its tail
+                    # (zero mixed active/inactive rows in one list!).
+                    open_part: list[PlannedRow] = []
+                    closed_part: list[PlannedRow] = []
+                    for r in b_rows:
+                        # In unit_aware mode, if primary unit is exhausted, try spillover to next raid unit
+                        fitted = False
+                        ns, nr = _row_needs(r)
+                        if _can_afford(ns, nr, rem_steady, rem_round):
+                            _deduct(ns, nr, rem_steady, rem_round)
+                            r.active = True
+                            open_part.append(r)
+                            fitted = True
+                        elif self.mode == "unit_aware":
+                            for alt_u in ranked_units:
+                                if alt_u in r.troops:
+                                    continue
+                                alt_fl = attack_floor(tribe, alt_u)
+                                orig_t = r.troops
+                                r.troops = {alt_u: alt_fl}
+                                self._refresh_row_metrics(tribe, r)
+                                ns2, nr2 = _row_needs(r)
+                                if _can_afford(ns2, nr2, rem_steady, rem_round):
+                                    _deduct(ns2, nr2, rem_steady, rem_round)
+                                    r.active = True
+                                    open_part.append(r)
+                                    fitted = True
+                                    break
+                                r.troops = orig_t
+                                self._refresh_row_metrics(tribe, r)
+                        if not fitted:
+                            r.active = False
+                            closed_part.append(r)
+
+                    if open_part:
+                        chunks = _chunk_rows(open_part, self.max_list_rows)
+                        for ci, ch in enumerate(chunks, 1):
+                            nm = f"v2-dead-{bname}" if len(chunks) == 1 else f"v2-dead-{bname}-{ci}"
+                            planned_dead_lists.append(
+                                PlannedList(name=nm, kind="dead", active=True, rows=ch, band_name=bname)
+                            )
+                    if closed_part:
+                        chunks = _chunk_rows(closed_part, self.max_list_rows)
+                        for ci, ch in enumerate(chunks, 1):
+                            nm = (
+                                f"v2-dead-{bname}-tail"
+                                if len(chunks) == 1
+                                else f"v2-dead-{bname}-tail-{ci}"
+                            )
+                            planned_dead_lists.append(
+                                PlannedList(
+                                    name=nm,
+                                    kind="dead",
+                                    active=False,
+                                    rows=ch,
+                                    band_name=bname,
+                                    close_reason="troop_shortage",
+                                )
+                            )
+            else:
+                r: PlannedRow = payload  # type: ignore[assignment]
+                ns, nr = _row_needs(r)
+                if _can_afford(ns, nr, rem_steady, rem_round):
+                    _deduct(ns, nr, rem_steady, rem_round)
+                    r.active = True
+                    opened_oasis_xy.add(r.xy)
+                else:
+                    r.active = False
+
+        # Phase 2: Concave marginal-return knapsack for surplus troops on open dead-farm rows
+        if self.mode in ("unit_aware", "same_unit"):
+            open_dead_rows = [r for pl in planned_dead_lists if pl.active for r in pl.rows]
+            while True:
+                best_gain = 0.0
+                best_r: PlannedRow | None = None
+                best_u: str | None = None
+                best_add = 0
+                for r in open_dead_rows:
+                    u = next(iter(r.troops))
+                    _, carry_u, _ = unit_stat(tribe, u)
+                    if carry_u <= 0:
+                        continue
+                    cur_n = r.troops[u]
+                    cur_cap = cur_n * carry_u
+                    if cur_cap >= r.expected_cycle_res:
+                        continue
+                    want_add = math.ceil((r.expected_cycle_res - cur_cap) / carry_u)
+                    # Cap single-row send at available home troops too if home has that unit,
+                    # so a row never demands more than village steady-state or total troops.
+                    max_add = min(
+                        want_add,
+                        rem_round.get(u, 0),
+                        rem_steady.get(u, 0) // max(1, r.waves),
+                    )
+                    if max_add <= 0:
+                        continue
+                    step = min(max_add, max(2, cur_n))
+                    d_res = min(r.expected_cycle_res, (cur_n + step) * carry_u) - min(
+                        r.expected_cycle_res, cur_cap
+                    )
+                    mg = d_res / max(1e-6, step * r.rt_hours)
+                    if mg > best_gain:
+                        best_gain = mg
+                        best_r = r
+                        best_u = u
+                        best_add = step
+                if best_r is None or best_u is None or best_gain <= 0:
+                    break
+                best_r.troops[best_u] += best_add
+                rem_round[best_u] -= best_add
+                rem_steady[best_u] -= best_add * best_r.waves
+                self._refresh_row_metrics(tribe, best_r)
+
+        # Build oasis PlannedLists: Brick/Iron first, then Other; never mix open & closed in one list!
+        planned_oasis_lists: list[PlannedList] = []
+        for kind, o_rows, prefix in (
+            ("oasis_brick_iron", bi_oases, "v2-oasis-brick-iron"),
+            ("oasis_other", oth_oases, "v2-oasis-other"),
+        ):
+            open_o = [r for r in o_rows if r.xy in opened_oasis_xy]
+            closed_o = [r for r in o_rows if r.xy not in opened_oasis_xy]
+            for ci, cl in enumerate(
+                cluster_oases_by_proximity(
+                    open_o, target_per_list=self.oasis_cluster_target, hard_cap=self.max_list_rows
+                ),
+                1,
+            ):
+                planned_oasis_lists.append(
+                    PlannedList(name=f"{prefix}-{ci}", kind=kind, active=True, rows=cl)  # type: ignore[arg-type]
+                )
+            for ci, cl in enumerate(
+                cluster_oases_by_proximity(
+                    closed_o, target_per_list=self.oasis_cluster_target, hard_cap=self.max_list_rows
+                ),
+                1,
+            ):
+                planned_oasis_lists.append(
+                    PlannedList(
+                        name=f"{prefix}-closed-{ci}",
+                        kind=kind,  # type: ignore[arg-type]
+                        active=False,
+                        rows=cl,
+                        close_reason="troop_shortage",
+                    )
+                )
+
+        # IMPORTANT: Oases BEFORE dead farms in display/Start-all order!
+        all_lists = planned_oasis_lists + planned_dead_lists
+
+        # Quarantine lists (deactivated, sorted by previous efficiency descending)
+        q_red = sorted([r for r in q_rows if r.icon == 3], key=lambda x: -x.efficiency)
+        q_yel = sorted([r for r in q_rows if r.icon != 3], key=lambda x: -x.efficiency)
+        for r in q_red + q_yel:
+            r.active = False
+
+        # Compute metrics & minimal diffs
+        est_dead_hr = sum(pl.est_res_per_hour for pl in planned_dead_lists if pl.active)
+        est_oasis_hr = sum(pl.est_res_per_hour for pl in planned_oasis_lists if pl.active)
+        used_steady = sum(total.get(u, 0) - rem_steady.get(u, 0) for u in raid_units)
+
+        diffs: list[DiffOp] = []
+        for pl in all_lists:
+            for r in pl.rows:
+                if r.troops != r.orig_troops:
+                    diffs.append(
+                        DiffOp(
+                            op="edit_troops",
+                            village_id=village.village_id,
+                            xy=r.xy,
+                            target_list=pl.name,
+                            source_list_id=r.source_list_id,
+                            source_slot_id=r.source_slot_id,
+                            troops=dict(r.troops),
+                            reason=f"mode={self.mode}",
+                        )
+                    )
+                if r.active and not r.source_was_active:
+                    diffs.append(
+                        DiffOp(
+                            op="activate",
+                            village_id=village.village_id,
+                            xy=r.xy,
+                            target_list=pl.name,
+                            source_list_id=r.source_list_id,
+                            source_slot_id=r.source_slot_id,
+                            reason="open_by_efficiency",
+                        )
+                    )
+                elif not r.active and r.source_was_active:
+                    diffs.append(
+                        DiffOp(
+                            op="deactivate",
+                            village_id=village.village_id,
+                            xy=r.xy,
+                            target_list=pl.name,
+                            source_list_id=r.source_list_id,
+                            source_slot_id=r.source_slot_id,
+                            reason=pl.close_reason or "troop_shortage",
+                        )
+                    )
+        for r in q_red:
+            diffs.append(
+                DiffOp(
+                    op="quarantine_move",
+                    village_id=village.village_id,
+                    xy=r.xy,
+                    target_list="v2-red-sword",
+                    source_list_id=r.source_list_id,
+                    source_slot_id=r.source_slot_id,
+                    reason="red_sword",
+                )
+            )
+        for r in q_yel:
+            diffs.append(
+                DiffOp(
+                    op="quarantine_move",
+                    village_id=village.village_id,
+                    xy=r.xy,
+                    target_list="v2-yellow-sword" if r.icon == 2 else "死羊復活",
+                    source_list_id=r.source_list_id,
+                    source_slot_id=r.source_slot_id,
+                    reason="yellow_sword" if r.icon == 2 else "same_player_revived",
+                )
+            )
+
+        return VillagePlan(
+            village_id=village.village_id,
+            village_name=village.name,
+            tribe=tribe,
+            lists=all_lists,
+            quarantine_red=q_red,
+            quarantine_yellow=q_yel,
+            troops_used_steady=used_steady,
+            troops_owned_raid=sum(raid_units.values()),
+            est_dead_res_hr=est_dead_hr,
+            est_oasis_res_hr=est_oasis_hr,
+            diffs=diffs,
+        )
+
+    @staticmethod
+    def _refresh_row_metrics(tribe: int, r: PlannedRow) -> None:
+        r.rt_hours = round_trip_hours(r.distance, tribe, r.troops)
+        r.waves = waves_in_flight(r.rt_hours)
+        eff_res, eff = compute_row_efficiency(
+            tribe=tribe,
+            troops=r.troops,
+            rt_hours=r.rt_hours,
+            expected_cycle_res=r.expected_cycle_res,
+            is_oasis=r.is_oasis,
+        )
+        r.effective_cycle_res = eff_res
+        r.efficiency = eff

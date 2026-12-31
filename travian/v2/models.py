@@ -1,0 +1,209 @@
+"""Typed domain models for travian-automation v2."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+
+ListKind = Literal[
+    "dead",
+    "oasis_brick_iron",
+    "oasis_other",
+    "observation",
+    "quarantine_red",
+    "quarantine_yellow",
+]
+
+
+@dataclass(frozen=True)
+class BandSpec:
+    """Efficiency band (Resources / Troop / Round-Trip Hour)."""
+    name: str
+    min_eff: float
+    max_eff: float | None = None  # None = +inf
+
+    def matches(self, eff: float) -> bool:
+        if eff < self.min_eff:
+            return False
+        if self.max_eff is not None and eff >= self.max_eff:
+            return False
+        return True
+
+
+@dataclass
+class VillageState:
+    village_id: int
+    name: str
+    tribe: int
+    x: int
+    y: int
+    total_troops: dict[str, int] = field(default_factory=dict)
+    home_troops: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class TargetRecord:
+    xy: str
+    x: int
+    y: int
+    village_id: int | None = None
+    player_id: int | None = None
+    is_natars: bool = False
+    alliance_id: int | None = None
+    alliance_name: str = ""
+    pop: int = 0
+    state: str = ""
+    fail_reason: str = ""
+    wall: int | None = None
+    res: int | None = None
+    pal: int | None = None
+    has_def: int | None = None
+    lootable: int = 0
+    cranny: int = 0
+    max_res: int = 0
+
+
+@dataclass
+class OasisMeta:
+    xy: str
+    oasis_type: str = ""
+    animals: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class RaidStat:
+    xy: str
+    n: int = 0
+    avg_haul: float = 0.0
+    max_haul: float = 0.0
+    avg_cap: float = 0.0
+
+
+@dataclass
+class SlotRecord:
+    village_id: int
+    list_id: int
+    list_name: str
+    slot_id: Any
+    x: int
+    y: int
+    xy: str
+    target_name: str = ""
+    distance: float = 10.0
+    troops: dict[str, int] = field(default_factory=dict)
+    haul: int = 0
+    booty_max: int = 0
+    icon: int | None = None  # 1=green, 2=yellow, 3=red
+    active: bool = False
+
+
+@dataclass
+class PlannedRow:
+    village_id: int
+    xy: str
+    x: int
+    y: int
+    dx: int
+    dy: int
+    distance: float
+    is_oasis: bool
+    oasis_kind: Literal["brick_iron", "other"] | None
+    is_natars: bool
+    player_id: int | None
+    troops: dict[str, int]
+    orig_troops: dict[str, int]
+    rt_hours: float
+    waves: int
+    expected_cycle_res: float
+    effective_cycle_res: float
+    efficiency: float
+    active: bool
+    icon: int | None = None
+    source_list_id: int | None = None
+    source_slot_id: Any = None
+    source_was_active: bool = False
+    band_name: str = ""
+
+
+@dataclass
+class PlannedList:
+    name: str
+    kind: ListKind
+    active: bool
+    rows: list[PlannedRow] = field(default_factory=list)
+    band_name: str = ""
+    close_reason: str = ""
+
+    @property
+    def avg_efficiency(self) -> float:
+        if not self.rows:
+            return 0.0
+        return sum(r.efficiency for r in self.rows) / len(self.rows)
+
+    @property
+    def est_res_per_hour(self) -> float:
+        if not self.active:
+            return 0.0
+        return sum(r.effective_cycle_res for r in self.rows) * (3600.0 / 660.0)
+
+
+@dataclass
+class DiffOp:
+    op: Literal["deactivate", "activate", "edit_troops", "move_slot", "quarantine_move"]
+    village_id: int
+    xy: str
+    target_list: str
+    source_list_id: int | None = None
+    source_slot_id: Any = None
+    troops: dict[str, int] | None = None
+    reason: str = ""
+
+
+@dataclass
+class VillagePlan:
+    village_id: int
+    village_name: str
+    tribe: int
+    lists: list[PlannedList] = field(default_factory=list)
+    quarantine_red: list[PlannedRow] = field(default_factory=list)
+    quarantine_yellow: list[PlannedRow] = field(default_factory=list)
+    revived_player_ids: set[int] = field(default_factory=set)
+    troops_used_steady: int = 0
+    troops_owned_raid: int = 0
+    est_dead_res_hr: float = 0.0
+    est_oasis_res_hr: float = 0.0
+    diffs: list[DiffOp] = field(default_factory=list)
+
+    @property
+    def est_total_res_hr(self) -> float:
+        return self.est_dead_res_hr + self.est_oasis_res_hr
+
+    @property
+    def troop_util_pct(self) -> float:
+        return round(100.0 * self.troops_used_steady / max(1, self.troops_owned_raid), 1)
+
+
+@dataclass
+class OrganizePlan:
+    mode: str
+    villages: dict[int, VillagePlan] = field(default_factory=dict)
+    cross_village_revived_players: set[int] = field(default_factory=set)
+    cross_village_revived_xys: dict[int, list[str]] = field(default_factory=dict)
+
+    @property
+    def total_res_hr(self) -> float:
+        return sum(v.est_total_res_hr for v in self.villages.values())
+
+    @property
+    def dead_res_hr(self) -> float:
+        return sum(v.est_dead_res_hr for v in self.villages.values())
+
+    @property
+    def oasis_res_hr(self) -> float:
+        return sum(v.est_oasis_res_hr for v in self.villages.values())
+
+    @property
+    def troop_util_pct(self) -> float:
+        used = sum(v.troops_used_steady for v in self.villages.values())
+        owned = sum(v.troops_owned_raid for v in self.villages.values())
+        return round(100.0 * used / max(1, owned), 1)
