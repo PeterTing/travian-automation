@@ -16,6 +16,7 @@ from travian.sim.constants import (
     OASIS_COOLDOWN_RANGE_S,
     OASIS_MAX_ANIMALS_UNCERTAIN,
     OASIS_RAID_TRIGGER_PROB,
+    OASIS_RESPAWN_PROFILES,
     OASIS_RESPAWN_PER_HOUR_UNCERTAIN,
     WAREHOUSE_CAPACITY,
 )
@@ -101,14 +102,20 @@ class SimOasis:
         self.spawn_timer_s = 0.0
         return plan
 
-    def advance_spawn(self, dt_s: float, now: float, rng) -> int:
+    def advance_spawn(self, dt_s: float, now: float, rng, *, profile: str = "slow") -> int:
+        cfg = OASIS_RESPAWN_PROFILES.get(profile, OASIS_RESPAWN_PROFILES["slow"])
+        lo, hi = cfg["cooldown_range_s"]  # type: ignore[misc]
+        spontaneous = bool(cfg.get("spontaneous_on_expiry", True))
         if not self.spawn_plan:
-            return 0
+            if spontaneous and now >= self.cooldown_until and sum(self.animals.values()) < self.max_animals:
+                self.roll_spawn_plan(rng)
+            else:
+                return 0
         spawned = 0
         rem = dt_s
         while rem > 0 and self.spawn_plan:
             nxt = self.spawn_plan[0]
-            need = float(ANIMAL_SPAWN_TIMERS_S.get(nxt, 600)) - self.spawn_timer_s
+            need = max(0.0, float(ANIMAL_SPAWN_TIMERS_S.get(nxt, 600)) - self.spawn_timer_s)
             if rem >= need:
                 rem -= need
                 self.spawn_plan.pop(0)
@@ -120,14 +127,15 @@ class SimOasis:
                 self.spawn_timer_s += rem
                 rem = 0.0
         if not self.spawn_plan:
-            lo, hi = OASIS_COOLDOWN_RANGE_S
             self.cooldown_until = now + rng.uniform(lo, hi)
         return spawned
 
-    def maybe_trigger_respawn(self, now: float, rng) -> bool:
+    def maybe_trigger_respawn(self, now: float, rng, *, profile: str = "slow") -> bool:
         if self.spawn_plan or now < self.cooldown_until:
             return False
-        if rng.random() < OASIS_RAID_TRIGGER_PROB:
+        cfg = OASIS_RESPAWN_PROFILES.get(profile, OASIS_RESPAWN_PROFILES["slow"])
+        prob = float(cfg.get("raid_trigger_prob", OASIS_RAID_TRIGGER_PROB))  # type: ignore[arg-type]
+        if rng.random() < prob:
             self.roll_spawn_plan(rng)
             return True
         return False
@@ -218,8 +226,9 @@ class SimMovement:
 class TravianSimWorld:
     """High-fidelity offline Travian world supporting full v2 & pluggable subsystems."""
 
-    def __init__(self, *, seed: int = 20261231, start_time: float = 1_798_722_000.0) -> None:
+    def __init__(self, *, seed: int = 20261231, start_time: float = 1_798_722_000.0, respawn_profile: str = "slow") -> None:
         self.rng = random.Random(seed)
+        self.respawn_profile: str = str(respawn_profile or "slow")
         self.now: float = float(start_time)
         self.villages: dict[int, SimVillage] = {}
         self.oases: dict[str, SimOasis] = {}
@@ -326,7 +335,7 @@ class TravianSimWorld:
         for o in self.oases.values():
             o.cooldown_until = 0.0
             o.roll_spawn_plan(self.rng)
-            spawned_total += o.advance_spawn(dt_s, self.now, self.rng)
+            spawned_total += o.advance_spawn(dt_s, self.now, self.rng, profile=self.respawn_profile)
         return spawned_total
 
     def inject_event_conquest(self, xy: str, *, new_player_id: int, new_player_name: str, alliance_name: str = "") -> bool:
@@ -419,7 +428,7 @@ class TravianSimWorld:
 
         # 2. Exact sequential oasis animal respawn (spawn plan + fixed timer + cooldown)
         for o in self.oases.values():
-            o.advance_spawn(dt_s, self.now, self.rng)
+            o.advance_spawn(dt_s, self.now, self.rng, profile=self.respawn_profile)
 
         # 3. Competitor oasis raids (steal animals before our waves arrive)
         for comp in self.competitors:
@@ -445,7 +454,7 @@ class TravianSimWorld:
                             stolen += take
                         if stolen >= 2:
                             break
-                    target_o.maybe_trigger_respawn(self.now, self.rng)
+                    target_o.maybe_trigger_respawn(self.now, self.rng, profile=self.respawn_profile)
                     comp.raids_completed += 1
                     comp.animals_stolen += stolen
 
@@ -482,7 +491,7 @@ class TravianSimWorld:
                 oasis.animals = dict(c.animal_survivors)
                 if not oasis.animals:
                     oasis.last_cleared_at = self.now
-                oasis.maybe_trigger_respawn(self.now, self.rng)
+                oasis.maybe_trigger_respawn(self.now, self.rng, profile=self.respawn_profile)
                 mv.survivors = dict(c.attacker_survivors)
                 lost = sum(c.attacker_losses.values())
                 self.total_troops_lost += lost

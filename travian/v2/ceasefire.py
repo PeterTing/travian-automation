@@ -1,33 +1,37 @@
 """Safe post-ceasefire recovery workflow for travian-automation v2.
 
-During a ceasefire:
-  - Oasis animals respawn while farm lists are paused.
-  - Troops return home (home_troops ~= total_troops).
-  - Pre-ceasefire in-flight troop ledger entries and clearing timers are stale.
-  - A partial oasis cutover ledger (status='started'/'in_progress') may exist.
-
-Before Sender is allowed to press the first Start all after a ceasefire:
-  1. Ignore stale pre-ceasefire clearing/in-flight reserves and use fresh home/total troops.
-  2. For every active oasis row in active (non-disabled) villages:
-     - Plan worst-case clearing (strongest animal for oasis type + spawn during travel).
-     - If affordable within remaining home_troops & recovery clearing quota AND clearing
-       arrives before the raid wave: dispatch clearing via WriteGateway (with rally-point
-       readback) and keep the oasis row active for the first Start all.
-     - Otherwise: deactivate the oasis row via WriteGateway and enqueue it into
-       V2Orchestrator.clearing_queue so subsequent cycles clear and reopen it safely.
-  3. Never touch disabled villages (00-1C / 11607) or ASI targets.
+Batching & budget rules (Peter 2026-12-31 22:40):
+  1. Never drain a village's troops for ceasefire clearing: reserve the FULL steady-state
+     need of active non-oasis rows first (total_troops - active_steady_need), and cap
+     clearing waves strictly within the remaining surplus (and remaining live home_troops).
+  2. Size each clearing wave from the oasis's observed animals + travel-time worst-case
+     respawn (not a blanket server-wide max when fresh observation exists).
+  3. Rank oases by unified efficiency (expected_cycle_reward / (troops * rt_hours)) descending,
+     putting oases on the same efficiency scale as farm lists.
+  4. Oases that fit in this batch's surplus are cleared immediately and kept active;
+     overflow oases are deactivated and enqueued in V2Orchestrator.clearing_queue for
+     subsequent cycles to clear and reopen safely.
 """
 from __future__ import annotations
 
+import math
 import os
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from travian.v2.clearing_plan import observed_strongest_capacity, size_worst_case_clearing
+from travian.v2.efficiency import estimate_oasis_cycle_reward, row_efficiency
 from travian.v2.models import OasisMeta, SlotRecord, TargetRecord, VillageState
 from travian.v2.orchestrator import ClearingTask, V2Orchestrator
-from travian.v2.rules import DISABLED_VILLAGES, classify_slot_is_oasis, is_asi, is_canonical_oasis, planned_oasis_troops, round_trip_hours
+from travian.v2.rules import (
+    DEFAULT_SEND_INTERVAL_SECONDS,
+    DISABLED_VILLAGES,
+    classify_slot_is_oasis,
+    is_asi,
+    is_canonical_oasis,
+    round_trip_hours,
+)
 from travian.v2.write_gateway import WriteGateway
 
 
@@ -63,14 +67,27 @@ def clear_stale_village_reserves(villages: dict[int, VillageState]) -> int:
     return cleared
 
 
-def _can_afford(home: dict[str, int], need: dict[str, int]) -> bool:
-    return all(int(home.get(u, 0)) >= int(n) for u, n in need.items() if int(n) > 0)
+def _can_afford(avail: dict[str, int], need: dict[str, int]) -> bool:
+    return all(int(avail.get(u, 0)) >= int(n) for u, n in need.items() if int(n) > 0)
 
 
-def _subtract_troops(home: dict[str, int], need: dict[str, int]) -> None:
+def _subtract_troops(avail: dict[str, int], need: dict[str, int]) -> None:
     for u, n in need.items():
         if int(n) > 0:
-            home[u] = max(0, int(home.get(u, 0)) - int(n))
+            avail[u] = max(0, int(avail.get(u, 0)) - int(n))
+
+
+def _steady_need(v: VillageState, sl: SlotRecord, interval_s: float) -> dict[str, int]:
+    rt_h = round_trip_hours(
+        sl.distance,
+        v.tribe,
+        sl.troops,
+        artifact=v.artifact_factor,
+        ts_level=v.tournament_level,
+        world_speed=v.world_speed,
+    )
+    waves = max(1, math.ceil((rt_h * 3600.0) / max(60.0, float(interval_s))))
+    return {u: int(n) * waves for u, n in sl.troops.items() if int(n) > 0}
 
 
 def run_ceasefire_recovery(
@@ -83,24 +100,35 @@ def run_ceasefire_recovery(
     oasis_meta: dict[str, OasisMeta],
     max_clearing_waves: int = 40,
     now: float | None = None,
+    send_interval_seconds: float = DEFAULT_SEND_INTERVAL_SECONDS,
 ) -> CeasefireRecoveryResult:
-    """Ensure no active oasis row is sent uncleared on the first Start all after a ceasefire."""
+    """Ensure no active oasis row is sent uncleared on the first Start all after a ceasefire,
+    without ever draining a village's steady-state troop budget.
+    """
     now_wall = time.time() if now is None else float(now)
     result = CeasefireRecoveryResult()
     result.stale_reserves_cleared = clear_stale_village_reserves(villages)
 
-    # Track live remaining home troops per village as we dispatch recovery clearing waves.
+    # Track BOTH live home troops AND steady-state surplus (total_troops - active_steady_need)
     remaining_home: dict[int, dict[str, int]] = {}
+    remaining_surplus: dict[int, dict[str, int]] = {}
     for vid, v in villages.items():
         base_home = dict(v.home_troops) if v.home_troops else dict(v.total_troops)
+        base_total = dict(v.total_troops) if v.total_troops else dict(base_home)
         remaining_home[vid] = {u: int(n) for u, n in base_home.items() if int(n) > 0}
-    # Reserve troops needed by active non-oasis rows for the first Start all
+        remaining_surplus[vid] = {u: int(n) for u, n in base_total.items() if int(n) > 0}
+
+    # Reserve full steady-state need of active non-oasis rows BEFORE any clearing wave
     for sl in slots:
         if sl.active and sl.village_id not in DISABLED_VILLAGES and not classify_slot_is_oasis(sl, oasis_meta):
+            v = villages.get(sl.village_id)
+            if v is None:
+                continue
             _subtract_troops(remaining_home.get(sl.village_id, {}), sl.troops)
+            _subtract_troops(remaining_surplus.get(sl.village_id, {}), _steady_need(v, sl, send_interval_seconds))
 
-    # Sort active oasis rows by nearest distance first (fastest clearing & highest efficiency).
-    active_oases: list[SlotRecord] = []
+    # Collect active oasis rows and rank by unified efficiency descending
+    active_oases: list[tuple[float, SlotRecord]] = []
     for sl in slots:
         if not sl.active:
             continue
@@ -112,16 +140,23 @@ def run_ceasefire_recovery(
             continue
         if is_asi(targets.get(sl.xy)):
             continue
-        active_oases.append(sl)
+        v = villages.get(sl.village_id)
+        if v is None:
+            continue
+        rt_h = round_trip_hours(
+            sl.distance, v.tribe, sl.troops,
+            artifact=v.artifact_factor, ts_level=v.tournament_level, world_speed=v.world_speed,
+        )
+        exp_cycle = estimate_oasis_cycle_reward(sl.xy, oasis_meta, send_interval_seconds=send_interval_seconds)
+        eff = row_efficiency(exp_cycle, sum(sl.troops.values()), rt_h)
+        active_oases.append((eff, sl))
 
-    active_oases.sort(key=lambda s: (s.distance, s.village_id, s.xy))
+    active_oases.sort(key=lambda item: (-item[0], item[1].distance, item[1].village_id, item[1].xy))
     caps_by_type = observed_strongest_capacity(oasis_meta)
-    # After a ceasefire, oasis_cache is stale (often empty from pre-ceasefire raids).
-    # Enforce a safe minimum standing capacity per oasis type so worst-case clearing clears respawned animals.
     for _ot in ("wood", "wood_crop", "clay", "clay_crop", "iron", "iron_crop", "crop", "crop50"):
         caps_by_type[_ot] = max(int(caps_by_type.get(_ot, 0)), 8)
 
-    for sl in active_oases:
+    for eff, sl in active_oases:
         v = villages.get(sl.village_id)
         if v is None:
             continue
@@ -136,22 +171,33 @@ def run_ceasefire_recovery(
             row_troops=sl.troops,
             capacity_by_type=caps_by_type,
             observed_here=meta.animals if meta is not None else None,
+            observed_age_hours=meta.observed_age_hours if meta is not None else None,
+            efficiency=eff,
         )
         home = remaining_home.get(sl.village_id, {})
-        combined_need = dict(plan.troops)
+        surplus = remaining_surplus.get(sl.village_id, {})
+
+        # Home check: clearing wave + this cycle's raid wave
+        home_need = dict(plan.troops)
         for u, n in sl.troops.items():
-            combined_need[u] = combined_need.get(u, 0) + int(n)
+            home_need[u] = home_need.get(u, 0) + int(n)
+        # Surplus check: clearing wave + steady-state waves for this oasis row
+        steady_need = dict(plan.troops)
+        for u, n in _steady_need(v, sl, send_interval_seconds).items():
+            steady_need[u] = steady_need.get(u, 0) + int(n)
+
         can_send_now = (
             plan.affordable
             and bool(plan.troops)
             and plan.clearing_arrives_before_raid
             and result.clearing_dispatched < max_clearing_waves
-            and _can_afford(home, combined_need)
+            and _can_afford(home, home_need)
+            and _can_afford(surplus, steady_need)
         )
 
         if can_send_now and not is_canonical_oasis(sl.troops, v.village_id, v.name, v.tribe):
-            # Never keep a non-canonical oasis row active before ledgered cutover normalizes it!
             can_send_now = False
+
         if can_send_now:
             res = gateway.send_clearing(
                 "ListOrganizer",
@@ -162,7 +208,11 @@ def run_ceasefire_recovery(
             if res.ok:
                 result.clearing_dispatched += 1
                 result.oases_kept_active_cleared += 1
-                _subtract_troops(home, combined_need)
+                _subtract_troops(home, home_need)
+                _subtract_troops(surplus, steady_need)
+                if meta is not None:
+                    meta.clearing_verified = True
+                    meta.clearing_note = "clearing_in_flight"
                 rt_s = round_trip_hours(
                     sl.distance,
                     v.tribe,
@@ -179,12 +229,13 @@ def run_ceasefire_recovery(
                     "xy": sl.xy,
                     "action": "cleared_and_kept_active",
                     "troops": dict(plan.troops),
+                    "efficiency": round(eff, 2),
+                    "reason": plan.reason,
                 })
                 continue
             result.clearing_failed += 1
 
-        # Otherwise: move this oasis row to a dedicated CLOSED list (never leave an inactive
-        # row inside an active list -> zero mixed lists!), and enqueue it for subsequent clearing.
+        # Cannot safely clear right now -> move to closed list (zero mixed lists!) and enqueue
         closed_list_name = "v2-oasis-pending-clear"
         if hasattr(gateway, "ensure_list"):
             gateway.ensure_list(
@@ -213,18 +264,21 @@ def run_ceasefire_recovery(
                 active=False,
                 village=v,
                 target=targets.get(sl.xy),
-                reason="ceasefire_awaiting_clearing",
+                reason="ceasefire_recovery_pending_clearing",
             )
         if deact.ok:
             result.oases_deactivated_for_queue += 1
+            if meta is not None:
+                meta.clearing_verified = False
+                meta.clearing_note = ""
             if plan.troops:
                 orchestrator.enqueue_clearing(
                     ClearingTask(
                         village_id=v.village_id,
                         xy=sl.xy,
-                        efficiency=100.0 / max(1.0, sl.distance),
-                        queued_at=now_wall,
                         troops=dict(plan.troops),
+                        efficiency=eff,
+                        queued_at=now_wall,
                     )
                 )
             result.details.append({
@@ -232,6 +286,16 @@ def run_ceasefire_recovery(
                 "xy": sl.xy,
                 "action": "deactivated_and_queued",
                 "troops": dict(plan.troops),
+                "efficiency": round(eff, 2),
+                "reason": plan.reason,
+            })
+        else:
+            result.clearing_failed += 1
+            result.details.append({
+                "village_id": v.village_id,
+                "xy": sl.xy,
+                "action": "deactivate_failed",
+                "reason": deact.reason,
             })
 
     return result

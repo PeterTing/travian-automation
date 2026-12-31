@@ -1,13 +1,14 @@
 """v2-owned oasis clearing schedule.
 
-After cutover v1 is gone, so ListOrganizer sizes and schedules every clearing wave.
-
-Worst case (Peter 2026-12-30 16:48): size for the strongest animal the oasis can hold,
-plus the most that can spawn between send and arrival. The standing capacity is the
-largest count of that strongest species observed on the same oasis type in the current
-oasis cache. That observed maximum is an empirical stand-in for the game cap, not a
-confirmed cap. Spawn during travel is ceil(one-way travel / that animal's spawn interval).
-An oasis is never skipped just because its cached animals are empty.
+Sizing rule (Peter 2026-12-30 16:48 + 2026-12-31 22:40):
+  - When fresh observed animals are available (from sampler or recent report), size the
+    clearing wave for the ACTUAL observed animals + worst-case spawn during travel
+    (ceil(one-way travel / strongest species spawn interval)).
+  - Only when observation is missing or stale (> STALE_OBSERVATION_HOURS) fall back to
+    the oasis type's observed standing maximum + travel-time spawn, and mark
+    used_fallback=True so callers know a fresh observation/scout is preferred.
+  - An oasis is never skipped just because its observed animals are empty: always add
+    travel-time respawn of the strongest species so a clearing wave is still sent.
 """
 from __future__ import annotations
 
@@ -18,6 +19,13 @@ from travian.modules.farm_rules import CLEAR_UNIT
 from travian.modules.oasis_combat import solve_oasis_clear, strongest_spawn_for_oasis
 from travian.v2.models import OasisMeta, VillageState
 from travian.v2.rules import round_trip_hours, unit_stat
+
+STALE_OBSERVATION_HOURS = 2.0
+
+EXACT_TIMERS_S = {
+    "rat": 300, "spider": 360, "snake": 420, "bat": 480, "boar": 540,
+    "wolf": 600, "bear": 660, "croc": 720, "tiger": 780, "elephant": 840,
+}
 
 
 @dataclass
@@ -40,6 +48,8 @@ class PlannedClearing:
     reserve_this_cycle: bool = False
     reason: str = ""
     row_troops: dict[str, int] = field(default_factory=dict)
+    efficiency: float = 0.0
+    used_fallback: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -61,6 +71,8 @@ class PlannedClearing:
             "affordable": self.affordable,
             "reserve_this_cycle": self.reserve_this_cycle,
             "reason": self.reason,
+            "efficiency": round(self.efficiency, 2),
+            "used_fallback": self.used_fallback,
         }
 
 
@@ -98,15 +110,19 @@ def size_worst_case_clearing(
     row_troops: dict[str, int],
     capacity_by_type: dict[str, int],
     observed_here: dict[str, int] | None = None,
+    observed_age_hours: float | None = None,
+    efficiency: float = 0.0,
 ) -> PlannedClearing:
-    # Exact per-animal timers from 'Oasis farming from a nerd' (seconds)
-    EXACT_TIMERS_S = {
-        "rat": 300, "spider": 360, "snake": 420, "bat": 480, "boar": 540,
-        "wolf": 600, "bear": 660, "croc": 720, "tiger": 780, "elephant": 840,
-    }
     otype = str(oasis_type or "").strip().lower()
     animal, fallback_interval_s = strongest_spawn_for_oasis(otype)
     interval_s = float(EXACT_TIMERS_S.get(animal, fallback_interval_s))
+
+    obs_fresh = (
+        observed_here is not None
+        and observed_age_hours is not None
+        and float(observed_age_hours) <= STALE_OBSERVATION_HOURS
+    )
+
     here = 0
     assumed: dict[str, int] = {}
     for name, n in (observed_here or {}).items():
@@ -116,17 +132,26 @@ def size_worst_case_clearing(
             assumed[sp] = max(assumed.get(sp, 0), cnt)
             if sp == animal:
                 here = max(here, cnt)
-    standing = max(int(capacity_by_type.get(otype, 0)), here)
+
     unit = CLEAR_UNIT.get(int(village.tribe or 0))
     clear_troops_probe = {unit: 1} if unit else {"t4": 1}
     one_way_h = _one_way_hours(village, distance, clear_troops_probe)
     travel_s = one_way_h * 3600.0
-    spawn = math.ceil(travel_s / interval_s) if travel_s > 0 else 0
-    assumed_n = standing + spawn
-    if assumed_n <= 0:
-        assumed_n = 1
-        spawn = max(spawn, 1)
-    assumed[animal] = max(assumed.get(animal, 0), assumed_n)
+    spawn = math.ceil(travel_s / interval_s) if travel_s > 0 else 1
+    spawn = max(1, spawn)
+
+    if obs_fresh:
+        standing = here
+        assumed[animal] = assumed.get(animal, 0) + spawn
+        used_fallback = False
+        reason = "observed_animals_plus_travel_spawn"
+    else:
+        standing = max(int(capacity_by_type.get(otype, 0)), here)
+        assumed_n = max(1, standing + spawn)
+        assumed[animal] = max(assumed.get(animal, 0), assumed_n)
+        used_fallback = True
+        reason = "stale_observation_worst_case_fallback"
+
     farm = {u: int(n) for u, n in row_troops.items() if int(n or 0) > 0}
     if not unit:
         return PlannedClearing(
@@ -147,6 +172,8 @@ def size_worst_case_clearing(
             affordable=False,
             reason="tribe_has_no_clearing_unit",
             row_troops=farm,
+            efficiency=efficiency,
+            used_fallback=used_fallback,
         )
     sim = solve_oasis_clear(
         int(village.tribe),
@@ -160,7 +187,6 @@ def size_worst_case_clearing(
     troops = {unit: count}
     clear_one_way = _one_way_hours(village, distance, troops)
     raid_one_way = _one_way_hours(village, distance, farm or troops)
-    # A raid sent right after the clearing wave arrives first only if it is faster.
     arrives_first = clear_one_way <= raid_one_way + 1e-9
     return PlannedClearing(
         village_id=village.village_id,
@@ -182,8 +208,10 @@ def size_worst_case_clearing(
             else "next_start_all_after_clearing_lands"
         ),
         affordable=True,
-        reason="worst_case_strongest_animal_plus_travel_spawn",
+        reason=reason,
         row_troops=farm,
+        efficiency=efficiency,
+        used_fallback=used_fallback,
     )
 
 

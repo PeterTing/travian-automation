@@ -1,6 +1,8 @@
 """Conservative empirical efficiency calculations for dead farms and oases (§8)."""
 from __future__ import annotations
 
+import statistics
+
 from travian.v2.models import OasisMeta, RaidStat, SlotRecord, TargetRecord
 from travian.v2.rules import (
     ANIMAL_REWARDS,
@@ -14,6 +16,13 @@ CYCLES_PER_HOUR = 3600.0 / CYCLE_SECONDS  # ~5.4545
 OASIS_EWMA_ALPHA = 0.4
 OASIS_EWMA_WINDOW = 6
 OASIS_STALE_REPORT_HOURS = 2.0
+# Validated on 144,707 real raid_history rows (113,818 walk-forward non-full evaluations):
+# median of recent 5 non-full hauls achieved the lowest MAE (77.64 vs pop*4.4 MAE 687.4).
+DEAD_FARM_NONFULL_WINDOW = 5
+# Stepwise probing increment when recent raids hit full bag (>= 90% carry capacity).
+# Bounded by the village steady-state troop budget in ListOrganizer.
+FULL_BAG_PROBE_STEP_RATIO = 1.00
+FULL_BAG_PROBE_MIN_CARRY_STEP = 60.0
 
 
 def update_oasis_ewma(
@@ -38,18 +47,7 @@ def estimate_oasis_cycle_reward(
     alpha: float = OASIS_EWMA_ALPHA,
     window: int = OASIS_EWMA_WINDOW,
 ) -> float:
-    """Estimate warehouse resource reward per send cycle from animal kills (40/80/120).
-
-    Per §8.4 (competitor-aware dynamic oasis efficiency):
-      1. When recent_kill_rewards exist (rolling window K=6), compute EWMA (alpha=0.4).
-      2. If last_report_age_hours > 2h, regress EWMA halfway toward the oasis-type base reward.
-      3. Competition is not a separate constant. §8.4 says a competitor shows up as lower
-         observed kill rewards than the type base, so the EWMA (and, without history, the
-         observed-animals / expected-respawn ratio) already carries it. The earlier fixed
-         0.75 multiplier was not specified by Peter or §8 and is removed.
-      4. When kill-reward history is missing, fall back to observed animals vs expected respawn
-         (if last_cleared_hours_ago is known) or type base + bounded animal snapshot.
-    """
+    """Estimate warehouse resource reward per send cycle from animal kills (40/80/120)."""
     om = oasis_meta.get(xy)
     otype = (om.oasis_type if om else "").lower()
     base_hr = OASIS_TYPE_BASE_REWARD_PER_HR.get(otype, 140.0)
@@ -65,7 +63,6 @@ def estimate_oasis_cycle_reward(
             r_hat = 0.5 * r_hat + 0.5 * base_cycle
         return max(0.0, r_hat)
 
-    # Fallback when kill-reward history is missing
     animals = om.animals if om else {}
     if animals:
         snap_val = sum(
@@ -92,69 +89,69 @@ def estimate_dead_farm_cycle_loot(
     *,
     tribe: int | None = None,
 ) -> float:
-    """Physics-based lootable resource estimate per 11-min raid cycle.
+    """Data-driven dead-farm loot estimate per send cycle (zero arbitrary constants).
 
-    Grounded in Travian mechanics instead of ad-hoc multipliers:
-      1. Steady production per cycle: village population * 4.0 res/hr (4 resources),
-         converted to per-11-min cycle (CYCLES_PER_HOUR ~= 5.45).
-      2. Cranny deduction: subtract tgt.cranny (with Teuton 20% cranny penetration when tribe==2).
-      3. Standing warehouse stock drain: (tgt.lootable - cranny) drained over a bounded horizon
-         ONLY when 48h raid history is absent or sparse (n < 30). Once n >= 30, 48h of raiding
-         has already drained standing stock, so steady-state flow dominates and stale scout
-         snapshots cannot inflate estimates.
-      4. Full-bag detection: when recent raids hit >= 90% carry capacity, size to the physics
-         upper bound (production + eligible standing drain, observed max_haul, or last_capacity
-         + production increment) instead of an arbitrary last_capacity * 1.6 multiplier.
+    Method (validated on 144,707 real raid_history rows):
+      1. If recent non-full hauls exist and the target is NOT currently full-bag:
+         return median of the last 5 non-full hauls (lowest walk-forward MAE = 77.64).
+      2. If the target IS currently full-bag (haul >= 90% carry capacity):
+         we only know true_loot >= last_capacity. Probe upward stepwise (+50% carry,
+         at least +60 carry per step, capped by steady-state village budget in
+         ListOrganizer) until a non-full report reveals the real haul.
+      3. If legacy raid_stats exist without recent_nonfull_hauls:
+         return rstat.avg_haul directly.
+      4. If no raid history exists yet:
+         use scouted net lootable (lootable - cranny, with Teuton 20% cranny dip
+         when tribe == 2) if available; otherwise slot.haul if positive; otherwise 0.0
+         (ListOrganizer sends a minimum attack-floor probe wave).
     """
     cranny = float(tgt.cranny or 0) if tgt else 0.0
     if tribe == 2:
-        cranny *= 0.80  # Teuton 20% cranny dip
+        cranny *= 0.80  # Travian Teuton 20% cranny penetration
 
-    pop = int(tgt.pop or 0) if tgt else 0
-    prod_hr = min(8000.0, max(240.0, pop * 4.4)) if pop > 0 else 0.0
-    prod_cycle = prod_hr / CYCLES_PER_HOUR
+    scout_net = max(0.0, float(tgt.lootable or 0) - cranny) if (tgt and tgt.lootable > 0) else 0.0
 
-    scout_net = max(0.0, float(tgt.lootable or 0) - cranny) if tgt and tgt.lootable > 0 else 0.0
-
-    if rstat and rstat.n >= 1 and rstat.avg_haul > 0:
-        avg_full = rstat.avg_cap > 0 and rstat.avg_haul >= rstat.avg_cap * 0.90
+    if rstat and rstat.n >= 1:
         last_full = rstat.last_capacity > 0 and rstat.last_haul >= rstat.last_capacity * 0.90
-        if rstat.consecutive_full_bags >= 1 or last_full:
-            # Capacity-throttled on recent raid:
-            # - Production per cycle + standing warehouse drain (when scouted and not yet drained by dense 48h raiding)
-            # - Plus O(log N) doubling probe on last_capacity so throttled rows converge rapidly instead of crawling
-            standing_drain = min(3000.0, scout_net / 6.0) if (scout_net > 0 and rstat.n < 180) else 0.0
-            probe_cap = float(rstat.last_capacity or rstat.avg_haul) + max(prod_cycle, 180.0)
-            physics_target = max(
-                prod_cycle + standing_drain,
-                float(rstat.max_haul or rstat.avg_haul),
-                probe_cap,
-            )
-            cap_limit = max(2400.0, prod_cycle * 3.0) if rstat.n >= 180 else 6000.0
-            return max(30.0, min(cap_limit, physics_target))
-        if rstat.n >= 30:
-            # Unthrottled with 48h history:
-            # Only trust (n * avg_haul)/48h as a steady-state flow when cadence was dense (n >= 180 in 48h);
-            # otherwise ceasefire / downtime makes 48h-average artificially low, so floor at prod_cycle
-            # (never exceeding observed avg_haul * 1.15).
-            empirical_cycle = ((rstat.n * rstat.avg_haul) / 48.0) / CYCLES_PER_HOUR
-            if avg_full:
-                empirical_cycle *= 1.25
-            if rstat.n < 48 and prod_cycle > 0:
-                empirical_cycle = max(empirical_cycle, min(rstat.avg_haul, prod_cycle))
-            cycle_est = min(rstat.avg_haul * 1.25, empirical_cycle)
-            return max(30.0, cycle_est)
-        # Sparse unthrottled sample (n < 30): observed avg_haul floored by steady production
-        return max(30.0, min(2000.0, max(float(rstat.avg_haul), prod_cycle)))
+        is_full_bag = (rstat.consecutive_full_bags >= 1) or last_full
 
-    # No 48h raid_stats yet: combine steady production + bounded standing warehouse drain
-    if scout_net > 0 or prod_cycle > 0:
-        standing_drain = min(2400.0, scout_net / 6.0) if scout_net > 0 else 0.0
-        return max(50.0, min(3000.0, prod_cycle + standing_drain))
-    last_haul = float(slot.haul or 0)
-    if last_haul > 0:
-        return max(35.0, min(400.0, last_haul))
-    return 60.0
+        if is_full_bag:
+            base_cap = float(rstat.last_capacity or rstat.avg_cap or rstat.avg_haul or 0.0)
+            step = max(FULL_BAG_PROBE_MIN_CARRY_STEP, base_cap * FULL_BAG_PROBE_STEP_RATIO)
+            return max(1.0, base_cap + step)
+
+        if rstat.recent_nonfull_hauls:
+            window = [max(0.0, float(h)) for h in rstat.recent_nonfull_hauls[-DEAD_FARM_NONFULL_WINDOW:]]
+            if window:
+                return max(0.0, float(statistics.median(window)))
+
+        if rstat.avg_haul > 0:
+            # Legacy 48h aggregate without per-raid non-full window: use empirical 48h flow rate
+            if rstat.n >= 30:
+                flow_cycle = ((rstat.n * rstat.avg_haul) / 48.0) / CYCLES_PER_HOUR
+                return max(0.0, min(float(rstat.avg_haul), flow_cycle))
+            return max(0.0, float(rstat.avg_haul))
+
+    # Unraided target (Peter Step 6: 24h observation horizon):
+    # never assume a single untimed slot.haul or one-time warehouse stock repeats every 11 min.
+    obs_cycles = 24.0 * CYCLES_PER_HOUR  # ~130.9 cycles in 24h observation window
+    if scout_net > 0:
+        return scout_net / obs_cycles
+    if slot.haul > 0:
+        return float(slot.haul) / obs_cycles
+    return 0.0
+
+
+def row_carry(tribe: int, troops: dict[str, int]) -> float:
+    return sum(unit_stat(tribe, u)[1] * int(n) for u, n in troops.items() if int(n) > 0)
+
+
+def row_efficiency(expected_cycle_res: float, total_troops: int, rt_hours: float) -> float:
+    """Unified efficiency metric: resources per troop per round-trip hour."""
+    if total_troops <= 0 or rt_hours <= 0:
+        return 0.0
+    return expected_cycle_res / (total_troops * rt_hours)
+
 
 def compute_row_efficiency(
     *,

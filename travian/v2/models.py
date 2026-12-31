@@ -111,6 +111,7 @@ class OasisMeta:
     last_report_age_hours: float | None = None
     competitor_detected: bool = False
     last_cleared_hours_ago: float | None = None
+    observed_age_hours: float | None = None
 
 
 @dataclass
@@ -124,6 +125,7 @@ class RaidStat:
     last_sent_troops: dict[str, int] = field(default_factory=dict)
     last_capacity: float = 0.0
     last_haul: float = 0.0
+    recent_nonfull_hauls: list[float] = field(default_factory=list)
 
 
 @dataclass

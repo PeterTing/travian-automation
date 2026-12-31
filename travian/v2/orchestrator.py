@@ -449,6 +449,13 @@ class V2Orchestrator:
                         continue
                     writes_ok += 1
                     clearing_dispatched += 1
+                    om_w = oasis_meta.get(wave.xy)
+                    if om_w is not None:
+                        om_w.clearing_note = "clearing_in_flight"
+                    self.clearing_queue = [
+                        t for t in self.clearing_queue
+                        if not (t.village_id == vid and t.xy == wave.xy)
+                    ]
                     for u, cnt in wave.troops.items():
                         if u in live_home:
                             live_home[u] = max(0, live_home[u] - int(cnt))
@@ -503,6 +510,8 @@ class V2Orchestrator:
                     if act.ok:
                         writes_ok += 1
                         already_activated.add((vid, wave.xy))
+                        if om_w is not None:
+                            om_w.clearing_verified = True
                     else:
                         writes_failed += 1
                         if moved_to_open:
@@ -536,6 +545,31 @@ class V2Orchestrator:
             key=lambda t: -(t.efficiency + (now_wall - t.queued_at) / 600.0)
         )
         if not self.shadow_mode and self.gateway is not None and not budget_exceeded:
+            from travian.v2.clearing_plan import observed_strongest_capacity, size_worst_case_clearing
+            caps_q = observed_strongest_capacity(oasis_meta)
+            q_live_home: dict[int, dict[str, int]] = {}
+            q_active_need: dict[int, dict[str, int]] = {}
+            for _vid, _vp in plan.villages.items():
+                _vs = villages.get(_vid)
+                if _vs is None:
+                    continue
+                q_live_home[_vid] = {u: max(0, int(n or 0)) for u, n in (_vs.home_troops or {}).items()}
+                for _w in getattr(_vp, "planned_clearing", []) or []:
+                    if getattr(_w, "reserve_this_cycle", False) and (_vid, _w.xy) in already_activated:
+                        for u, cnt in (_w.troops or {}).items():
+                            if u in q_live_home[_vid]:
+                                q_live_home[_vid][u] = max(0, q_live_home[_vid][u] - int(cnt))
+                an: dict[str, int] = {}
+                for _pl in _vp.lists:
+                    if not _pl.active:
+                        continue
+                    for _r in _pl.rows:
+                        if not _r.active:
+                            continue
+                        for u, n in _r.troops.items():
+                            an[u] = an.get(u, 0) + int(n)
+                q_active_need[_vid] = an
+
             remaining: list[ClearingTask] = []
             for task in self.clearing_queue:
                 if clearing_dispatched >= self.max_clearing_per_cycle or self.clock() >= deadline:
@@ -544,35 +578,120 @@ class V2Orchestrator:
                 vstate = villages.get(task.village_id)
                 if vstate is None:
                     continue
+                om_q = oasis_meta.get(task.xy)
+                if om_q is not None and (om_q.clearing_verified or om_q.clearing_note == "clearing_in_flight"):
+                    continue
                 planning = planning_villages[task.village_id]
                 if planning.clearing_planned_limit is not None:
-                    # Do not dispatch more clearing than this cycle's plan reserved.
                     if task.xy not in planning.reserved_planned_clearing():
                         remaining.append(task)
                         continue
+                sl = slots_xy.get((task.village_id, task.xy))
+                send_troops = dict(task.troops)
+                can_activate_now = False
+                row_troops: dict[str, int] = dict(sl.troops) if sl is not None else {}
+                if sl is not None:
+                    dist = float(sl.distance or 0.0) or ((sl.x - vstate.x) ** 2 + (sl.y - vstate.y) ** 2) ** 0.5
+                    wplan = size_worst_case_clearing(
+                        village=vstate,
+                        xy=task.xy,
+                        distance=dist,
+                        oasis_type=om_q.oasis_type if om_q else "crop",
+                        row_troops=sl.troops,
+                        capacity_by_type=caps_q,
+                        observed_here=om_q.animals if om_q else None,
+                        observed_age_hours=om_q.observed_age_hours if om_q else None,
+                        efficiency=task.efficiency,
+                    )
+                    if wplan.affordable and wplan.troops:
+                        send_troops = dict(wplan.troops)
+                        can_activate_now = bool(wplan.activate_immediately_after_send)
+                lh = q_live_home.get(task.village_id, {})
+                an = q_active_need.get(task.village_id, {})
+                extra_r = row_troops if can_activate_now else {}
+                if lh and any(
+                    lh.get(u, 0) < int(cnt) + int(an.get(u, 0)) + int(extra_r.get(u, 0))
+                    for u, cnt in send_troops.items() if int(cnt) > 0
+                ):
+                    remaining.append(task)
+                    continue
                 res = self.gateway.send_clearing(
                     "ListOrganizer",
                     source_village=vstate,
                     xy=task.xy,
-                    troops=task.troops,
+                    troops=send_troops,
                 )
                 if res.ok:
                     clearing_dispatched += 1
-                    sl = slots_xy.get((task.village_id, task.xy))
+                    for u, cnt in send_troops.items():
+                        if u in lh:
+                            lh[u] = max(0, lh[u] - int(cnt))
+                    if om_q is not None:
+                        om_q.clearing_note = "clearing_in_flight"
                     if sl is not None:
                         dist = float(sl.distance or 0.0) or ((sl.x - vstate.x) ** 2 + (sl.y - vstate.y) ** 2) ** 0.5
                         rt = round_trip_hours(
-                            dist, vstate.tribe, task.troops,
+                            dist, vstate.tribe, send_troops,
                             artifact=vstate.artifact_factor, ts_level=vstate.tournament_level,
                             world_speed=vstate.world_speed,
                         )
-                        # Unknown distance: keep the 48 h upper bound used by the v1 clearing reader.
                         hold = rt * 3600.0
                     else:
                         hold = 48 * 3600.0
                     self._dispatched_clearing.append(
-                        (task.village_id, task.xy, dict(task.troops), self.wall_clock() + hold)
+                        (task.village_id, task.xy, dict(send_troops), self.wall_clock() + hold)
                     )
+                    if can_activate_now and sl is not None and is_canonical_oasis(sl.troops, vstate.village_id, vstate.name, vstate.tribe):
+                        list_name = moved_to_list.get((task.village_id, task.xy)) or sl.list_name
+                        orig_closed = list_name
+                        moved_open = False
+                        if "-closed-" in list_name or "pending-clear" in list_name:
+                            open_list = list_name.replace("-closed-", "-") if "-closed-" in list_name else "v2-oasis-other-1"
+                            self.gateway.ensure_list("ListOrganizer", village=vstate, list_name=open_list, only_losses=True, reason="open_oasis_after_clearing")
+                            mv = self.gateway.atomic_move_slot(
+                                "ListOrganizer",
+                                src_list=list_name,
+                                dst_list=open_list,
+                                xy=task.xy,
+                                village=vstate,
+                                target=targets.get(task.xy),
+                                require_inactive=True,
+                                reason="move_oasis_to_open_list_after_clearing",
+                            )
+                            if mv.ok:
+                                list_name = open_list
+                                moved_to_list[(task.village_id, task.xy)] = open_list
+                                moved_open = True
+                            else:
+                                list_name = ""
+                        if list_name:
+                            act = self.gateway.set_slot_active(
+                                "ListOrganizer",
+                                list_name=list_name,
+                                xy=task.xy,
+                                active=True,
+                                village=vstate,
+                                target=targets.get(task.xy),
+                                reason="activate_after_clearing_sent",
+                            )
+                            if act.ok:
+                                already_activated.add((task.village_id, task.xy))
+                                if om_q is not None:
+                                    om_q.clearing_verified = True
+                                for u, cnt in row_troops.items():
+                                    an[u] = an.get(u, 0) + int(cnt)
+                            elif moved_open:
+                                self.gateway.atomic_move_slot(
+                                    "ListOrganizer",
+                                    src_list=list_name,
+                                    dst_list=orig_closed,
+                                    xy=task.xy,
+                                    village=vstate,
+                                    target=targets.get(task.xy),
+                                    require_inactive=True,
+                                    reason="rollback_oasis_activate_after_clearing",
+                                )
+                                moved_to_list[(task.village_id, task.xy)] = orig_closed
                 else:
                     remaining.append(task)
             self.clearing_queue = remaining

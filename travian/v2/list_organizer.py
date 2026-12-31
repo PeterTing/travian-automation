@@ -427,46 +427,22 @@ class ListOrganizer:
             oasis_meta=oasis_meta or {},
             capacity_by_type=capacity_by_type or {},
         )
-        if planned_clearing:
-            extra: dict[str, int] = {}
-            scheduled_xy = set()
-            # Schedule every row, but reserve only the waves expected to leave this
-            # cycle. Reserving the whole backlog at once would consume 09-3C's t4
-            # and close oasis rows that are already open. The next-round count is
-            # the village's clearing_planned_limit when known, otherwise 1.
-            limit = village.clearing_planned_limit
-            if limit is None:
-                limit = 1
-            ranked = sorted(
-                [w for w in planned_clearing if w.affordable],
-                key=lambda w: w.xy,
-            )
-            chosen = ranked[: max(0, int(limit))]
-            chosen_xy = {w.xy for w in chosen}
-            for wave in planned_clearing:
-                wave.reserve_this_cycle = wave.xy in chosen_xy
-                scheduled_xy.add(wave.xy)
-                if not wave.reserve_this_cycle:
-                    continue
-                for u, n in wave.troops.items():
-                    extra[u] = extra.get(u, 0) + int(n)
-            # v2 owns clearing after cutover. Keep in-flight reserve, and keep v1
-            # planned waves only for oases v2 did not schedule.
-            reserve = dict(village.clearing_inflight)
-            for xy, troops in village.reserved_planned_clearing().items():
-                if xy in scheduled_xy:
-                    continue
-                for u, n in troops.items():
-                    reserve[u] = reserve.get(u, 0) + max(0, int(n or 0))
-            for u, n in extra.items():
-                reserve[u] = reserve.get(u, 0) + n
-            clearing_reserve = reserve
-            budget = {
-                u: max(0, int(n or 0) - int(clearing_reserve.get(u, 0)))
-                for u, n in village.total_troops.items()
-                if int(n or 0) > 0
-            }
-            rem_steady = dict(budget)
+        # Budget starts from total_troops minus physically in-flight clearing troops only.
+        # New planned_clearing waves are reserved AFTER active farm lists claim their
+        # steady-state budget so clearing ONLY uses remaining surplus (never starving active lists).
+        scheduled_xy = {w.xy for w in planned_clearing}
+        clearing_reserve = dict(village.clearing_inflight)
+        for xy, troops in village.reserved_planned_clearing().items():
+            if xy in scheduled_xy:
+                continue
+            for u, n in troops.items():
+                clearing_reserve[u] = clearing_reserve.get(u, 0) + max(0, int(n or 0))
+        budget = {
+            u: max(0, int(n or 0) - int(clearing_reserve.get(u, 0)))
+            for u, n in village.total_troops.items()
+            if int(n or 0) > 0
+        }
+        rem_steady = dict(budget)
 
         # §8.2 Unified marginal-gain allocation across dead farms AND oases on one efficiency scale.
         # Every candidate starts at n = 0 (closed). Oasis rows are all-or-nothing at their fixed
@@ -605,6 +581,29 @@ class ListOrganizer:
             elif best_kind == "dead_upsize":
                 best_row.troops[best_unit] = best_row.troops.get(best_unit, 0) + best_step
                 self._refresh_row_metrics(tribe, best_row, village)
+
+        # Reserve planned clearing waves strictly from remaining steady-state surplus,
+        # ranked by oasis efficiency descending (never starving active farm lists).
+        if planned_clearing:
+            limit = village.clearing_planned_limit
+            if limit is None:
+                limit = 5
+            ranked_waves = sorted(
+                [w for w in planned_clearing if w.affordable and w.troops],
+                key=lambda w: (-w.efficiency, w.one_way_hours, w.xy),
+            )
+            reserved_cnt = 0
+            for wave in ranked_waves:
+                if reserved_cnt >= max(0, int(limit)):
+                    break
+                need = dict(wave.troops)
+                if all(rem_steady.get(u, 0) >= int(cnt) for u, cnt in need.items() if int(cnt) > 0):
+                    wave.reserve_this_cycle = True
+                    reserved_cnt += 1
+                    for u, cnt in need.items():
+                        rem_steady[u] = max(0, rem_steady.get(u, 0) - int(cnt))
+                    for u, cnt in wave.troops.items():
+                        clearing_reserve[u] = clearing_reserve.get(u, 0) + int(cnt)
 
         # Refresh band classification after final sizing and group into whole open / closed lists.
         for r in dead_rows:
@@ -872,9 +871,11 @@ class ListOrganizer:
                 row_troops=dict(r.troops),
                 capacity_by_type=capacity_by_type,
                 observed_here=(om.animals if om else None),
+                observed_age_hours=(om.observed_age_hours if om else None),
+                efficiency=r.efficiency,
             )
             waves.append(wave)
-        waves.sort(key=lambda w: w.xy)
+        waves.sort(key=lambda w: (-w.efficiency, w.one_way_hours, w.xy))
         owned = {u: int(n or 0) for u, n in village.total_troops.items()}
         used = {u: int(n or 0) for u, n in village.clearing_inflight.items()}
         for wave in waves:

@@ -238,3 +238,22 @@ UNCERTAIN_ITEMS: tuple[str, ...] = (
     "死羊村莊個別產量與山洞等級（依真實 raid_history 與 scout_reports 統計分佈生成）",
     "競爭者實際派兵頻率（由 map.sql 鄰近玩家人口／距離／族別與 oasis_cache 空洲率推估）",
 )
+
+
+# Calibrated oasis respawn sensitivity profiles (based on VM ceasefire sampler:
+# 50 oases over 30 min -> 12/50 = 24% actively spawning at 8.35 animals/hr, overall 2.00/hr).
+# Cooldown length & trigger mechanism are not yet uniquely identified from 30 min of sampling,
+# so simulations report BOTH "slow" (conservative, aligned to ~24% active) and "fast" profiles
+# while the VM sampler continues collecting data.
+OASIS_RESPAWN_PROFILES: dict[str, dict[str, object]] = {
+    "slow": {
+        "cooldown_range_s": (1.5 * 3600.0, 4.5 * 3600.0),
+        "spontaneous_on_expiry": True,
+        "raid_trigger_prob": 1.0,
+    },
+    "fast": {
+        "cooldown_range_s": (0.5 * 3600.0, 1.5 * 3600.0),
+        "spontaneous_on_expiry": True,
+        "raid_trigger_prob": 1.0,
+    },
+}

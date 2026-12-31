@@ -41,6 +41,7 @@ def build_world_from_real_snapshot(
     v1_intel_json: str | Path | None = None,
     with_competitors: bool = True,
     seed: int = 20261231,
+    respawn_profile: str = "slow",
 ) -> tuple[TravianSimWorld, dict[str, TargetRecord], dict[str, OasisMeta], dict[str, RaidStat]]:
     """Build a high-fidelity TravianSimWorld from the real 2026-12-31 baseline & map.sql."""
     base = json.loads(Path(baseline_json).read_text(encoding="utf-8"))
@@ -48,7 +49,7 @@ def build_world_from_real_snapshot(
     vmap = {int(v["village_id"]): v for v in samples.get("villages_map", [])}
     vmap_by_xy = {f"{int(v['x'])}|{int(v['y'])}": v for v in samples.get("villages_map", [])}
 
-    world = TravianSimWorld(seed=seed)
+    world = TravianSimWorld(seed=seed, respawn_profile=respawn_profile)
     # 1. Load our villages (post-ceasefire: all troops returned home -> home_troops == total_troops)
     for vid_str, vraw in (base.get("villages") or {}).items():
         vid = int(vid_str)
@@ -180,12 +181,13 @@ def run_ceasefire_and_cycles_simulation(
     ledger_path: str | Path | None = None,
     cutover_batch_rows: int = 25,
     seed: int = 20261231,
+    respawn_profile: str = "slow",
 ) -> dict[str, Any]:
     """Run full Ceasefire Recovery + N cycles (11 min each) and verify every invariant per cycle."""
     world, targets, oasis_meta, raid_stats = build_world_from_real_snapshot(
         baseline_json, vm_samples_json, oasis_cache_db,
         v1_intel_json=v1_intel_json,
-        with_competitors=with_competitors, seed=seed,
+        with_competitors=with_competitors, seed=seed, respawn_profile=respawn_profile,
     )
     orig_2237_xys = {
         f"{sl.x}|{sl.y}"
@@ -195,6 +197,12 @@ def run_ceasefire_and_cycles_simulation(
     }
     # Simulate 4 hours of ceasefire animal respawn
     respawned_during_ceasefire = world.simulate_ceasefire_respawn(hours=4.0)
+    # Sync fresh sampler snapshot into oasis_meta before ceasefire recovery
+    for oxy, oobj in world.oases.items():
+        om_s = oasis_meta.get(oxy)
+        if om_s is not None:
+            om_s.animals = dict(oobj.animals)
+            om_s.observed_age_hours = 0.0
 
     page = SimGamePage(world)
     gw = WriteGateway(page=page)
@@ -328,12 +336,25 @@ def run_ceasefire_and_cycles_simulation(
 
         # 4. Advance simulated world by 11 minutes (660s)
         world.advance(cycle_seconds)
-        # Feed new dead-farm battle reports back into raid_stats (like report_collector)
+        # Feed new battle reports back into oasis_meta & raid_stats (like report_collector)
+        from travian.v2.efficiency import DEAD_FARM_NONFULL_WINDOW, update_oasis_ewma
         for rep in world.reports[processed_reports:]:
-            if rep.get("is_oasis"):
-                continue
             rxy = str(rep.get("xy") or "")
             if not rxy:
+                continue
+            if rep.get("is_oasis"):
+                om_r = oasis_meta.get(rxy)
+                oobj = world.oases.get(rxy)
+                if om_r is not None:
+                    if oobj is not None:
+                        om_r.animals = dict(oobj.animals)
+                        om_r.observed_age_hours = 0.0
+                    if rep.get("kind") == "clearing" and rep.get("sword") in ("green", "yellow"):
+                        om_r.clearing_verified = True
+                        om_r.clearing_note = ""
+                        om_r.last_cleared_hours_ago = 0.0
+                    elif rep.get("kind") == "raid":
+                        update_oasis_ewma(om_r, float(rep.get("kill_reward") or 0.0))
                 continue
             haul = float(rep.get("haul") or 0.0)
             cap = float(rep.get("carry") or 0.0)
@@ -350,6 +371,9 @@ def run_ceasefire_and_cycles_simulation(
                     rs.consecutive_full_bags += 1
                 else:
                     rs.consecutive_full_bags = 0
+                    rs.recent_nonfull_hauls.append(haul)
+                    if len(rs.recent_nonfull_hauls) > DEAD_FARM_NONFULL_WINDOW:
+                        rs.recent_nonfull_hauls = rs.recent_nonfull_hauls[-DEAD_FARM_NONFULL_WINDOW:]
             rs.last_haul = haul
             rs.last_capacity = cap
         processed_reports = len(world.reports)
