@@ -56,10 +56,10 @@ def _check(plan, *, villages=None, slots=None, targets=None, raid_stats=None):
 class TestInvariantsFireOnBadPlans(unittest.TestCase):
     def test_good_plan_has_zero_violations(self):
         plan = _plan([
-            PlannedList("v2-oasis-brick-iron-1", "oasis_brick_iron", True, [_row("1|1", oasis=True, kind="brick_iron")]),
+            PlannedList("v2-oasis-brick-iron-1", "oasis_brick_iron", True, [_row("1|1", troops={"t2": 1, "t4": 1, "t6": 1}, oasis=True, kind="brick_iron")]),
             PlannedList("v2-dead-e5-20", "dead", True, [_row("2|2")]),
         ])
-        v, c, counts = _check(plan)
+        v, c, counts = _check(plan, villages={18268: _village(total={"t2": 100, "t4": 5000, "t6": 100})})
         self.assertEqual(v, [])
         self.assertEqual(c, [])
         self.assertEqual(set(counts), set(INVARIANT_NAMES))

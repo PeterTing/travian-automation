@@ -41,6 +41,7 @@ from travian.v2.models import OasisMeta, RaidStat, SlotRecord, TargetRecord, Vil
 from travian.v2.orchestrator import V2Orchestrator
 from travian.v2.invariants import check_plan_invariants
 from travian.v2.rules import is_asi, is_holding_list_name
+from travian.v2.rules import slot_target_is_oasis
 from travian.v2.snapshot_loader import load_snapshot_file
 
 TZ_TAIPEI = timezone(timedelta(hours=8))
@@ -389,6 +390,7 @@ def load_freshest_farm_list_structure(
                         booty_max=int(lr.get("bootyMax") or 0),
                         icon=lr.get("icon"),
                         active=bool(sl.get("isActive")),
+                        is_oasis=slot_target_is_oasis(sl),
                     )
                 )
         slots = new_slots

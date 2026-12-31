@@ -4,6 +4,7 @@
 Compares, per village, on current persisted data:
   A. current_v2   : the current ListOrganizer same_unit plan (floor sizing + concave upsize)
   B. marginal     : greedy marginal-gain allocation across dead farms AND oases on one scale
+                  (oasis rows are all-or-nothing and keep their existing troops)
   C. marginal_dyn : B, but oasis value uses a dynamic competition factor from oasis_cache history
 Scores every method with ONE evaluator (expected resources/hour).
 """
@@ -129,7 +130,7 @@ def main():
         v = villages[vid]
         units = {u: n for u, n in s.troops.items() if n > 0}
         u = next(iter(units)) if units else None
-        if u is None or unit_stat(v.tribe, u)[1] <= 0:
+        if not oasis and (u is None or unit_stat(v.tribe, u)[1] <= 0):
             ranked = [k for k in ("t4", "t6", "t5", "t1", "t2", "t3") if v.total_troops.get(k, 0) >= 2 and unit_stat(v.tribe, k)[1] > 0]
             u = ranked[0] if ranked else "t1"
         c = cands.setdefault(vid, {})
@@ -170,7 +171,8 @@ def main():
             if n <= 0:
                 continue
             f = row["_f"]
-            rt = round_trip_hours(row["dist"], v.tribe, {row["unit"]: n}, artifact=v.artifact_factor, ts_level=v.tournament_level, world_speed=v.world_speed)
+            fixed = row["cur"] if row["oasis"] else {row["unit"]: n}
+            rt = round_trip_hours(row["dist"], v.tribe, fixed, artifact=v.artifact_factor, ts_level=v.tournament_level, world_speed=v.world_speed)
             waves_per_h = 1.0 / CYCLE_H  # Start all every 11 min
             tot += f(n) * waves_per_h
         return tot
@@ -205,6 +207,22 @@ def main():
                     continue
                 u = row["unit"]
                 cur = alloc[xy]
+                if row["oasis"]:
+                    # Peter 17:22: open or close an oasis with its existing fixed composition.
+                    if cur > 0 or not row["cur"]:
+                        continue
+                    rt = round_trip_hours(row["dist"], v.tribe, row["cur"], artifact=v.artifact_factor,
+                                          ts_level=v.tournament_level, world_speed=v.world_speed)
+                    waves = max(1, math.ceil(rt / CYCLE_H))
+                    need = {unit: n * waves for unit, n in row["cur"].items()}
+                    if any(used.get(unit, 0) + n > budget.get(unit, 0) for unit, n in need.items()):
+                        continue
+                    step = sum(row["cur"].values())
+                    gain = row["_f"](step)
+                    mg = gain / max(1e-9, step * rt)
+                    if gain > 0 and (best is None or mg > best[0]):
+                        best = (mg, xy, step, waves, u)
+                    continue
                 step = max(1, attack_floor(v.tribe, u)) if cur == 0 else 1
                 if cur == 0 and step < attack_floor(v.tribe, u):
                     step = attack_floor(v.tribe, u)
@@ -220,7 +238,11 @@ def main():
                 break
             _, xy, step, waves, u = best
             alloc[xy] += step
-            used[u] = used.get(u, 0) + step * waves
+            if rows[xy]["oasis"]:
+                for unit, n in rows[xy]["cur"].items():
+                    used[unit] = used.get(unit, 0) + n * waves
+            else:
+                used[u] = used.get(u, 0) + step * waves
         allocB = [(rows[xy], n) for xy, n in alloc.items()]
 
         def summ(al):

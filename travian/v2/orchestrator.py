@@ -17,7 +17,7 @@ from typing import Callable
 from travian.v2.list_organizer import ListOrganizer
 from travian.v2.models import OasisMeta, OrganizePlan, RaidStat, SlotRecord, TargetRecord, VillageState
 from travian.v2.observation import ObservationTracker
-from travian.v2.rules import round_trip_hours
+from travian.v2.rules import classify_slot_is_oasis, round_trip_hours
 from travian.v2.write_gateway import WriteGateway
 
 
@@ -162,6 +162,11 @@ class V2Orchestrator:
                         budget_exceeded = True
                         break
                     if d.op == "edit_troops" and d.troops:
+                        source_slot = slots_xy.get((vid, d.xy))
+                        if (d.xy in oasis_meta) or (
+                            source_slot is not None and classify_slot_is_oasis(source_slot, oasis_meta)
+                        ):
+                            continue
                         self.gateway.edit_slot_troops(
                             "ListOrganizer",
                             list_name=d.target_list,

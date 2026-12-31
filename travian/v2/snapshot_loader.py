@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from travian.v2.models import OasisMeta, RaidStat, SlotRecord, TargetRecord, VillageState
+from travian.v2.rules import slot_target_is_oasis
 
 
 def load_snapshot_dict(
@@ -55,6 +56,7 @@ def load_snapshot_dict(
                     booty_max=int(sl.get("booty_max") or 0),
                     icon=sl.get("icon"),
                     active=bool(sl.get("active")),
+                    is_oasis=slot_target_is_oasis(sl),
                 )
             )
 

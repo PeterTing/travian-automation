@@ -147,8 +147,35 @@ def is_brick_iron_oasis(oasis_type: str, list_name: str = "") -> bool:
     return any(k in ln for k in ("brick", "iron", "clay"))
 
 
+def clean_troops(troops: dict[str, int] | None) -> dict[str, int]:
+    return {str(u): int(n) for u, n in (troops or {}).items() if int(n or 0) > 0}
+
+
+def is_fixed_oasis_111(troops: dict[str, int] | None) -> bool:
+    # Peter 2026-12-31 17:22: oasis rows send 1 each of exactly three unit types.
+    t = clean_troops(troops)
+    return len(t) == 3 and all(n == 1 for n in t.values())
+
+
+def oasis_list_name(name: str) -> bool:
+    ln = (name or "").lower()
+    return any(k in ln for k in ("oasis", "brick-iron", "iron-brick", "綠洲"))
+
+
+def slot_target_is_oasis(slot_data: dict) -> bool:
+    # Read explicit oasis metadata from v1 slot data or a GraphQL dump slot.
+    if slot_data.get("is_oasis") is True:
+        return True
+    target = slot_data.get("target")
+    tt = slot_data.get("target_type")
+    if tt is None and isinstance(target, dict):
+        tt = target.get("type")
+    value = str(tt if tt is not None else "").strip().lower()
+    return value == "3" or "oasis" in value
+
+
 def classify_slot_is_oasis(slot: SlotRecord, oasis_meta: dict[str, OasisMeta]) -> bool:
-    if slot.xy in oasis_meta:
+    if getattr(slot, "is_oasis", False) or slot.xy in oasis_meta:
         return True
     nm = (slot.list_name or "").lower()
     if "oasis" in nm or "brick-iron" in nm or "iron-brick" in nm:

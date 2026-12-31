@@ -17,6 +17,7 @@ from travian.v2.rules import (
     round_trip_hours,
     waves_in_flight,
 )
+from travian.v2.rules import clean_troops, classify_slot_is_oasis, is_fixed_oasis_111
 
 INVARIANT_NAMES = (
     "disabled_village",
@@ -33,6 +34,8 @@ INVARIANT_NAMES = (
     "list_row_cap_100",
     "no_duplicate_rows",
     "quarantine_rows_inactive",
+    "oasis_troops_unchanged",
+    "oasis_troops_fixed_111",
 )
 
 
@@ -153,6 +156,48 @@ def check_plan_invariants(
                 contradictions.append(f"vid={vid} xy={qr.xy} both in planned list and quarantine")
             if qr.active:
                 v["quarantine_rows_inactive"].append(f"vid={vid} active_in_quarantine:{qr.xy}")
+        # Peter 17:22: oasis rows must remain 111 and must never have their troops changed.
+        oasis_xy: set[str] = set()
+        live_oasis = [
+            s for s in slots
+            if s.village_id == vid and classify_slot_is_oasis(s, oasis_meta)
+        ]
+        planned = [r for _, r in _planned_rows(vp)] + list(vp.quarantine_red) + list(vp.quarantine_yellow)
+        checked_sources: set[int] = set()
+        for r in planned:
+            source = next(
+                (s for s in live_oasis
+                 if s.xy == r.xy and s.list_id == r.source_list_id and s.slot_id == r.source_slot_id),
+                None,
+            )
+            if not (r.is_oasis or source is not None or r.xy in oasis_meta):
+                continue
+            oasis_xy.add(r.xy)
+            if source is not None:
+                checked_sources.add(id(source))
+            original = clean_troops(source.troops if source is not None else r.orig_troops)
+            actual = clean_troops(r.troops)
+            if actual != original:
+                v["oasis_troops_unchanged"].append(
+                    f"vid={vid} xy={r.xy} oasis_troops_changed:{original}->{actual}"
+                )
+            if not is_fixed_oasis_111(actual):
+                v["oasis_troops_fixed_111"].append(
+                    f"vid={vid} xy={r.xy} oasis_troops_not_111:{actual}"
+                )
+        # Existing deviations remain visible even if the planner excluded the row.
+        for s in live_oasis:
+            if id(s) not in checked_sources and not is_fixed_oasis_111(s.troops):
+                v["oasis_troops_fixed_111"].append(
+                    f"vid={vid} xy={s.xy} oasis_troops_not_111:{clean_troops(s.troops)}"
+                )
+            oasis_xy.add(s.xy)
+        for d in vp.diffs:
+            if d.op == "edit_troops" and d.xy in oasis_xy:
+                v["oasis_troops_unchanged"].append(
+                    f"vid={vid} xy={d.xy} oasis_edit_troops_diff:{d.troops}"
+                )
+
         if village is not None:
             budget = village.steady_budget()
             for u, n in used.items():

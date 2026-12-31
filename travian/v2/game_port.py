@@ -17,6 +17,7 @@ from typing import Any, Callable, Literal
 
 from travian.v2.action_log import ActionLogger
 from travian.v2.models import SlotRecord, VillageState
+from travian.v2.rules import slot_target_is_oasis, classify_slot_is_oasis
 
 
 class ShadowModeWriteError(PermissionError):
@@ -178,6 +179,7 @@ class GamePort:
                             booty_max=int(sl.get("booty_max") or 0),
                             icon=sl.get("icon"),
                             active=bool(sl.get("active")),
+                            is_oasis=slot_target_is_oasis(sl),
                         )
                     )
             dur_ms = (time.monotonic() - t0) * 1000.0
@@ -316,6 +318,7 @@ class GamePort:
                     "xy": sl.xy,
                     "troops": dict(sl.troops),
                     "active": bool(sl.active),
+                    "is_oasis": classify_slot_is_oasis(sl, {}),
                 }
                 break
         dur_ms = (time.monotonic() - t0) * 1000.0

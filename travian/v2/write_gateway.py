@@ -24,6 +24,7 @@ from travian.v2.rules import (
     is_holding_list_name,
     is_koala,
 )
+from travian.v2.rules import clean_troops, is_fixed_oasis_111, oasis_list_name
 
 Role = Literal[
     "ListOrganizer",
@@ -369,13 +370,22 @@ class WriteGateway:
     ) -> WriteResult:
         self._check_role(role, "edit_slot_troops", list_name)
         self._check_village_and_target(role, "edit_slot_troops", village, target)
-        cleaned = self._validate_troops(
-            role, "edit_slot_troops", village, troops, allow_sentinel_chief=allow_sentinel_chief
-        )
-
         t0 = time.monotonic()
         cur = self.page.read_slot_by_xy(list_name, xy)
         before_troops = dict(cur.get("troops") or {}) if cur else {}
+        if cur is not None and (cur.get("is_oasis") or oasis_list_name(list_name)):
+            if clean_troops(before_troops) != clean_troops(troops):
+                self._record_refusal(
+                    role, "edit_slot_troops",
+                    f"oasis_troops_fixed:{clean_troops(before_troops)}->{clean_troops(troops)}",
+                    list_name=list_name, xy=xy,
+                )
+                raise RuleViolationError(
+                    f"Standing rule violation: oasis row {list_name} {xy} troops are fixed"
+                )
+        cleaned = self._validate_troops(
+            role, "edit_slot_troops", village, troops, allow_sentinel_chief=allow_sentinel_chief
+        )
         self.action_logger.log(
             phase="intent", role=role, action="edit_slot_troops", result="pending",
             list_name=list_name, slot_id=cur.get("slot_id") if cur else None, xy=xy,
@@ -521,6 +531,9 @@ class WriteGateway:
         self._check_role(role, "add_slot", list_name)
         self._check_village_and_target(role, "add_slot", village, target)
         cleaned = self._validate_troops(role, "add_slot", village, troops)
+        if oasis_list_name(list_name) and not is_fixed_oasis_111(cleaned):
+            self._record_refusal(role, "add_slot", f"oasis_troops_not_111:{cleaned}", list_name=list_name, xy=xy)
+            raise RuleViolationError(f"Standing rule violation: new oasis row {list_name} {xy} must be 111")
         t0 = time.monotonic()
         self.action_logger.log(
             phase="intent", role=role, action="add_slot", result="pending",

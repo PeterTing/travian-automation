@@ -137,6 +137,7 @@ class SlotRecord:
     booty_max: int = 0
     icon: int | None = None  # 1=green, 2=yellow, 3=red
     active: bool = False
+    is_oasis: bool = False  # explicit target metadata from the game, independent of list name
 
 
 @dataclass

@@ -42,6 +42,7 @@ from travian.v2.rules import (
     unit_stat,
     waves_in_flight,
 )
+from travian.v2.rules import clean_troops
 
 SizingMode = Literal["unit_aware", "same_unit", "baseline"]
 
@@ -241,10 +242,14 @@ class ListOrganizer:
                 continue
 
             raw_troops = {u: int(n) for u, n in sl.troops.items() if int(n or 0) > 0}
-            if not raw_troops:
-                du = _select_default_unit(vstate)
-                raw_troops = {du: attack_floor(vstate.tribe, du)}
-            troops = enforce_attack_floor(vstate.tribe, raw_troops)
+            if is_oasis:
+                # Peter 17:22: oasis troops are fixed; report deviations, never adjust them.
+                troops = dict(raw_troops)
+            else:
+                if not raw_troops:
+                    du = _select_default_unit(vstate)
+                    raw_troops = {du: attack_floor(vstate.tribe, du)}
+                troops = enforce_attack_floor(vstate.tribe, raw_troops)
             dist = float(sl.distance or math.hypot(sl.x - vstate.x, sl.y - vstate.y) or 10.0)
             rt_h = _village_round_trip(vstate, dist, troops)
             waves = waves_in_flight(rt_h, self.send_interval_seconds)
@@ -333,20 +338,20 @@ class ListOrganizer:
             fl = attack_floor(tribe, primary_u)
             for r in rows:
                 if r.is_oasis:
-                    r.troops = enforce_attack_floor(tribe, r.troops)
+                    r.troops = dict(r.orig_troops)
                 else:
                     r.troops = {primary_u: fl}
         elif self.mode == "same_unit":
             for r in rows:
                 if r.is_oasis:
-                    r.troops = enforce_attack_floor(tribe, r.troops)
+                    r.troops = dict(r.orig_troops)
                 else:
                     u = next(iter(r.orig_troops))
                     r.troops = {u: attack_floor(tribe, u)}
         else:
             # baseline: keep orig_troops with attack<60 floor
             for r in rows:
-                r.troops = enforce_attack_floor(tribe, r.orig_troops)
+                r.troops = dict(r.orig_troops) if r.is_oasis else enforce_attack_floor(tribe, r.orig_troops)
 
         # Recompute rt_hours, waves, efficiency, and band
         for r in rows:
@@ -540,7 +545,7 @@ class ListOrganizer:
 
         # Final planner-side floor enforcement on every planned row (attack<60 => >=2).
         for r in rows:
-            fixed = enforce_attack_floor(tribe, r.troops)
+            fixed = clean_troops(r.orig_troops) if r.is_oasis else enforce_attack_floor(tribe, r.troops)
             if fixed != r.troops:
                 r.troops = fixed
                 self._refresh_row_metrics(tribe, r, village)
@@ -608,7 +613,7 @@ class ListOrganizer:
         diffs: list[DiffOp] = []
         for pl in all_lists:
             for r in pl.rows:
-                if r.troops != r.orig_troops:
+                if not r.is_oasis and r.troops != r.orig_troops:
                     diffs.append(
                         DiffOp(
                             op="edit_troops",
