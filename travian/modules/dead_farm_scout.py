@@ -564,6 +564,29 @@ CRANNY_RESCOUT_COOLDOWN_HOURS = 168.0
 SWORD_LOCK_RESCOUT_COOLDOWN_HOURS = 168.0
 
 
+def scout_outstanding(target: dict | None, ts: float) -> bool:
+    """True while a dispatched scout for this queued target has not reported yet.
+
+    next_scout_after on a queued target is the in-flight deadline (or a short send-fail
+    backoff). Requeueing such a target with next_scout_after=None makes the dispatcher send
+    a second scout before the first one reports (live -69|62: defense scouts reported at
+    01:48, 03:18 and 04:30 on 2026-12-31 for one stale-intel requeue). Long cooldowns
+    (more than a day ahead) are not an outstanding scout.
+    """
+    if not target:
+        return False
+    if str(target.get("state") or "") not in (STATE_SCOUT_DEF_QUEUED, STATE_SCOUT_RES_QUEUED):
+        return False
+    pending = target.get("next_scout_after")
+    if pending is None:
+        return False
+    try:
+        pending = float(pending)
+    except (TypeError, ValueError):
+        return False
+    return float(ts) < pending <= float(ts) + 24 * 3600.0
+
+
 def is_cranny_hold_reason(reason: str | None) -> bool:
     r = str(reason or "")
     return r.startswith("zero_haul_cranny") or r.startswith("observation_cranny_gt_warehouse")

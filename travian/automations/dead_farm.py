@@ -6309,6 +6309,7 @@ def run_dead_farm_cycle(
                 if int((v.available_troops or {}).get("t8", 0) or 0) >= 4
                 or int((v.available_troops or {}).get("t7", 0) or 0) >= 10
             ]
+            from travian.modules.dead_farm_scout import scout_outstanding as _scout_outstanding
             _stale_requeued: list[str] = []
             for _ct in _cata_targets:
                 _vid_q = int(_ct["village_id"])
@@ -6346,6 +6347,9 @@ def run_dead_farm_cycle(
                 if _cq_l is not None and _cq_l <= 0 and _cata_sel_bldg(_ct) is None:
                     continue
                 _blk_q = _cata_intel_block(_ct, now=ts, max_intel_age_hours=cata_max_intel_age, require_fresh_intel=True)
+                if (_blk_q or _cblk_q == "missing_cranny_intel") and _scout_outstanding(_ct, ts):
+                    # The requested intel is already on its way; wait for that report.
+                    continue
                 if _blk_q:
                     if not cata_dry_run:
                         db.update_target(

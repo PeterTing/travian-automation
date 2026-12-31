@@ -890,6 +890,13 @@ def planner_reopen_rows(page, reopens: list[dict], current_slots: list[dict], po
         if cur is None or cur.get("active"):
             continue
         label = f"{d['list_name']}@{d.get('source_village') or d.get('source_village_id')} {d['x']}|{d['y']}"
+        # A list with no active row was closed whole by the village manager. Opening one row
+        # would mix active and inactive rows; the manager reopens the whole list instead.
+        if not any(
+            s.get("active") for s in current_slots or [] if str(s.get("list_id")) == str(d["list_id"])
+        ):
+            errors.append(f"reopen_deferred_whole_list_closed:{label}")
+            continue
         verdict = policy.slot(cur, "open")
         if verdict.blocked:
             errors.append(f"reopen_denied:{label}:{verdict.reason}")
@@ -1412,9 +1419,17 @@ def start_due_farm_lists(
     paused_before = _paused_total()
     label = job or "check"
     print(f"[{_scheduler_stamp(round_started)}] farm round start job={label} startup={startup}", flush=True)
+    # The farm round (check, clear and trim jobs) is the village farm-list manager's run, so
+    # every write it makes (sword closes, clearing follow-ups, admission, disposition, the
+    # village plan) carries the manager role. Before this, only a few inner blocks set the
+    # role, and every other write in the round was refused with role=- (sword rows stayed
+    # active, scouted targets were never added). The send lane presses Start all on its own
+    # and the dead-farm finder runs as "finder" in its own task.
+    from travian.modules.farm_manager import role as _manager_role
     try:
-        result = _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held,
-                             live_clock=live_clock, separate_jobs=separate_jobs, job=job)
+        with _manager_role("manager"):
+            result = _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held,
+                                 live_clock=live_clock, separate_jobs=separate_jobs, job=job)
         round_finished = time.time()
         print(
             f"[{_scheduler_stamp(round_finished)}] farm round finish job={label} "

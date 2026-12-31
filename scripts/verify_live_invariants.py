@@ -182,6 +182,44 @@ def _parse_resources(res_json: str | None) -> tuple[int, int, int]:
     return mx, cr, loot
 
 
+def refused_writes_since(log_path: str, since_ts: float) -> dict[str, Any]:
+    """Count farm-list writes the gateway refused after since_ts.
+
+    Lines without their own stamp take the last scheduler stamp above them. A refusal with
+    role=- means a legitimate write lost the manager role, which is always a bug. Finder
+    refusals are counted separately (the finder must hand those requests to the manager).
+    """
+    import re as _re
+    from datetime import datetime as _dt
+    stamp_re = _re.compile(r"^\[(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2})\]")
+    out: dict[str, Any] = {"no_role": {}, "finder": {}, "samples": []}
+    current = 0.0
+    try:
+        fh = open(log_path, "r", errors="replace")
+    except OSError as exc:
+        return {"error": type(exc).__name__, "no_role": {}, "finder": {}, "samples": []}
+    with fh:
+        for line in fh:
+            m = stamp_re.match(line)
+            if m:
+                try:
+                    current = _dt.fromisoformat(m.group(1)).timestamp()
+                except ValueError:
+                    pass
+                continue
+            if "farm manager refused write" not in line or current < since_ts:
+                continue
+            am = _re.search(r"action=(\S+) role=(\S+)", line)
+            if not am:
+                continue
+            action, role_name = am.group(1), am.group(2)
+            bucket = out["no_role"] if role_name == "-" else out["finder"]
+            bucket[action] = bucket.get(action, 0) + 1
+            if role_name == "-" and len(out["samples"]) < 5:
+                out["samples"].append(line.strip()[:200])
+    return out
+
+
 def verify_invariants(
     *,
     server: str = DEFAULT_SERVER,
@@ -892,6 +930,39 @@ def verify_invariants(
         "passed": len(fitting_closed) == 0,
         "count": len(fitting_closed),
         "violations": fitting_closed[:20],
+    }
+
+    # 21. The write gateway must not refuse writes that lost their role (role=-) in the last hour.
+    refused = refused_writes_since(log_path, now - 3600)
+    results["21_refused_writes"] = {
+        "passed": not refused.get("error") and not refused["no_role"],
+        "no_role": refused["no_role"],
+        "finder": refused["finder"],
+        "error": refused.get("error"),
+        "violations": refused["samples"],
+    }
+
+    # 22. One stale-intel requeue must not produce repeat defense scouts: a village scouted
+    # for defense twice within 4 hours means a second scout left before the first reported.
+    dup_scouts = []
+    try:
+        rows_ds = db.execute(
+            "SELECT village_id, created_at FROM scout_reports WHERE server = ? AND scout_type = 'defense' "
+            "AND created_at > ? ORDER BY village_id, created_at",
+            (str(server).rstrip("/"), now - 6 * 3600),
+        ).fetchall()
+        prev: dict[int, float] = {}
+        for r in rows_ds:
+            vid_ds, at_ds = int(r[0]), float(r[1])
+            if vid_ds in prev and at_ds - prev[vid_ds] < 4 * 3600:
+                dup_scouts.append({"village_id": vid_ds, "gap_min": round((at_ds - prev[vid_ds]) / 60.0, 1)})
+            prev[vid_ds] = at_ds
+    except Exception as exc:
+        dup_scouts = [{"error": type(exc).__name__}]
+    results["22_duplicate_defense_scouts"] = {
+        "passed": len(dup_scouts) == 0,
+        "count": len(dup_scouts),
+        "violations": dup_scouts[:20],
     }
 
     db.close()

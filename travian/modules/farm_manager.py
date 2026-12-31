@@ -92,8 +92,19 @@ def writer_allowed(action: str = "", list_name: str | None = None) -> bool:
         and getattr(_role_slot(), "pending_add_disable", False)
     ):
         return True
+    caller = "-"
+    try:
+        import sys as _sys
+        f = _sys._getframe(1)
+        # Skip the gateway wrappers so the log names the code that wanted to write.
+        while f is not None and f.f_code.co_name in ("wrapper", "wrapped", "writer_allowed"):
+            f = f.f_back
+        if f is not None and f.f_back is not None:
+            caller = f"{f.f_back.f_code.co_name}>{f.f_code.co_name}"
+    except Exception:
+        pass
     print(
-        f"farm manager refused write action={action} role={role_name or '-'} list={list_name or '-'}",
+        f"farm manager refused write action={action} role={role_name or '-'} list={list_name or '-'} caller={caller}",
         flush=True,
     )
     return False
@@ -1204,7 +1215,7 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
         village_surplus_steady: dict[int, dict[str, int]] = {}
         village_surplus_home: dict[int, dict[str, int]] = {}
         village_speed_meta: dict[int, tuple[int | None, float, int]] = {}
-        planned_list_toggles: list[tuple[int, int, int, str, str]] = []
+        planned_list_toggles: list[tuple[int, int, int, int, str, str, int]] = []
         planned_oasis_closes: list[dict] = []
         planned_farm_decisions: dict[str, str] = {}
 
@@ -1300,6 +1311,13 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             village_surplus_steady[vid] = dict(plan_u["remaining_steady"])
             village_surplus_home[vid] = dict(plan_u["remaining_round"] if plan_u["remaining_round"] is not None else home_budget)
 
+            # Opens follow this village's efficiency ranking, not list ids, so a
+            # high-id list such as #2287 is never starved behind lower ids.
+            eff_rank = {
+                str(_iid): _pos
+                for _pos, (_kind, _iid, _eff) in enumerate(plan_u.get("ranked_items") or [])
+                if _kind == "farm_list"
+            }
             for lid, action in plan_u["farm_decisions"].items():
                 rows_l = rows_by_list.get(lid) or []
                 need_change = any(bool(r.get("active")) != (action == "open") for r in rows_l)
@@ -1312,7 +1330,10 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
                     and any(not r.get("active") for r in rows_l)
                 )
                 act_cnt = sum(1 for r in rows_l if r.get("active"))
-                planned_list_toggles.append((0 if is_mixed else 1, 0 if action == "close" else 1, -act_cnt, str(lid), action))
+                planned_list_toggles.append((
+                    0 if is_mixed else 1, 0 if action == "close" else 1,
+                    eff_rank.get(str(lid), len(eff_rank)), -act_cnt, str(lid), action, int(vid),
+                ))
 
             planned_oasis_closes.extend(plan_u["oasis_close"])
             print(
@@ -1350,12 +1371,12 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             )
 
         planned_list_toggles.sort()
-        close_toggles = [t for t in planned_list_toggles if t[4] == "close"]
-        open_toggles = [t for t in planned_list_toggles if t[4] == "open"]
+        close_toggles = [t for t in planned_list_toggles if t[5] == "close"]
+        open_toggles = [t for t in planned_list_toggles if t[5] == "open"]
 
         # 5a. Execute ALL shortage closes (farm lists + oasis rows) WITHOUT yielding mid-batch
         #     so unaffordable lists never stay open across the next Start all.
-        for _mixed_rank, _act_rank, _neg_act, lid, action in close_toggles:
+        for _mixed_rank, _act_rank, _eff_pos, _neg_act, lid, action, _vid in close_toggles:
             _run_toggle(lid, action)
 
         _deact_unwrapped = getattr(flmod.deactivate_slot, "__wrapped__", flmod.deactivate_slot)
@@ -1375,14 +1396,15 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             _safe_checkpoint("farm_manager:closes_done")
 
         # 5b. Execute whole-list OPENS (mixed convergence uncapped; non-mixed capped at 2/pass).
-        non_mixed_toggles = 0
-        for mixed_rank, _act_rank, _neg_act, lid, action in open_toggles:
+        # The cap is per village: one village's opens never use up another village's turn.
+        non_mixed_toggles: dict[int, int] = {}
+        for mixed_rank, _act_rank, _eff_pos, _neg_act, lid, action, _vid in open_toggles:
             capped_open = mixed_rank != 0 and action == "open"
-            if capped_open and non_mixed_toggles >= MAX_WHOLE_LIST_TOGGLES_PER_PASS:
+            if capped_open and non_mixed_toggles.get(_vid, 0) >= MAX_WHOLE_LIST_TOGGLES_PER_PASS:
                 continue
             _run_toggle(lid, action)
             if capped_open:
-                non_mixed_toggles += 1
+                non_mixed_toggles[_vid] = non_mixed_toggles.get(_vid, 0) + 1
             _safe_checkpoint(f"farm_manager:{action}:{lid}")
 
         # Attack floor: a low-attack unit is never left at 1.
