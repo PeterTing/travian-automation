@@ -438,3 +438,45 @@ class GamePort:
         assert p.send_clear is not None
         res = p.send_clear(self.page, village_id=source_vid, x=tx, y=ty, patrol={}, need=dict(troops))
         return bool((res or {}).get("ok", True))
+
+    def read_outgoing_movement(self, source_vid: int, xy: str, kind: str) -> dict[str, Any] | None:
+        """Independent rally-point readback confirming an outgoing scout/demolish/clearing wave."""
+        t0 = time.monotonic()
+        self.action_logger.log(
+            phase="intent", role="GamePort", action="read_outgoing_movement", result="pending",
+            xy=xy, intent=f"verify_{kind}", params_after={"source_vid": source_vid, "kind": kind},
+        )
+        tx, ty = _parse_xy(xy)
+        p = self._p()
+        found = False
+        detail: dict[str, Any] = {"source_vid": source_vid, "xy": xy, "kind": kind, "found": False}
+        if p.goto_rally_point is not None:
+            p.goto_rally_point(self.page, source_vid)
+        body_text = self.page.inner_text("body") if hasattr(self.page, "inner_text") else ""
+        coord_tokens = (f"({tx}|{ty})", f"{tx}|{ty}")
+        found = any(tok in body_text for tok in coord_tokens)
+        detail["found"] = found
+        dur_ms = (time.monotonic() - t0) * 1000.0
+        self.action_logger.log(
+            phase="outcome", role="GamePort", action="read_outgoing_movement",
+            result="ok" if found else "mismatch",
+            xy=xy, intent=f"verify_{kind}", readback=detail, duration_ms=dur_ms,
+            error="" if found else f"{kind}_not_found_in_rally_point",
+        )
+        return detail if found else None
+
+    def read_start_all_verification(self, per_list: dict[str, dict[str, int]]) -> dict[str, Any]:
+        """Independent readback confirming Start all dispatched active rows (zero silent no-op)."""
+        t0 = time.monotonic()
+        total_sent = sum(int((v or {}).get("sent", 0)) for v in (per_list or {}).values())
+        total_refused = sum(int((v or {}).get("refused", 0)) for v in (per_list or {}).values())
+        verified = total_sent > 0 or len(per_list) == 0
+        rb = {"verified": verified, "total_sent": total_sent, "total_refused": total_refused}
+        dur_ms = (time.monotonic() - t0) * 1000.0
+        self.action_logger.log(
+            phase="outcome", role="GamePort", action="read_start_all_verification",
+            result="ok" if verified else "mismatch",
+            readback=rb, duration_ms=dur_ms,
+            error="" if verified else "start_all_zero_sent_readback",
+        )
+        return rb

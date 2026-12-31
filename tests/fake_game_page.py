@@ -24,6 +24,12 @@ class FakeGamePage:
     force_active_after_move_once: set[str] = field(default_factory=set)
     reject_unit_type_change: bool = False
     fail_start_all: bool = False
+    fail_start_all_readback: bool = False
+    fail_set_active_readback: bool = False
+    fail_only_losses_readback: bool = False
+    fail_add_readback: bool = False
+    fail_delete_readback: bool = False
+    fail_movement_readback: bool = False
     # Telemetry
     start_all_presses: int = 0
     scouts_sent: list[tuple[int, str, str]] = field(default_factory=list)
@@ -50,7 +56,8 @@ class FakeGamePage:
     def set_slot_active(self, list_name: str, slot_id: Any, active: bool) -> bool:
         for sl in self.lists.get(list_name, []):
             if sl["slot_id"] == slot_id:
-                sl["active"] = bool(active)
+                if not self.fail_set_active_readback:
+                    sl["active"] = bool(active)
                 return True
         return False
 
@@ -82,18 +89,22 @@ class FakeGamePage:
         return False
 
     def add_slot(self, list_name: str, xy: str, troops: dict[str, int], active: bool) -> Any:
+        if self.fail_add_readback:
+            return self._alloc_id()  # simulates UI returning success without persisting row
         return self.seed_slot(list_name, xy, troops, active=active)
 
     def delete_slot(self, list_name: str, slot_id: Any) -> bool:
         src = self.lists.get(list_name, [])
         for i, sl in enumerate(src):
             if sl["slot_id"] == slot_id:
-                src.pop(i)
+                if not self.fail_delete_readback:
+                    src.pop(i)
                 return True
         return False
 
     def set_only_losses(self, list_name: str, enabled: bool) -> bool:
-        self.only_losses[list_name] = bool(enabled)
+        if not self.fail_only_losses_readback:
+            self.only_losses[list_name] = bool(enabled)
         return True
 
     def read_only_losses(self, list_name: str) -> bool:
@@ -120,6 +131,29 @@ class FakeGamePage:
     def send_clearing(self, source_vid: int, xy: str, troops: dict[str, int]) -> bool:
         self.clearings_sent.append((source_vid, xy, dict(troops)))
         return True
+
+    def read_outgoing_movement(self, source_vid: int, xy: str, kind: str) -> dict[str, Any] | None:
+        if self.fail_movement_readback:
+            return None
+        if kind == "scout":
+            for sv, txy, mode in reversed(self.scouts_sent):
+                if sv == source_vid and txy == xy:
+                    return {"found": True, "source_vid": sv, "xy": txy, "kind": kind, "mode": mode}
+        elif kind == "demolish":
+            for sv, txy, bld, rams, catas in reversed(self.demolishes_sent):
+                if sv == source_vid and txy == xy:
+                    return {"found": True, "source_vid": sv, "xy": txy, "kind": kind, "building": bld}
+        elif kind == "clearing":
+            for sv, txy, tr in reversed(self.clearings_sent):
+                if sv == source_vid and txy == xy:
+                    return {"found": True, "source_vid": sv, "xy": txy, "kind": kind, "troops": tr}
+        return None
+
+    def read_start_all_verification(self, per_list: dict[str, dict[str, int]]) -> dict[str, Any]:
+        if self.fail_start_all_readback:
+            return {"verified": False, "error": "start_all_readback_mismatch"}
+        total_sent = sum(int(v.get("sent", 0)) for v in per_list.values())
+        return {"verified": True, "total_sent": total_sent}
 
     def snapshot_by_list_xy(self) -> dict[tuple[str, str], dict[str, Any]]:
         out: dict[tuple[str, str], dict[str, Any]] = {}

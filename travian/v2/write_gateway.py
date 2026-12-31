@@ -97,6 +97,8 @@ class GamePageAdapter(Protocol):
     def send_scout(self, source_vid: int, xy: str, mode: Literal["defense", "resources"]) -> bool: ...
     def send_demolish(self, source_vid: int, xy: str, target_building: str, rams: int, catas: int) -> bool: ...
     def send_clearing(self, source_vid: int, xy: str, troops: dict[str, int]) -> bool: ...
+    def read_outgoing_movement(self, source_vid: int, xy: str, kind: str) -> dict[str, Any] | None: ...
+    def read_start_all_verification(self, per_list: dict[str, dict[str, int]]) -> dict[str, Any]: ...
 
 
 def _role_owns_list(role: Role, list_name: str, action: WriteAction) -> bool:
@@ -233,20 +235,32 @@ class WriteGateway:
         else:
             ok = bool(raw)
             per_list = {}
-        rk: ActionResult = "ok" if ok else "failed"
+        verify_fn = getattr(self.page, "read_start_all_verification", None)
+        rb_check: dict[str, Any] = verify_fn(per_list) if (ok and callable(verify_fn)) else {"verified": ok}
+        verified = bool(ok and rb_check.get("verified", True))
+        if not ok:
+            rk: ActionResult = "failed"
+            err = "start_all_failed"
+        elif not verified:
+            rk = "mismatch"
+            err = str(rb_check.get("error") or "start_all_readback_mismatch")
+        else:
+            rk = "ok"
+            err = ""
         res = WriteResult(
-            ok=ok, action="press_start_all", role=role,
-            reason="ok" if ok else "start_all_failed",
+            ok=verified, action="press_start_all", role=role,
+            reason="ok" if verified else err,
             result_kind=rk, per_list_counts=per_list,
         )
         self.action_logger.log(
             phase="outcome", role=role, action="press_start_all", result=rk,
             intent="press_start_all", reason=reason,
-            readback={"per_list": per_list}, duration_ms=dur_ms,
-            error="" if ok else "start_all_failed",
+            readback={"per_list": per_list, "verified": verified, **{k: v for k, v in rb_check.items() if k != "verified"}},
+            duration_ms=dur_ms,
+            error=err,
         )
-        if not ok:
-            self._record_refusal(role, "press_start_all", "start_all_failed", result_kind="failed")
+        if not verified:
+            self._record_refusal(role, "press_start_all", err, result_kind=rk)
         self.audit_log.append(res)
         return res
 
@@ -270,7 +284,7 @@ class WriteGateway:
             phase="outcome", role=role, action="set_only_losses", result=rk,
             list_name=list_name, intent="set_only_losses", reason=reason,
             params_before={"only_losses": before}, params_after={"only_losses": enabled},
-            readback={"only_losses": got}, duration_ms=dur_ms, error=err,
+            readback={"only_losses": got, "verified": ok}, duration_ms=dur_ms, error=err,
         )
         if not ok:
             self._record_refusal(role, "set_only_losses", err, list_name=list_name, result_kind="mismatch")
@@ -333,7 +347,7 @@ class WriteGateway:
             intent="set_slot_active", reason=reason,
             params_before={"active": bool(cur.get("active"))},
             params_after={"active": active},
-            readback={"active": res.verified_active, "slot_id": res.new_slot_id},
+            readback={"active": res.verified_active, "slot_id": res.new_slot_id, "verified": ok},
             duration_ms=dur_ms, error=err,
         )
         if not ok:
@@ -398,7 +412,7 @@ class WriteGateway:
             list_name=list_name, slot_id=res.new_slot_id, xy=xy,
             intent="edit_slot_troops", reason=reason,
             params_before={"troops": before_troops}, params_after={"troops": cleaned},
-            readback={"troops": got_troops, "slot_id": res.new_slot_id},
+            readback={"troops": got_troops, "slot_id": res.new_slot_id, "verified": ok},
             duration_ms=dur_ms, error=err,
         )
         if not ok:
@@ -486,11 +500,117 @@ class WriteGateway:
             intent="atomic_move_slot", reason=reason,
             params_before={"src_list": src_list, "old_slot_id": src["slot_id"]},
             params_after={"dst_list": dst_list, "require_inactive": require_inactive},
-            readback={"new_slot_id": dst["slot_id"], "active": bool(dst.get("active"))},
+            readback={"new_slot_id": dst["slot_id"], "active": bool(dst.get("active")), "verified": True},
             duration_ms=dur_ms,
         )
         self.audit_log.append(res)
         return res
+
+    def add_slot(
+        self,
+        role: Role,
+        *,
+        village: VillageState,
+        list_name: str,
+        xy: str,
+        troops: dict[str, int],
+        active: bool = False,
+        target: TargetRecord | None = None,
+        reason: str = "add_slot",
+    ) -> WriteResult:
+        self._check_role(role, "add_slot", list_name)
+        self._check_village_and_target(role, "add_slot", village, target)
+        cleaned = self._validate_troops(role, "add_slot", village, troops)
+        t0 = time.monotonic()
+        self.action_logger.log(
+            phase="intent", role=role, action="add_slot", result="pending",
+            list_name=list_name, xy=xy, intent="add_slot", reason=reason,
+            params_after={"troops": cleaned, "active": bool(active)},
+        )
+        new_id = self.page.add_slot(list_name, xy, cleaned, bool(active))
+        after = self.page.read_slot_by_xy(list_name, xy)
+        dur_ms = (time.monotonic() - t0) * 1000.0
+        got_troops = {k: int(v) for k, v in (after.get("troops", {}) if after else {}).items() if int(v) > 0}
+        got_active = bool(after.get("active")) if after else None
+        ok = (after is not None) and (got_troops == cleaned) and (got_active is bool(active))
+        rk: ActionResult = "ok" if ok else "mismatch"
+        err = "" if ok else f"add_slot_readback_mismatch:want=({cleaned},{bool(active)}),got=({got_troops},{got_active})"
+        res = WriteResult(
+            ok=ok, action="add_slot", role=role,
+            reason="ok" if ok else err, result_kind=rk,
+            new_slot_id=after["slot_id"] if after else new_id,
+            verified_troops=got_troops if after else None,
+            verified_active=got_active,
+        )
+        self.action_logger.log(
+            phase="outcome", role=role, action="add_slot", result=rk,
+            list_name=list_name, slot_id=res.new_slot_id, xy=xy, intent="add_slot", reason=reason,
+            params_after={"troops": cleaned, "active": bool(active)},
+            readback={"slot_id": res.new_slot_id, "troops": got_troops, "active": got_active, "verified": ok},
+            duration_ms=dur_ms, error=err,
+        )
+        if not ok:
+            self._record_refusal(role, "add_slot", err, list_name=list_name, xy=xy, result_kind="mismatch")
+        self.audit_log.append(res)
+        return res
+
+    def delete_slot(
+        self,
+        role: Role,
+        *,
+        village: VillageState,
+        list_name: str,
+        xy: str,
+        reason: str = "delete_slot",
+    ) -> WriteResult:
+        self._check_role(role, "delete_slot", list_name)
+        self._check_village_and_target(role, "delete_slot", village, None)
+        t0 = time.monotonic()
+        cur = self.page.read_slot_by_xy(list_name, xy)
+        if cur is None:
+            res = WriteResult(ok=False, action="delete_slot", role=role, reason="slot_not_found", result_kind="failed")
+            self._record_refusal(role, "delete_slot", "slot_not_found", list_name=list_name, xy=xy, result_kind="failed")
+            self.audit_log.append(res)
+            return res
+        self.action_logger.log(
+            phase="intent", role=role, action="delete_slot", result="pending",
+            list_name=list_name, slot_id=cur["slot_id"], xy=xy, intent="delete_slot", reason=reason,
+            params_before={"slot_id": cur["slot_id"], "troops": cur.get("troops"), "active": bool(cur.get("active"))},
+        )
+        self.page.delete_slot(list_name, cur["slot_id"])
+        after = self.page.read_slot_by_xy(list_name, xy)
+        dur_ms = (time.monotonic() - t0) * 1000.0
+        ok = after is None
+        rk: ActionResult = "ok" if ok else "mismatch"
+        err = "" if ok else f"delete_slot_readback_still_present:slot_id={after.get('slot_id')}"
+        res = WriteResult(
+            ok=ok, action="delete_slot", role=role,
+            reason="ok" if ok else err, result_kind=rk,
+            new_slot_id=after["slot_id"] if after else None,
+        )
+        self.action_logger.log(
+            phase="outcome", role=role, action="delete_slot", result=rk,
+            list_name=list_name, slot_id=cur["slot_id"], xy=xy, intent="delete_slot", reason=reason,
+            params_before={"slot_id": cur["slot_id"]},
+            readback={"present_after_delete": after is not None, "verified": ok},
+            duration_ms=dur_ms, error=err,
+        )
+        if not ok:
+            self._record_refusal(role, "delete_slot", err, list_name=list_name, xy=xy, result_kind="mismatch")
+        self.audit_log.append(res)
+        return res
+
+    def _verify_outgoing(self, source_vid: int, xy: str, kind: str, dispatched: bool) -> tuple[bool, ActionResult, str, dict[str, Any]]:
+        if not dispatched:
+            return False, "failed", f"{kind}_send_failed", {"dispatched": False, "verified": False}
+        read_fn = getattr(self.page, "read_outgoing_movement", None)
+        if not callable(read_fn):
+            return False, "mismatch", f"{kind}_readback_unavailable", {"dispatched": True, "verified": False}
+        mv = read_fn(source_vid, xy, kind)
+        verified = mv is not None and bool(mv.get("found", True))
+        if not verified:
+            return False, "mismatch", f"{kind}_readback_mismatch", {"dispatched": True, "verified": False, "movement": mv}
+        return True, "ok", "", {"dispatched": True, "verified": True, "movement": mv}
 
     def send_scout(
         self,
@@ -510,18 +630,18 @@ class WriteGateway:
             xy=target.xy, intent=f"scout_{mode}",
             params_after={"source_vid": source_village.village_id, "mode": mode, "arrival_eta_taipei": eta_str},
         )
-        ok = self.page.send_scout(source_village.village_id, target.xy, mode)
+        dispatched = self.page.send_scout(source_village.village_id, target.xy, mode)
+        ok, rk, err, rb = self._verify_outgoing(source_village.village_id, target.xy, "scout", bool(dispatched))
         dur_ms = (time.monotonic() - t0) * 1000.0
-        rk: ActionResult = "ok" if ok else "failed"
-        res = WriteResult(ok=ok, action="send_scout", role=role, reason="ok" if ok else "scout_send_failed", result_kind=rk)
+        res = WriteResult(ok=ok, action="send_scout", role=role, reason="ok" if ok else err, result_kind=rk)
         self.action_logger.log(
             phase="outcome", role=role, action="send_scout", result=rk,
             xy=target.xy, intent=f"scout_{mode}",
             params_after={"source_vid": source_village.village_id, "mode": mode, "arrival_eta_taipei": eta_str},
-            readback={"dispatched": ok}, duration_ms=dur_ms, error="" if ok else "scout_send_failed",
+            readback=rb, duration_ms=dur_ms, error=err,
         )
         if not ok:
-            self._record_refusal(role, "send_scout", "scout_send_failed", xy=target.xy, result_kind="failed")
+            self._record_refusal(role, "send_scout", err, xy=target.xy, result_kind=rk)
         self.audit_log.append(res)
         return res
 
@@ -543,18 +663,18 @@ class WriteGateway:
             xy=target.xy, intent="demolish",
             params_after={"source_vid": source_village.village_id, "target_building": target_building, "rams": rams, "catas": catas},
         )
-        ok = self.page.send_demolish(source_village.village_id, target.xy, target_building, rams, catas)
+        dispatched = self.page.send_demolish(source_village.village_id, target.xy, target_building, rams, catas)
+        ok, rk, err, rb = self._verify_outgoing(source_village.village_id, target.xy, "demolish", bool(dispatched))
         dur_ms = (time.monotonic() - t0) * 1000.0
-        rk: ActionResult = "ok" if ok else "failed"
-        res = WriteResult(ok=ok, action="send_demolish", role=role, reason="ok" if ok else "demolish_send_failed", result_kind=rk)
+        res = WriteResult(ok=ok, action="send_demolish", role=role, reason="ok" if ok else err, result_kind=rk)
         self.action_logger.log(
             phase="outcome", role=role, action="send_demolish", result=rk,
             xy=target.xy, intent="demolish",
             params_after={"source_vid": source_village.village_id, "target_building": target_building, "rams": rams, "catas": catas},
-            readback={"dispatched": ok}, duration_ms=dur_ms, error="" if ok else "demolish_send_failed",
+            readback=rb, duration_ms=dur_ms, error=err,
         )
         if not ok:
-            self._record_refusal(role, "send_demolish", "demolish_send_failed", xy=target.xy, result_kind="failed")
+            self._record_refusal(role, "send_demolish", err, xy=target.xy, result_kind=rk)
         self.audit_log.append(res)
         return res
 
@@ -575,17 +695,17 @@ class WriteGateway:
             xy=xy, intent="oasis_clear",
             params_after={"source_vid": source_village.village_id, "troops": cleaned},
         )
-        ok = self.page.send_clearing(source_village.village_id, xy, cleaned)
+        dispatched = self.page.send_clearing(source_village.village_id, xy, cleaned)
+        ok, rk, err, rb = self._verify_outgoing(source_village.village_id, xy, "clearing", bool(dispatched))
         dur_ms = (time.monotonic() - t0) * 1000.0
-        rk: ActionResult = "ok" if ok else "failed"
-        res = WriteResult(ok=ok, action="send_clearing", role=role, reason="ok" if ok else "clearing_send_failed", result_kind=rk)
+        res = WriteResult(ok=ok, action="send_clearing", role=role, reason="ok" if ok else err, result_kind=rk)
         self.action_logger.log(
             phase="outcome", role=role, action="send_clearing", result=rk,
             xy=xy, intent="oasis_clear",
             params_after={"source_vid": source_village.village_id, "troops": cleaned},
-            readback={"dispatched": ok}, duration_ms=dur_ms, error="" if ok else "clearing_send_failed",
+            readback=rb, duration_ms=dur_ms, error=err,
         )
         if not ok:
-            self._record_refusal(role, "send_clearing", "clearing_send_failed", xy=xy, result_kind="failed")
+            self._record_refusal(role, "send_clearing", err, xy=xy, result_kind=rk)
         self.audit_log.append(res)
         return res
