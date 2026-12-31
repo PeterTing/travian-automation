@@ -106,6 +106,11 @@ class OasisMeta:
     # and has landed. animals == {} is NOT evidence of a verified clearing.
     clearing_verified: bool = False
     clearing_note: str = ""
+    # §8.4 dynamic competitor-aware oasis efficiency history (optional; falls back when empty)
+    recent_kill_rewards: list[float] = field(default_factory=list)
+    last_report_age_hours: float | None = None
+    competitor_detected: bool = False
+    last_cleared_hours_ago: float | None = None
 
 
 @dataclass
@@ -163,6 +168,7 @@ class PlannedRow:
     active: bool
     icon: int | None = None
     source_list_id: int | None = None
+    source_list_name: str = ""
     source_slot_id: Any = None
     source_was_active: bool = False
     band_name: str = ""
@@ -201,6 +207,7 @@ class DiffOp:
     village_id: int
     xy: str
     target_list: str
+    source_list: str = ""
     source_list_id: int | None = None
     source_slot_id: Any = None
     troops: dict[str, int] | None = None

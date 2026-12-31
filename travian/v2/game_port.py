@@ -17,7 +17,7 @@ from typing import Any, Callable, Literal
 
 from travian.v2.action_log import ActionLogger
 from travian.v2.models import SlotRecord, VillageState
-from travian.v2.rules import slot_target_is_oasis, classify_slot_is_oasis
+from travian.v2.rules import clean_troops, slot_target_is_oasis, classify_slot_is_oasis
 
 
 class ShadowModeWriteError(PermissionError):
@@ -48,6 +48,7 @@ class V1Primitives:
     send_catapult_attack: Callable[..., dict[str, Any]] | None = None
     send_clear: Callable[..., dict[str, Any]] | None = None
     enable_only_losses_ui: Callable[..., bool] | None = None
+    add_slot_ui: Callable[..., Any] | None = None
 
     @classmethod
     def load_default(cls) -> "V1Primitives":
@@ -359,7 +360,86 @@ class GamePort:
 
     def add_slot(self, list_name: str, xy: str, troops: dict[str, int], active: bool) -> Any:
         self._guard_write("add_slot", list_name=list_name, xy=xy)
-        raise NotImplementedError("add_slot live UI wrapper wired during Stage 3 scratch-list validation")
+        t0 = time.monotonic()
+        cleaned = clean_troops(troops)
+        x, y = _parse_xy(xy)
+        lid = self._resolve_list_id(list_name)
+        self.action_logger.log(
+            phase="intent",
+            role="GamePort",
+            action="add_slot",
+            result="pending",
+            list_name=list_name,
+            xy=xy,
+            intent="add_slot",
+            params_after={"list_id": lid, "x": x, "y": y, "troops": cleaned, "active": bool(active)},
+        )
+        p = self._p()
+        try:
+            if p.add_slot_ui is not None:
+                raw_id = p.add_slot_ui(
+                    self.page, lid, x=x, y=y, troops=dict(cleaned), active=bool(active)
+                )
+            else:
+                raw_id = _add_slot_ui_explicit_zeros(
+                    self.page, lid, x=x, y=y, troops=dict(cleaned), active=bool(active)
+                )
+        except Exception as exc:
+            dur_ms = (time.monotonic() - t0) * 1000.0
+            self.action_logger.log(
+                phase="outcome",
+                role="GamePort",
+                action="add_slot",
+                result="failed",
+                list_name=list_name,
+                xy=xy,
+                intent="add_slot",
+                params_after={"troops": cleaned, "active": bool(active)},
+                duration_ms=dur_ms,
+                error=str(exc),
+            )
+            raise
+
+        # Always refresh and read back the full composition after adding.
+        self.fetch_live_farm_lists(refresh=True)
+        after = self.read_slot_by_xy(list_name, xy)
+        got_troops = clean_troops(after.get("troops")) if after else {}
+        got_active = bool(after.get("active")) if after else None
+        # If Travian defaulted the newly added row to active while active=False was requested, deactivate it.
+        if after is not None and not active and got_active:
+            self.set_slot_active(list_name, after["slot_id"], False)
+            self.fetch_live_farm_lists(refresh=True)
+            after = self.read_slot_by_xy(list_name, xy)
+            got_troops = clean_troops(after.get("troops")) if after else {}
+            got_active = bool(after.get("active")) if after else None
+
+        verified = (
+            after is not None
+            and got_troops == cleaned
+            and got_active is bool(active)
+        )
+        dur_ms = (time.monotonic() - t0) * 1000.0
+        err = "" if verified else f"add_slot_readback_mismatch:want=({cleaned},{bool(active)}),got=({got_troops},{got_active})"
+        self.action_logger.log(
+            phase="outcome",
+            role="GamePort",
+            action="add_slot",
+            result="ok" if verified else "mismatch",
+            list_name=list_name,
+            slot_id=after["slot_id"] if after else raw_id,
+            xy=xy,
+            intent="add_slot",
+            params_after={"troops": cleaned, "active": bool(active)},
+            readback={
+                "slot_id": after["slot_id"] if after else raw_id,
+                "troops": got_troops,
+                "active": got_active,
+                "verified": verified,
+            },
+            duration_ms=dur_ms,
+            error=err,
+        )
+        return after["slot_id"] if after else raw_id
 
     def delete_slot(self, list_name: str, slot_id: Any) -> bool:
         self._guard_write("delete_slot", list_name=list_name)
@@ -507,3 +587,107 @@ class GamePort:
             error="" if verified else "start_all_zero_sent_readback",
         )
         return rb
+
+
+_ADD_SLOT_SET_TROOPS_JS = r"""(dlg, targetMap) => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    const units = [...dlg.querySelectorAll('input.unitAmount, input[name^="t"]')]
+        .filter((i) => /^t\d+$/.test(i.name || ''));
+    for (const u of Object.keys(targetMap)) {
+        if (!units.some((i) => i.name === u)) return 'unit_input_missing:' + u;
+    }
+    for (const inp of units) {
+        const want = Object.prototype.hasOwnProperty.call(targetMap, inp.name)
+            ? String(Math.max(1, Number(targetMap[inp.name])))
+            : '0';
+        const prev = inp.value;
+        setter.call(inp, want);
+        if (inp._valueTracker) {
+            try { inp._valueTracker.setValue(prev); } catch (_) {}
+        }
+        inp.dispatchEvent(new Event('input', {bubbles: true}));
+        inp.dispatchEvent(new Event('change', {bubbles: true}));
+        inp.dispatchEvent(new Event('blur', {bubbles: true}));
+    }
+    const got = {};
+    for (const inp of units) got[inp.name] = inp.value;
+    return got;
+}"""
+
+
+def _add_slot_ui_explicit_zeros(
+    page: Any,
+    list_id: int,
+    *,
+    x: int,
+    y: int,
+    troops: dict[str, int],
+    active: bool,
+) -> Any:
+    """Add a slot via the Travian Add Target dialog, setting all non-target unit inputs to 0."""
+    from travian.modules.farm_list import _ensure_farm_list_expanded, _farm_list_wrapper
+    from travian.modules.farm_list_ui import dismiss_open_dialogs, find_slot_id_in_dom, wait_dialogs_closed
+    from travian.modules.patrol import _click_locator, _set_input
+
+    cleaned = clean_troops(troops)
+    if not cleaned:
+        raise ValueError("add_slot requires at least one unit with count > 0")
+
+    dismiss_open_dialogs(page)
+    _ensure_farm_list_expanded(page, int(list_id))
+    wrapper = _farm_list_wrapper(page, int(list_id))
+    add_btn = wrapper.locator("td.addTarget")
+    if add_btn.count() == 0:
+        add_btn = page.locator("td.addTarget")
+    if add_btn.count() == 0 or not _click_locator(add_btn.first):
+        raise RuntimeError(f"add_target_button_missing:list={list_id}")
+
+    dlg = page.locator(".dialogWrapper, .dialogV2, .dialog, [role=dialog]").first
+    x_inp = dlg.locator('input[name="x"]')
+    y_inp = dlg.locator('input[name="y"]')
+    save_btn = dlg.locator('button[type="submit"].save, button.save')
+    for poll_i in range(25):
+        if x_inp.count() > 0 and y_inp.count() > 0 and save_btn.count() > 0:
+            break
+        if poll_i < 24:
+            page.wait_for_timeout(60)
+    if x_inp.count() == 0 or y_inp.count() == 0 or save_btn.count() == 0:
+        dismiss_open_dialogs(page)
+        raise RuntimeError(f"add_target_dialog_missing:list={list_id}")
+
+    list_sel = dlg.locator('select[name="listId"]')
+    if list_sel.count() > 0:
+        list_sel.first.select_option(str(int(list_id)))
+    _set_input(x_inp.first, str(int(x)))
+    _set_input(y_inp.first, str(int(y)))
+
+    # Explicitly set target units to requested counts and ALL non-target unit fields to "0".
+    dlg_handle = dlg.element_handle()
+    if dlg_handle is None:
+        dismiss_open_dialogs(page)
+        raise RuntimeError("add_target_dialog_handle_missing")
+    set_res = dlg_handle.evaluate(_ADD_SLOT_SET_TROOPS_JS, cleaned)
+    if isinstance(set_res, str):
+        dismiss_open_dialogs(page)
+        raise RuntimeError(f"add_target_unit_error:{set_res}")
+    if not isinstance(set_res, dict):
+        dismiss_open_dialogs(page)
+        raise RuntimeError(f"add_target_unit_unexpected:{set_res!r}")
+    for u, val in set_res.items():
+        want = str(cleaned[u]) if u in cleaned else "0"
+        if str(val) != want:
+            dismiss_open_dialogs(page)
+            raise RuntimeError(f"add_target_unit_not_set:{u}={val!r}!={want!r}")
+
+    if not _click_locator(save_btn.first):
+        dismiss_open_dialogs(page)
+        raise RuntimeError("add_target_save_click_failed")
+    wait_dialogs_closed(page, max_polls=25, step_ms=60)
+    dismiss_open_dialogs(page)
+    for poll_i in range(10):
+        sid = find_slot_id_in_dom(page, int(list_id), int(x), int(y))
+        if sid is not None:
+            return sid
+        if poll_i < 9:
+            page.wait_for_timeout(80)
+    return None
