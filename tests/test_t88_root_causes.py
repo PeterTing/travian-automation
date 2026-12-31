@@ -189,5 +189,111 @@ class T88RootCauseTests(unittest.TestCase):
             self.assertEqual(tr2.new_state, STATE_SCOUT_RES_QUEUED)
 
 
+    def test_regression1_clear_job_no_shadowed_patrol_dict_attr(self):
+        # Regression: farm_list.py had local dict 'patrol' shadowing module patrol,
+        # causing AttributeError: 'dict' object has no attribute 'sword_color' in oasis_clear.
+        fl_src = Path("travian/modules/farm_list.py").read_text()
+        self.assertNotIn("patrol.sword_color(", fl_src)
+        from travian.modules.patrol import sword_color
+        self.assertEqual(sword_color(1), "green")
+        self.assertEqual(sword_color(2), "yellow")
+        self.assertEqual(sword_color(3), "red")
+
+    def test_regression2_park_unready_blocks_yellow_sword_and_locked_player(self):
+        # Regression: 08 #2238 reopened -148|-77 (gruchiyama, fail_reason=raid_yellow_sword,
+        # state=scout_failed_inactive) and sent raids again. _park_unready_rows must park
+        # yellow/red sword rows, scout_failed_inactive rows, and locked players BEFORE opening.
+        from unittest.mock import patch
+        from travian.modules.farm_manager import _park_unready_rows
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "df.sqlite3"
+            store = DeadFarmStore(db_path)
+            server = "https://rog.x1.asia.travian.com"
+            now = 1798680000.0
+            with store._connect() as conn:
+                conn.execute(
+                    """INSERT INTO dead_farm_targets
+                       (server, village_id, x, y, tribe_id, village_name, player_id, player_name,
+                        alliance_id, alliance_name, population, inactive_days, state, fail_reason, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (server, 20112, -148, -77, 1, "gru", 6129, "gruchiyama", 0, "", 100, 10,
+                     "scout_failed_inactive", "raid_yellow_sword", now),
+                )
+                conn.execute(
+                    """INSERT INTO dead_farm_targets
+                       (server, village_id, x, y, tribe_id, village_name, player_id, player_name,
+                        alliance_id, alliance_name, population, inactive_days, state, fail_reason, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (server, 20113, -100, -50, 1, "lck", 7777, "lockedp", 0, "", 100, 10,
+                     "scouted_ready", None, now),
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS player_troop_lockouts (player_id INTEGER, player_name TEXT, reason TEXT, locked_at REAL, cleared_at REAL)"
+                )
+                conn.execute(
+                    "INSERT INTO player_troop_lockouts (player_id, player_name, reason, locked_at, cleared_at) VALUES (?, ?, ?, ?, NULL)",
+                    (7777, "lockedp", "raid_yellow_sword", now),
+                )
+                conn.commit()
+
+            lists = [
+                {"id": "2238", "name": "auto-dead-1-10", "village_id": 17314},
+                {"id": "2262", "name": "觀察", "village_id": 17314},
+                {"id": "2227", "name": "auto-dead-pending", "village_id": 17314},
+            ]
+            rows = [
+                {"list_id": "2238", "slot_id": 1, "x": -148, "y": -77, "active": False, "last_raid_icon": 2, "village_id": 17314},
+                {"list_id": "2238", "slot_id": 2, "x": -100, "y": -50, "active": False, "last_raid_icon": 1, "village_id": 17314},
+                {"list_id": "2238", "slot_id": 3, "x": -129, "y": -133, "active": False, "last_raid_icon": 1, "village_id": 17314},
+            ]
+            moved_calls = []
+            def fake_move(page, from_lid, sid, to_lid):
+                moved_calls.append((from_lid, sid, to_lid))
+                return True, "ok"
+
+            summary = {"moved": [], "errors": []}
+            with patch("travian.modules.dead_farm_map.DEFAULT_DB_PATH", db_path):
+                ok = _park_unready_rows(None, "2238", rows, lists, summary, fake_move)
+            self.assertTrue(ok)
+            self.assertEqual(moved_calls, [(2238, 1, 2262), (2238, 2, 2262)])
+            self.assertEqual(rows[0]["list_id"], "2262")
+            self.assertEqual(rows[1]["list_id"], "2262")
+            self.assertEqual(rows[2]["list_id"], "2238")
+
+    def test_regression3_admit_skips_closed_lists_no_mixed_list(self):
+        # Regression: _admit_scouted_ready added 26|41 to closed #2243, creating a 1/60 mixed list.
+        # When planned_decisions marks #2243 as 'close', _admit_scouted_ready must not admit into it.
+        from unittest.mock import patch
+        from travian.modules.farm_manager import _admit_scouted_ready
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "df.sqlite3"
+            store = DeadFarmStore(db_path)
+            server = "https://rog.x1.asia.travian.com"
+            now = 1798680000.0
+            with store._connect() as conn:
+                conn.execute(
+                    """INSERT INTO dead_farm_targets
+                       (server, village_id, x, y, tribe_id, village_name, player_id, player_name,
+                        alliance_id, alliance_name, population, inactive_days, state, wall_level,
+                        residence_level, palace_level, command_center_level, has_defenders,
+                        resources_json, last_scout_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?, ?)""",
+                    (server, 30001, 26, 41, 1, "t", 888, "deadp", 0, "", 100, 10, "scouted_ready",
+                     json.dumps({"wood": 500, "clay": 500, "iron": 500, "crop": 500, "cranny": 0, "lootable": 2000}),
+                     now, now),
+                )
+                conn.commit()
+            lists = [{"id": "2243", "name": "auto-dead-1-10", "village_id": 18256}]
+            summary = {"moved": [], "errors": []}
+            with patch("travian.modules.dead_farm_map.DEFAULT_DB_PATH", db_path),                  patch("travian.automations.dead_farm._add_slot_to_managed_list_ui") as mock_add:
+                _admit_scouted_ready(
+                    object(), lists, [], {"2243": lists[0]}, {"2243": "farm"},
+                    summary, lambda *a, **k: (True, "ok"), lambda s: False,
+                    planned_decisions={"2243": "close"},
+                )
+                mock_add.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()

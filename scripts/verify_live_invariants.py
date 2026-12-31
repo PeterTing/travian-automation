@@ -852,13 +852,21 @@ def verify_invariants(
         "violations": active_holding[:20],
     }
 
-    # 19. No clear_queue entry unattempted > 15 min when source village has home troops.
+    # 19. No clear_queue entry unattempted > 15 min OR stalled > 60 min after attempt,
+    #     and latest oasis_clear browser run must not have errored.
     clear_queue_stalled = []
     vid_by_lid = {
         str(fl.get("id")): (fl.get("ownerVillage") or {}).get("id")
         for fl in fls
         if fl.get("id") is not None
     }
+    slot_active_by_key = {}
+    for fl in fls:
+        fl_id = str(fl.get("id"))
+        for sl in (fl.get("slots") or []):
+            t = sl.get("target") or {}
+            if t.get("x") is not None and t.get("y") is not None:
+                slot_active_by_key[f"{fl_id}:{t['x']}:{t['y']}"] = bool(sl.get("isActive"))
     clear_q = rules_state.get("clear_queue") or {}
     for key, entry in clear_q.items():
         if not isinstance(entry, dict):
@@ -867,10 +875,17 @@ def verify_invariants(
         vid = vid_by_lid.get(lid)
         if vid is None or _is_disabled_village(vid):
             continue
-        if float(entry.get("attempted_at") or 0) > 0:
-            continue
         queued_at = float(entry.get("queued_at") or 0)
-        if queued_at <= 0 or (now - queued_at) <= 900.0:
+        attempted_at = float(entry.get("attempted_at") or 0)
+        if queued_at <= 0:
+            continue
+        is_unattempted_stalled = attempted_at <= 0 and (now - queued_at) > 900.0
+        is_attempted_stalled = (
+            attempted_at > 0
+            and not slot_active_by_key.get(str(key), False)
+            and (now - max(queued_at, attempted_at)) > 3600.0
+        )
+        if not (is_unattempted_stalled or is_attempted_stalled):
             continue
         home_here = home_by_vid.get(int(vid)) or {}
         if home_by_vid and sum(home_here.values()) <= 0:
@@ -881,11 +896,28 @@ def verify_invariants(
             "village_id": int(vid),
             "age_min": round((now - queued_at) / 60.0, 1),
             "was_active": bool(entry.get("was_active")),
+            "attempted": attempted_at > 0,
         })
+    clear_job_error = None
+    try:
+        _bs_path = Path("data/browser_scheduler.sqlite3")
+        if _bs_path.exists():
+            _bs_con = sqlite3.connect(f"file:{_bs_path}?mode=ro", uri=True, timeout=5)
+            try:
+                _last_cl = _bs_con.execute(
+                    "SELECT status, detail, finished_at FROM browser_runs WHERE group_name='oasis_clear' ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if _last_cl and str(_last_cl[0] or "") != "finished":
+                    clear_job_error = {"status": _last_cl[0], "detail": _last_cl[1], "finished_at": _last_cl[2]}
+            finally:
+                _bs_con.close()
+    except Exception:
+        pass
     clear_queue_stalled.sort(key=lambda v: (-v["age_min"], v["key"]))
     results["19_clear_queue_stalled"] = {
-        "passed": len(clear_queue_stalled) == 0,
+        "passed": len(clear_queue_stalled) == 0 and clear_job_error is None,
         "count": len(clear_queue_stalled),
+        "clear_job_error": clear_job_error,
         "violations": clear_queue_stalled[:20],
     }
 

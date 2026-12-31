@@ -3551,7 +3551,8 @@ def _farm_round(page, state, alerts, last_sent, patrol, now, startup, lane, held
                     or key in (state.get("follow_after") or {})):
                 queue.pop(key, None)
                 continue
-            if slot.get("active") and patrol.sword_color(slot.get("last_raid_icon")) not in ("red", "yellow"):
+            from travian.modules.patrol import sword_color as _cq_sword_color
+            if slot.get("active") and _cq_sword_color(slot.get("last_raid_icon")) not in ("red", "yellow"):
                 queue.pop(key, None)
                 continue
             closed = (state.get("closed") or {}).get(key) or {}

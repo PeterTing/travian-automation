@@ -400,6 +400,7 @@ def plan_unified_village_budget(
             "dist": 0.0,
             "steady": steady_cost,
             "round": round_cost,
+            "was_closed": all(not r.get("active") for r in rows),
         })
 
     for sl in active_oasis_rows or []:
@@ -1552,6 +1553,12 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
         close_toggles = [t for t in planned_list_toggles if t[5] == "close"]
         open_toggles = [t for t in planned_list_toggles if t[5] == "open"]
 
+        # 5a0. Immediately park any ALREADY-ACTIVE unsafe non-oasis rows (yellow/red sword, locked player, failed)
+        for lid_a, rows_a in list(rows_by_list.items()):
+            if any(r.get("active") for r in rows_a):
+                _park_unready_rows(page, str(lid_a), rows_a, lists, summary, move_slot_via_edit, include_active=True)
+                rows_by_list[lid_a] = [r for r in rows_a if str(r.get("list_id")) == str(lid_a)]
+
         # 5a. Execute ALL shortage closes (farm lists + oasis rows) WITHOUT yielding mid-batch
         #     so unaffordable lists never stay open across the next Start all.
         for _mixed_rank, _act_rank, _eff_pos, _neg_act, lid, action, _vid in close_toggles:
@@ -1669,10 +1676,11 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
             else:
                 summary["errors"].append(f"upsize:{lid}:{why}")
 
-        # 7. Admit scouted_ready targets into villages with remaining steady-state surplus.
+        # 7. Admit scouted_ready targets into villages with remaining steady-state surplus (open lists only).
         _admit_scouted_ready(
             page, lists, slots, info, kinds, summary, move_slot_via_edit, disabled_row,
             surplus_by_vid=village_surplus_steady,
+            planned_decisions=planned_farm_decisions,
         )
 
         # 7b. Convert shortage-closed lists to an abundant compatible raid unit (e.g. Roman t3 -> t5).
@@ -1757,58 +1765,125 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
 
 
 UNREADY_TARGET_STATES = ("candidate", "scout_def_queued", "scout_res_queued")
+UNSAFE_TARGET_STATES = ("scout_failed_inactive", "excluded")
+UNSAFE_FAIL_TOKENS = ("raid_yellow_sword", "raid_red_sword", "defenders_present", "scout_losses", "player_troop_lockout")
 
 
-def _park_unready_rows(page, lid: str, rows: list[dict], lists: list[dict], summary: dict, move_fn) -> bool:
-    """Before a whole-list open, move rows still waiting for scout intel to the village's
-    pending (待偵查) or waiting list, so the open never raids a target without intel and the
-    list is not left mixed by rows the admission gateway refuses. False: some unready row
-    could not be parked, so the list must not be opened yet."""
+def _park_unready_rows(page, lid: str, rows: list[dict], lists: list[dict], summary: dict, move_fn, *, include_active: bool = False) -> bool:
+    """Before a whole-list open (or on active non-oasis lists), move rows that are unready
+    (waiting for scout intel) OR unsafe (yellow/red sword, locked player, scout_failed_inactive,
+    excluded) to the village's holding list so they are never raided and the list stays uniform.
+    Returns False only if an unready/unsafe row could not be parked."""
     import sqlite3
+    from travian.modules.patrol import sword_color as _pm_sword_color
     try:
         from travian.modules.dead_farm_map import DEFAULT_DB_PATH
         db = sqlite3.connect(f"file:{DEFAULT_DB_PATH}?mode=ro", uri=True, timeout=10)
     except Exception:
-        return True
+        db = None
+    unready: list[tuple[dict, str]] = []
+    unsafe: list[tuple[dict, str]] = []
     try:
-        unready = []
+        locked_pids: set[int] = set()
+        if db is not None:
+            try:
+                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "player_troop_lockouts" in tables:
+                    locked_pids = {
+                        int(r[0]) for r in db.execute(
+                            "SELECT player_id FROM player_troop_lockouts WHERE cleared_at IS NULL AND player_id IS NOT NULL"
+                        )
+                    }
+            except Exception:
+                locked_pids = set()
         for sl in rows:
-            if sl.get("active"):
+            if not include_active and sl.get("active"):
+                continue
+            sc = _pm_sword_color(sl.get("last_raid_icon"))
+            if sc in ("red", "yellow"):
+                unsafe.append((sl, f"sword_{sc}"))
                 continue
             xy = _xy(sl)
-            if xy is None:
+            if xy is None or db is None:
                 continue
-            row = db.execute("SELECT state FROM dead_farm_targets WHERE x=? AND y=?", xy).fetchone()
-            if row is not None and str(row[0] or "") in UNREADY_TARGET_STATES:
-                unready.append(sl)
+            try:
+                row = db.execute(
+                    "SELECT state, fail_reason, player_id FROM dead_farm_targets WHERE x=? AND y=?",
+                    xy,
+                ).fetchone()
+                st = str(row[0] or "") if row is not None else ""
+                fr = str(row[1] or "") if row is not None else ""
+                pid = row[2] if row is not None else None
+            except Exception:
+                try:
+                    row = db.execute(
+                        "SELECT state FROM dead_farm_targets WHERE x=? AND y=?",
+                        xy,
+                    ).fetchone()
+                except Exception:
+                    row = None
+                st = str(row[0] or "") if row is not None else ""
+                fr = ""
+                pid = None
+            if row is None:
+                continue
+            if pid is not None and int(pid) in locked_pids:
+                unsafe.append((sl, "player_locked"))
+            elif st in UNSAFE_TARGET_STATES or any(tok in fr for tok in UNSAFE_FAIL_TOKENS):
+                unsafe.append((sl, fr or st))
+            elif st in UNREADY_TARGET_STATES:
+                unready.append((sl, st))
     finally:
-        db.close()
-    if not unready:
+        if db is not None:
+            db.close()
+    if not unready and not unsafe:
         return True
+
     vid = next((fl.get("village_id") for fl in lists or [] if str(fl.get("id")) == str(lid)), None)
-    dest = None
-    for wanted in ("auto-dead-pending", "auto-dead-waiting"):
-        dest = next(
-            (fl for fl in lists or [] if fl.get("village_id") == vid and str(fl.get("name") or "") == wanted),
-            None,
-        )
-        if dest is not None:
-            break
-    if dest is None:
-        return False
-    ok_all = True
-    for sl in unready:
-        ok, why = move_fn(page, int(lid), sl.get("slot_id"), int(dest["id"]))
-        if ok:
-            sl["list_id"] = str(dest["id"])
-            summary["moved"].append(f"unready {sl.get('x')}|{sl.get('y')} -> {dest.get('name')}")
-            print(
-                f"farm manager parked unready row list={lid} {sl.get('x')}|{sl.get('y')} -> {dest.get('name')}#{dest['id']}",
-                flush=True,
+    if vid is None:
+        vid = next((r.get("village_id") for r in rows if r.get("village_id") is not None), None)
+
+    def _find_holding(names: tuple[str, ...]):
+        for wanted in names:
+            w_low = wanted.lower()
+            found = next(
+                (
+                    fl for fl in lists or []
+                    if fl.get("village_id") is not None
+                    and vid is not None
+                    and int(fl.get("village_id")) == int(vid)
+                    and str(fl.get("name") or "").strip().lower() == w_low
+                ),
+                None,
             )
-        else:
+            if found is not None:
+                return found
+        return None
+
+    dest_unready = _find_holding(("auto-dead-pending", "auto-dead-waiting", "觀察", "auto-dead-failed"))
+    dest_unsafe = _find_holding(("觀察", "auto-dead-failed", "auto-dead-waiting", "auto-dead-pending"))
+
+    ok_all = True
+    for items, dest, tag in ((unsafe, dest_unsafe, "unsafe"), (unready, dest_unready, "unready")):
+        if not items:
+            continue
+        if dest is None:
+            summary["errors"].append(f"park_{tag}:{lid}:no_holding_list:vid={vid}")
             ok_all = False
-            summary["errors"].append(f"park_unready:{lid}:{sl.get('x')}|{sl.get('y')}:{why}")
+            continue
+        for sl, why_tag in items:
+            ok, why = move_fn(page, int(lid), sl.get("slot_id"), int(dest["id"]))
+            if ok:
+                sl["list_id"] = str(dest["id"])
+                sl["active"] = False
+                summary["moved"].append(f"{tag}({why_tag}) {sl.get('x')}|{sl.get('y')} -> {dest.get('name')}")
+                print(
+                    f"farm manager parked {tag} row list={lid} {sl.get('x')}|{sl.get('y')} ({why_tag}) -> {dest.get('name')}#{dest['id']}",
+                    flush=True,
+                )
+            else:
+                ok_all = False
+                summary["errors"].append(f"park_{tag}:{lid}:{sl.get('x')}|{sl.get('y')}:{why}")
     return ok_all
 
 
@@ -1946,7 +2021,7 @@ def oasis_sword_violations(farm_lists: list[dict], state: dict | None = None, no
     return bad
 
 
-def _admit_scouted_ready(page, lists, slots, info, kinds, summary, move_fn, disabled_row, *, surplus_by_vid: dict[int, dict[str, int]] | None = None) -> None:
+def _admit_scouted_ready(page, lists, slots, info, kinds, summary, move_fn, disabled_row, *, surplus_by_vid: dict[int, dict[str, int]] | None = None, planned_decisions: dict[str, str] | None = None) -> None:
     """Place eligible scouted_ready dead-farm targets into their nearest enabled raider village."""
     import json
     import math
@@ -1974,11 +2049,15 @@ def _admit_scouted_ready(page, lists, slots, info, kinds, summary, move_fn, disa
                     "SELECT player_id FROM player_troop_lockouts WHERE cleared_at IS NULL AND player_id IS NOT NULL"
                 )
             }
-        # Map enabled raider villages -> their primary target farm list (auto-dead-1-10 or auto-dead-probe)
+        # Map enabled raider villages -> an OPEN target farm list (never admit into a closed list,
+        # because adding a slot leaves it active and creates a mixed non-oasis list).
         dest_list_by_vid: dict[int, dict] = {}
         for fl in lists or []:
             vid = fl.get("village_id")
             if vid is None or int(vid) in DISABLED_VILLAGES:
+                continue
+            lid_s = str(fl.get("id"))
+            if planned_decisions is not None and planned_decisions.get(lid_s) != "open":
                 continue
             name = str(fl.get("name") or "").strip().lower()
             if name == "auto-dead-1-10":
