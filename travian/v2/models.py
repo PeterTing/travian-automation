@@ -204,7 +204,7 @@ class PlannedList:
 
 @dataclass
 class DiffOp:
-    op: Literal["deactivate", "activate", "edit_troops", "move_slot", "quarantine_move"]
+    op: Literal["deactivate", "activate", "edit_troops", "move_slot", "quarantine_move", "send_clearing"]
     village_id: int
     xy: str
     target_list: str
@@ -234,6 +234,8 @@ class VillagePlan:
     committed: dict[str, int] = field(default_factory=dict)
     send_interval_seconds: float = 613.0
     budget_uncertainties: list[str] = field(default_factory=list)
+    planned_clearing: list[Any] = field(default_factory=list)
+    excluded_settler_rows: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def est_total_res_hr(self) -> float:
@@ -253,6 +255,7 @@ class OrganizePlan:
     # Separate from per-cycle diffs: executed only by the one-time cutover.
     oasis_normalizations: list[Any] = field(default_factory=list)
     disabled_oasis_report: dict[str, Any] = field(default_factory=dict)
+    excluded_settler_rows: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def total_res_hr(self) -> float:

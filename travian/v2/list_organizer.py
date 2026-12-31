@@ -167,6 +167,9 @@ class ListOrganizer:
         raid_stats: dict[str, RaidStat],
     ) -> OrganizePlan:
         """Compute complete deterministic Step 1 plans across all active villages."""
+        self._excluded_settlers: list[dict] = []
+        from travian.v2.clearing_plan import observed_strongest_capacity
+        capacity_by_type = observed_strongest_capacity(oasis_meta)
         by_vid, quarantine, revived_players = self._prepare_rows(
             villages=villages,
             slots=slots,
@@ -207,12 +210,18 @@ class ListOrganizer:
                 village=vstate,
                 rows=by_vid.get(vid, []),
                 q_rows=quarantine.get(vid, []),
+                oasis_meta=oasis_meta,
+                capacity_by_type=capacity_by_type,
             )
+            vplan.excluded_settler_rows = [
+                row for row in self._excluded_settlers if int(row["village_id"]) == vid
+            ]
             plan.villages[vid] = vplan
 
         from travian.v2.oasis_normalization import disabled_oasis_report, plan_oasis_normalizations
         plan.oasis_normalizations = plan_oasis_normalizations(villages, slots, targets, oasis_meta)
         plan.disabled_oasis_report = disabled_oasis_report(slots, oasis_meta)
+        plan.excluded_settler_rows = list(self._excluded_settlers)
         return plan
 
     def _prepare_rows(
@@ -241,6 +250,19 @@ class ListOrganizer:
                 continue
 
             is_oasis = classify_slot_is_oasis(sl, oasis_meta)
+            # Settler rows (t10) are not farm rows. Exclude them from planning and report them.
+            # Do not delete them.
+            if not is_oasis and int((sl.troops or {}).get("t10", 0) or 0) > 0:
+                self._excluded_settlers.append({
+                    "village_id": vid,
+                    "village": vstate.name,
+                    "xy": sl.xy,
+                    "list": sl.list_name,
+                    "troops": {u: int(n) for u, n in (sl.troops or {}).items() if int(n or 0) > 0},
+                    "active": bool(sl.active),
+                    "reason": "settler_t10_not_farm_row",
+                })
+                continue
             if is_holding_list_name(sl.list_name) and not is_oasis:
                 continue
 
@@ -336,6 +358,8 @@ class ListOrganizer:
         village: VillageState,
         rows: list[PlannedRow],
         q_rows: list[PlannedRow],
+        oasis_meta: dict | None = None,
+        capacity_by_type: dict | None = None,
     ) -> VillagePlan:
         tribe = village.tribe
         total = {u: int(n) for u, n in village.total_troops.items() if int(n or 0) > 0}
@@ -396,6 +420,53 @@ class ListOrganizer:
                 eligible_oases.append(r)
         for r in dead_rows:
             r.active = False
+
+        planned_clearing = self._schedule_clearing(
+            village=village,
+            rows=bi_oases + oth_oases,
+            oasis_meta=oasis_meta or {},
+            capacity_by_type=capacity_by_type or {},
+        )
+        if planned_clearing:
+            extra: dict[str, int] = {}
+            scheduled_xy = set()
+            # Schedule every row, but reserve only the waves expected to leave this
+            # cycle. Reserving the whole backlog at once would consume 09-3C's t4
+            # and close oasis rows that are already open. The next-round count is
+            # the village's clearing_planned_limit when known, otherwise 1.
+            limit = village.clearing_planned_limit
+            if limit is None:
+                limit = 1
+            ranked = sorted(
+                [w for w in planned_clearing if w.affordable],
+                key=lambda w: w.xy,
+            )
+            chosen = ranked[: max(0, int(limit))]
+            chosen_xy = {w.xy for w in chosen}
+            for wave in planned_clearing:
+                wave.reserve_this_cycle = wave.xy in chosen_xy
+                scheduled_xy.add(wave.xy)
+                if not wave.reserve_this_cycle:
+                    continue
+                for u, n in wave.troops.items():
+                    extra[u] = extra.get(u, 0) + int(n)
+            # v2 owns clearing after cutover. Keep in-flight reserve, and keep v1
+            # planned waves only for oases v2 did not schedule.
+            reserve = dict(village.clearing_inflight)
+            for xy, troops in village.reserved_planned_clearing().items():
+                if xy in scheduled_xy:
+                    continue
+                for u, n in troops.items():
+                    reserve[u] = reserve.get(u, 0) + max(0, int(n or 0))
+            for u, n in extra.items():
+                reserve[u] = reserve.get(u, 0) + n
+            clearing_reserve = reserve
+            budget = {
+                u: max(0, int(n or 0) - int(clearing_reserve.get(u, 0)))
+                for u, n in village.total_troops.items()
+                if int(n or 0) > 0
+            }
+            rem_steady = dict(budget)
 
         # §8.2 Unified marginal-gain allocation across dead farms AND oases on one efficiency scale.
         # Every candidate starts at n = 0 (closed). Oasis rows are all-or-nothing at their fixed
@@ -752,6 +823,18 @@ class ListOrganizer:
                 )
             )
 
+        for wave in planned_clearing:
+            diffs.append(
+                DiffOp(
+                    op="send_clearing",
+                    village_id=village.village_id,
+                    xy=wave.xy,
+                    target_list="",
+                    troops=dict(wave.troops),
+                    reason=wave.reason,
+                )
+            )
+
         return VillagePlan(
             village_id=village.village_id,
             village_name=village.name,
@@ -769,7 +852,43 @@ class ListOrganizer:
             committed=dict(committed),
             send_interval_seconds=self.send_interval_seconds,
             budget_uncertainties=uncertainties,
+            planned_clearing=planned_clearing,
         )
+
+
+    def _schedule_clearing(self, *, village, rows, oasis_meta, capacity_by_type):
+        from travian.v2.clearing_plan import size_worst_case_clearing
+
+        waves = []
+        for r in rows:
+            if not r.needs_clearing or r.clearing_in_flight:
+                continue
+            om = oasis_meta.get(r.xy)
+            wave = size_worst_case_clearing(
+                village=village,
+                xy=r.xy,
+                distance=r.distance,
+                oasis_type=(om.oasis_type if om else ""),
+                row_troops=dict(r.troops),
+                capacity_by_type=capacity_by_type,
+                observed_here=(om.animals if om else None),
+            )
+            waves.append(wave)
+        waves.sort(key=lambda w: w.xy)
+        owned = {u: int(n or 0) for u, n in village.total_troops.items()}
+        used = {u: int(n or 0) for u, n in village.clearing_inflight.items()}
+        for wave in waves:
+            if not wave.troops:
+                wave.affordable = False
+                continue
+            ok = all(used.get(u, 0) + int(n) <= owned.get(u, 0) for u, n in wave.troops.items())
+            wave.affordable = ok
+            if ok:
+                for u, n in wave.troops.items():
+                    used[u] = used.get(u, 0) + int(n)
+            else:
+                wave.reason = "clearing_troops_exceed_total"
+        return waves
 
     def _refresh_row_metrics(self, tribe: int, r: PlannedRow, village: VillageState | None = None) -> None:
         if village is not None:

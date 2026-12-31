@@ -799,6 +799,11 @@ def run_shadow_cycles(
                     [n.to_dict() for n in rep.plan.oasis_normalizations] if rep.plan else []
                 ),
                 "disabled_oasis_report": rep.plan.disabled_oasis_report if rep.plan else {},
+                "excluded_settler_rows": rep.plan.excluded_settler_rows if rep.plan else [],
+                "planned_clearing_waves": (
+                    [w.to_dict() for vp in rep.plan.villages.values() for w in vp.planned_clearing]
+                    if rep.plan else []
+                ),
                 "freshness": structure_meta_cycle,
                 "target_decisions": _target_decisions(rep.plan, slots) if rep.plan else {},
                 "layout_comparison": layout_cmp,

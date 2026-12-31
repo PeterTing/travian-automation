@@ -271,8 +271,15 @@ class TestSteadyBudget(unittest.TestCase):
         state = {r.xy: r for r in rows(plan)}
         self.assertFalse(state[waiting.xy].active)
         self.assertTrue(state[waiting.xy].needs_clearing)
-        self.assertTrue(state[active.xy].active)
-        self.assertTrue(state[dead.xy].active)
+        # The closed row itself is not a farm-list commitment. Its worst-case
+        # clearing wave is reserved by v2, and that reserve can close other rows
+        # when the village cannot afford both.
+        waves = plan.villages[1].planned_clearing
+        self.assertEqual([w.xy for w in waves], [waiting.xy])
+        reserved = plan.villages[1].clearing_reserve.get("t4", 0)
+        self.assertGreaterEqual(reserved, waves[0].troops.get("t4", 0))
+        committed_waiting = state[waiting.xy].active
+        self.assertFalse(committed_waiting)
 
 if __name__ == "__main__":
     unittest.main()

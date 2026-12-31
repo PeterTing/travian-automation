@@ -300,11 +300,61 @@ class V2Orchestrator:
         # 2. Step 6: Graduate dead farms that completed fixed 24h observation
         graduated = [e.xy for e in self.observation.pop_ready_targets(now_wall)]
 
+        clearing_dispatched = 0
+
+        # 3a. v2-owned clearing: send this cycle's reserved waves from the plan,
+        # verify via rally-point readback inside WriteGateway.send_clearing, then
+        # activate the oasis row when the clearing wave arrives before the raid.
+        if plan is not None and not self.shadow_mode and self.gateway is not None and not budget_exceeded:
+            for vid, vp in plan.villages.items():
+                vstate = villages.get(vid)
+                if vstate is None:
+                    continue
+                for wave in getattr(vp, "planned_clearing", []) or []:
+                    if not getattr(wave, "reserve_this_cycle", False) or not wave.affordable or not wave.troops:
+                        continue
+                    if clearing_dispatched >= self.max_clearing_per_cycle or self.clock() >= deadline:
+                        break
+                    writes_attempted += 1
+                    res = self.gateway.send_clearing(
+                        "ListOrganizer",
+                        source_village=vstate,
+                        xy=wave.xy,
+                        troops=dict(wave.troops),
+                    )
+                    if not res.ok:
+                        writes_failed += 1
+                        continue
+                    writes_ok += 1
+                    clearing_dispatched += 1
+                    if not wave.activate_immediately_after_send:
+                        continue
+                    list_name = ""
+                    for pl in vp.lists:
+                        if any(r.xy == wave.xy for r in pl.rows):
+                            list_name = pl.name
+                            break
+                    if not list_name:
+                        continue
+                    writes_attempted += 1
+                    act = self.gateway.set_slot_active(
+                        "ListOrganizer",
+                        list_name=list_name,
+                        xy=wave.xy,
+                        active=True,
+                        village=vstate,
+                        target=targets.get(wave.xy),
+                        reason="activate_after_clearing_sent",
+                    )
+                    if act.ok:
+                        writes_ok += 1
+                    else:
+                        writes_failed += 1
+
         # 3. Prioritized bounded oasis clearing queue (efficiency + staleness age)
         self.clearing_queue.sort(
             key=lambda t: -(t.efficiency + (now_wall - t.queued_at) / 600.0)
         )
-        clearing_dispatched = 0
         if not self.shadow_mode and self.gateway is not None and not budget_exceeded:
             remaining: list[ClearingTask] = []
             for task in self.clearing_queue:
