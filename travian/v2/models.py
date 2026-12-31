@@ -175,6 +175,7 @@ class PlannedRow:
     full_bag: bool = False
     consecutive_full_bags: int = 0
     clearing_verified: bool = False
+    clearing_in_flight: bool = False
     needs_clearing: bool = False
 
 

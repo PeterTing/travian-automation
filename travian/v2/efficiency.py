@@ -14,7 +14,6 @@ CYCLES_PER_HOUR = 3600.0 / CYCLE_SECONDS  # ~5.4545
 OASIS_EWMA_ALPHA = 0.4
 OASIS_EWMA_WINDOW = 6
 OASIS_STALE_REPORT_HOURS = 2.0
-OASIS_COMPETITOR_DISCOUNT = 0.75
 
 
 def update_oasis_ewma(
@@ -44,7 +43,10 @@ def estimate_oasis_cycle_reward(
     Per §8.4 (competitor-aware dynamic oasis efficiency):
       1. When recent_kill_rewards exist (rolling window K=6), compute EWMA (alpha=0.4).
       2. If last_report_age_hours > 2h, regress EWMA halfway toward the oasis-type base reward.
-      3. When competitor_detected is set, apply a conservative competition discount.
+      3. Competition is not a separate constant. §8.4 says a competitor shows up as lower
+         observed kill rewards than the type base, so the EWMA (and, without history, the
+         observed-animals / expected-respawn ratio) already carries it. The earlier fixed
+         0.75 multiplier was not specified by Peter or §8 and is removed.
       4. When kill-reward history is missing, fall back to observed animals vs expected respawn
          (if last_cleared_hours_ago is known) or type base + bounded animal snapshot.
     """
@@ -61,8 +63,6 @@ def estimate_oasis_cycle_reward(
             r_hat = alpha * rk + (1.0 - alpha) * r_hat
         if om.last_report_age_hours is not None and om.last_report_age_hours > OASIS_STALE_REPORT_HOURS:
             r_hat = 0.5 * r_hat + 0.5 * base_cycle
-        if om.competitor_detected:
-            r_hat = min(r_hat, base_cycle) * OASIS_COMPETITOR_DISCOUNT
         return max(0.0, r_hat)
 
     # Fallback when kill-reward history is missing
@@ -82,8 +82,6 @@ def estimate_oasis_cycle_reward(
     else:
         est_cycle = base_cycle
 
-    if om and om.competitor_detected:
-        est_cycle *= OASIS_COMPETITOR_DISCOUNT
     return max(0.0, est_cycle)
 
 

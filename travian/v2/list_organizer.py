@@ -308,10 +308,13 @@ class ListOrganizer:
                 full_bag=bool(rstat and rstat.consecutive_full_bags >= 1 and not is_oasis),
                 consecutive_full_bags=int(rstat.consecutive_full_bags) if (rstat and not is_oasis) else 0,
                 clearing_verified=bool(om.clearing_verified) if (om and is_oasis) else False,
+                clearing_in_flight=bool(om and is_oasis and om.clearing_note == "clearing_in_flight"),
             )
 
-            # Step 1 quarantine rule: red (3) / yellow (2) sword rows -> deactivated quarantine
-            if sl.icon in (2, 3):
+            # Dead-farm red (3) / yellow (2) sword rows -> deactivated quarantine.
+            # Oasis red/yellow is NOT quarantine: Peter requires the row back on its oasis
+            # list, a clearing wave, then activation as soon as that clearing has landed.
+            if sl.icon in (2, 3) and not is_oasis:
                 quarantine[vid].append(row)
                 if not is_oasis and not row.is_natars and row.player_id is not None:
                     revived_players.add(row.player_id)
@@ -379,7 +382,13 @@ class ListOrganizer:
         # Closed oases without verified clearing cannot open and consume zero farm-list budget.
         eligible_oases: list[PlannedRow] = []
         for r in bi_oases + oth_oases:
-            if not r.source_was_active and not r.clearing_verified:
+            sword = r.icon in (2, 3)
+            # Peter 16:48: an open oasis that turned red/yellow stays open only while a
+            # clearing wave is already in flight; otherwise close it and clear first.
+            keep_open_while_clearing = sword and r.source_was_active and r.clearing_in_flight
+            unverified_closed = not r.source_was_active and not r.clearing_verified
+            sword_needs_clear = sword and not r.clearing_verified and not keep_open_while_clearing
+            if unverified_closed or sword_needs_clear:
                 r.active = False
                 r.needs_clearing = True
             else:

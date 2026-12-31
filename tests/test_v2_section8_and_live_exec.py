@@ -116,7 +116,8 @@ class TestSection8AllocationAndDynamicOasis(unittest.TestCase):
         self.assertAlmostEqual(r_fresh, 0.0)
         # Stale (>2h) regresses halfway toward wood base_cycle (120 * 613 / 3600 = 20.433...)
         self.assertAlmostEqual(r_stale, 0.5 * (120.0 * 613.0 / 3600.0), places=3)
-        self.assertGreater(r_fb, r_comp)
+        # competitor_detected is not a fixed discount; observed rewards already carry competition.
+        self.assertEqual(r_fb, r_comp)
         # update_oasis_ewma keeps rolling window K=6
         for i in range(10):
             update_oasis_ewma(om_fresh, float(40 * i))
