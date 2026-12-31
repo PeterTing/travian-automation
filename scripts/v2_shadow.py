@@ -38,6 +38,7 @@ from travian.v2.game_port import GamePort
 from travian.v2.list_organizer import ListOrganizer
 from travian.v2.models import OasisMeta, RaidStat, SlotRecord, TargetRecord, VillageState
 from travian.v2.orchestrator import V2Orchestrator
+from travian.v2.invariants import check_plan_invariants
 from travian.v2.rules import is_asi, is_holding_list_name
 from travian.v2.snapshot_loader import load_snapshot_file
 
@@ -212,6 +213,42 @@ def load_readonly_v1_intel(
                         max_haul=float(row["max_haul"] or 0.0),
                         avg_cap=float(row["avg_cap"] or 0.0),
                     )
+            # Live raid reports: consecutive full bags (haul >= 95% carry) from the latest raids.
+            recent: dict[int, list[sqlite3.Row]] = {}
+            for row in conn.execute(
+                """
+                SELECT village_id, sent_troops_json, haul_total, carry_capacity, raided_at
+                FROM raid_history
+                WHERE raided_at >= ?
+                ORDER BY village_id, raided_at DESC
+                """,
+                (time.time() - 24.0 * 3600.0,),
+            ):
+                lst = recent.setdefault(int(row["village_id"]), [])
+                if len(lst) < 6:
+                    lst.append(row)
+            for tv, lst in recent.items():
+                xy = vid_to_xy.get(tv)
+                if not xy:
+                    continue
+                rs = raid_stats.setdefault(xy, RaidStat(xy=xy))
+                streak = 0
+                for rr in lst:
+                    cap = float(rr["carry_capacity"] or 0.0)
+                    haul = float(rr["haul_total"] or 0.0)
+                    if cap > 0 and haul >= cap * 0.95:
+                        streak += 1
+                    else:
+                        break
+                rs.consecutive_full_bags = streak
+                try:
+                    rs.last_sent_troops = {
+                        u: int(n) for u, n in json.loads(lst[0]["sent_troops_json"] or "{}").items() if int(n or 0) > 0
+                    }
+                except Exception:
+                    rs.last_sent_troops = {}
+                rs.last_capacity = float(lst[0]["carry_capacity"] or 0.0)
+                rs.last_haul = float(lst[0]["haul_total"] or 0.0)
 
     oc_db = base / "oasis_cache.sqlite3"
     if oc_db.exists():
@@ -231,6 +268,138 @@ def load_readonly_v1_intel(
                 oasis_meta[xy] = OasisMeta(xy=xy, oasis_type=otype, animals=animals)
 
     return targets, oasis_meta, raid_stats
+
+
+def load_clearing_evidence_ro(
+    *,
+    v1_data_dir: str | Path,
+    oasis_meta: dict[str, OasisMeta],
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Mark oasis_meta[xy].clearing_verified from v1 persisted state (read-only).
+
+    Verified only if a clearing wave for that oasis was sent AFTER the row was last closed
+    (bot_config rules.closed) and has landed (return_at <= now). animals == {} is not evidence.
+    Sources: v1 bot_config.json rules.clearing_waves (read-only) and troop_ledger dispatches kind='clear'.
+    """
+    now = time.time() if now is None else now
+    base = Path(v1_data_dir)
+    closed_at: dict[str, float] = {}
+    waves: dict[str, list[tuple[float, float]]]= {}
+    cfg_path = base.parent / "bot_config.json"
+    if cfg_path.exists():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            rules = (((cfg.get("automations") or {}).get("farm_list") or {}).get("rules") or {})
+            for key, info in (rules.get("closed") or {}).items():
+                parts = str(key).split(":")
+                if len(parts) == 3 and isinstance(info, dict):
+                    xy = f"{int(parts[1])}|{int(parts[2])}"
+                    closed_at[xy] = max(closed_at.get(xy, 0.0), float(info.get("at") or 0.0))
+            for _k, w in (rules.get("clearing_waves") or {}).items():
+                parts = str((w or {}).get("row_key") or "").split(":")
+                if len(parts) == 3:
+                    xy = f"{int(parts[1])}|{int(parts[2])}"
+                    waves.setdefault(xy, []).append((float(w.get("sent_at") or 0.0), float(w.get("return_at") or 0.0)))
+        except Exception:
+            pass
+    tl_db = base / "troop_ledger.sqlite3"
+    if tl_db.exists():
+        with closing(sqlite3.connect(f"file:{tl_db}?mode=ro", uri=True)) as conn:
+            for row_key, sent_at, return_at in conn.execute(
+                "SELECT row_key, sent_at, return_at FROM dispatches WHERE kind='clear' AND sent_at >= ?",
+                (now - 48 * 3600.0,),
+            ):
+                parts = str(row_key or "").split(":")
+                if len(parts) == 3:
+                    xy = f"{int(parts[1])}|{int(parts[2])}"
+                    waves.setdefault(xy, []).append((float(sent_at or 0.0), float(return_at or 0.0)))
+    verified = 0
+    for xy, om in oasis_meta.items():
+        c_at = closed_at.get(xy, 0.0)
+        ok = False
+        note = "no_clearing_after_last_close"
+        for sent, ret in waves.get(xy, []):
+            if sent > c_at:
+                if ret and ret <= now:
+                    ok = True
+                    note = "clearing_landed_after_close"
+                    break
+                note = "clearing_in_flight"
+        om.clearing_verified = ok
+        om.clearing_note = note
+        verified += int(ok)
+    return {"oases": len(oasis_meta), "clearing_verified": verified, "closed_records": len(closed_at)}
+
+
+def load_freshest_farm_list_structure(
+    *,
+    snapshot_json: str | Path,
+    extra_globs: tuple[str, ...] = ("/tmp/patrol_farmlists*.json",),
+) -> tuple[dict[int, VillageState], list[SlotRecord], dict[str, Any]]:
+    """Pick the newest persisted full farm-list structure (read-only), no browser, no network.
+
+    Candidates: the base snapshot JSON and any GraphQL bootstrap dumps v1 patrol saved
+    (ownPlayer.farmLists). Returns villages, slots, and freshness metadata.
+    """
+    import glob as _glob
+
+    candidates: list[tuple[float, str, str]] = []
+    snap = json.loads(Path(snapshot_json).read_text(encoding="utf-8"))
+    candidates.append((float(snap.get("fetched_at") or 0.0), "snapshot", str(snapshot_json)))
+    for g in extra_globs:
+        for f in _glob.glob(g):
+            try:
+                d = json.loads(Path(f).read_text(encoding="utf-8"))
+                if isinstance(d, dict) and ((d.get("ownPlayer") or {}).get("farmLists")):
+                    ts = float((d.get("bootstrapData") or {}).get("timestamp") or Path(f).stat().st_mtime)
+                    candidates.append((ts, "graphql_dump", f))
+            except Exception:
+                continue
+    candidates.sort(key=lambda c: -c[0])
+    best_ts, kind, path = candidates[0]
+    villages, slots, _t, _o, _r = load_snapshot_file(snapshot_json)
+    if kind == "graphql_dump":
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+        new_slots: list[SlotRecord] = []
+        for fl in d["ownPlayer"]["farmLists"]:
+            vid = int(((fl.get("ownerVillage") or {}).get("id")) or 0)
+            lid = int(fl.get("id") or 0)
+            lname = str(fl.get("name") or "")
+            for sl in fl.get("slots") or []:
+                t = sl.get("target") or {}
+                if t.get("x") is None or t.get("y") is None:
+                    continue
+                lr = sl.get("lastRaid") or {}
+                haul = sum(int(x or 0) for x in (lr.get("raidedResources") or {}).values())
+                new_slots.append(
+                    SlotRecord(
+                        village_id=vid,
+                        list_id=lid,
+                        list_name=lname,
+                        slot_id=sl.get("id"),
+                        x=int(t["x"]),
+                        y=int(t["y"]),
+                        xy=f"{int(t['x'])}|{int(t['y'])}",
+                        target_name=str(t.get("name") or ""),
+                        distance=float(sl.get("distance") or 0.0),
+                        troops={u: int(n) for u, n in (sl.get("troop") or {}).items() if int(n or 0) > 0},
+                        haul=haul,
+                        booty_max=int(lr.get("bootyMax") or 0),
+                        icon=lr.get("icon"),
+                        active=bool(sl.get("isActive")),
+                    )
+                )
+        slots = new_slots
+    meta = {
+        "structure_source": path,
+        "structure_kind": kind,
+        "structure_ts_taipei": format_taipei_ts(best_ts),
+        "structure_age_min": round((time.time() - best_ts) / 60.0, 1),
+        "candidates": len(candidates),
+        "slots": len(slots),
+    }
+    return villages, slots, meta
 
 
 def overlay_live_troop_ledger(
@@ -263,8 +432,7 @@ def overlay_live_troop_ledger(
             SELECT list_id, x, y, after_json
             FROM troop_writes
             WHERE status IN ('ok', 'verified') AND after_json IS NOT NULL
-            ORDER BY id DESC
-            LIMIT 500
+            ORDER BY id ASC
             """
         ):
             sl = by_key.get((int(row["list_id"] or 0), int(row["x"] or 0), int(row["y"] or 0)))
@@ -310,6 +478,65 @@ def _check_plan_invariants(plan, targets: dict[str, TargetRecord]) -> tuple[list
             if qr.active:
                 violations.append(f"vid={vid} active_in_quarantine:{qr.xy}")
     return violations, contradictions
+
+
+WATCH_TARGETS = ("82|-67", "164|-80", "-129|-160", "160|-73", "-136|-31", "116|142")
+WATCH_LISTS = (2265, 2168, 2241, 2278, 1787, 2056, 708, 2236, 1398)
+
+
+def _target_decisions(plan, slots: list[SlotRecord]) -> dict[str, Any]:
+    out: dict[str, Any] = {"targets": {}, "lists": {}}
+    live = {}
+    for s in slots:
+        live.setdefault(s.xy, []).append(s)
+    for xy in WATCH_TARGETS:
+        dec: dict[str, Any] = {
+            "live": [
+                {"village_id": s.village_id, "list_id": s.list_id, "list": s.list_name, "active": s.active, "troops": s.troops}
+                for s in live.get(xy, [])
+            ],
+            "planned": [],
+        }
+        for vid, vp in plan.villages.items():
+            for pl in vp.lists:
+                for r in pl.rows:
+                    if r.xy == xy:
+                        dec["planned"].append({
+                            "village": vp.village_name, "tribe": vp.tribe, "list": pl.name,
+                            "list_active": pl.active, "troops": r.troops, "full_bag": r.full_bag,
+                            "consecutive_full_bags": r.consecutive_full_bags,
+                            "clearing_verified": r.clearing_verified, "needs_clearing": r.needs_clearing,
+                            "close_reason": pl.close_reason,
+                        })
+            for qn, qrows in (("quarantine_red", vp.quarantine_red), ("quarantine_yellow", vp.quarantine_yellow)):
+                for r in qrows:
+                    if r.xy == xy:
+                        dec["planned"].append({"village": vp.village_name, "list": qn, "list_active": False, "troops": r.troops})
+        if not live.get(xy) and not dec["planned"]:
+            dec["note"] = "not_in_farm_lists"
+        out["targets"][xy] = dec
+    for lid in WATCH_LISTS:
+        rows = [s for s in slots if s.list_id == lid]
+        if not rows:
+            continue
+        xys = {s.xy for s in rows}
+        vid = rows[0].village_id
+        vp = plan.villages.get(vid)
+        opened = closed = quar = 0
+        if vp:
+            for pl in vp.lists:
+                for r in pl.rows:
+                    if r.xy in xys:
+                        if pl.active:
+                            opened += 1
+                        else:
+                            closed += 1
+            quar = sum(1 for r in vp.quarantine_red + vp.quarantine_yellow if r.xy in xys)
+        out["lists"][str(lid)] = {
+            "village_id": vid, "name": rows[0].list_name, "live_rows": len(rows),
+            "live_active": sum(1 for s in rows if s.active), "v2_open": opened, "v2_closed": closed, "v2_quarantine": quar,
+        }
+    return out
 
 
 def _login_with_retry(page, *, timeout_ms: int = 30_000, retries: int = 1) -> None:
@@ -431,7 +658,8 @@ def run_shadow_cycles(
                     intent="load_ro_snapshot_and_v1_sqlite",
                     params_after={"snapshot": str(snapshot_json), "v1_data_dir": str(v1_data_dir or "")},
                 )
-                villages, slots, targets, oasis_meta, raid_stats = load_snapshot_file(snapshot_json)
+                _v0, _s0, targets, oasis_meta, raid_stats = load_snapshot_file(snapshot_json)
+                villages, slots, structure_meta = load_freshest_farm_list_structure(snapshot_json=snapshot_json)
                 writes_applied = 0
                 if v1_data_dir:
                     targets_ro, oasis_ro, rs_ro = load_readonly_v1_intel(v1_data_dir)
@@ -441,6 +669,9 @@ def run_shadow_cycles(
                         oasis_meta = oasis_ro
                     if rs_ro:
                         raid_stats = rs_ro
+                    structure_meta["clearing_evidence"] = load_clearing_evidence_ro(
+                        v1_data_dir=v1_data_dir, oasis_meta=oasis_meta
+                    )
                     villages, slots, writes_applied = overlay_live_troop_ledger(
                         v1_data_dir=v1_data_dir, villages=villages, slots=slots
                     )
@@ -454,6 +685,7 @@ def run_shadow_cycles(
                         "oases": len(oasis_meta),
                         "raid_stats": len(raid_stats),
                         "ledger_writes_overlaid": writes_applied,
+                        **structure_meta,
                     },
                     duration_ms=(time.monotonic() - t0) * 1000.0,
                 )
@@ -469,7 +701,18 @@ def run_shadow_cycles(
                 raid_stats=raid_stats,
             )
             total_cycle_s = time.monotonic() - t0
-            violations, contradictions = _check_plan_invariants(rep.plan, targets) if rep.plan else ([], [])
+            if rep.plan:
+                violations, contradictions, invariant_counts = check_plan_invariants(
+                    rep.plan,
+                    villages=villages,
+                    slots=slots,
+                    targets=targets,
+                    raid_stats=raid_stats,
+                    oasis_meta=oasis_meta,
+                )
+            else:
+                violations, contradictions, invariant_counts = [], [], {}
+            structure_meta_cycle = locals().get("structure_meta", {}) if not use_plan_a else {"structure_source": "plan_a_browser"}
 
             live_active_by_vid: dict[int, int] = {}
             live_lists_by_vid: dict[int, set[str]] = {}
@@ -536,6 +779,9 @@ def run_shadow_cycles(
                 "verifier_drifts": len(drifts),
                 "violations": violations,
                 "contradictions": contradictions,
+                "invariant_counts": invariant_counts,
+                "freshness": structure_meta_cycle,
+                "target_decisions": _target_decisions(rep.plan, slots) if rep.plan else {},
                 "layout_comparison": layout_cmp,
                 "actions_by_type": action_summary["totals_by_action"],
                 "failures": action_summary["failures"],

@@ -231,6 +231,13 @@ class ListOrganizer:
                 du = _select_default_unit(vstate)
                 raw_troops = {du: attack_floor(vstate.tribe, du)}
             troops = enforce_attack_floor(vstate.tribe, raw_troops)
+            if rstat_probe := raid_stats.get(sl.xy):
+                # Live raid reports (read-only) carry the troop count actually sent; if the slot
+                # snapshot is older, never size below what the latest raid really used.
+                for u, n in (rstat_probe.last_sent_troops or {}).items():
+                    if int(n or 0) > int(troops.get(u, 0) or 0) and u in troops:
+                        troops[u] = int(n)
+                troops = enforce_attack_floor(vstate.tribe, troops)
 
             dist = float(sl.distance or math.hypot(sl.x - vstate.x, sl.y - vstate.y) or 10.0)
             rt_h = round_trip_hours(dist, vstate.tribe, troops)
@@ -280,6 +287,9 @@ class ListOrganizer:
                 source_list_id=sl.list_id,
                 source_slot_id=sl.slot_id,
                 source_was_active=sl.active,
+                full_bag=bool(rstat and rstat.consecutive_full_bags >= 1 and not is_oasis),
+                consecutive_full_bags=int(rstat.consecutive_full_bags) if (rstat and not is_oasis) else 0,
+                clearing_verified=bool(om.clearing_verified) if (om and is_oasis) else False,
             )
 
             # Step 1 quarantine rule: red (3) / yellow (2) sword rows -> deactivated quarantine
@@ -319,15 +329,15 @@ class ListOrganizer:
             for r in rows:
                 if r.is_oasis:
                     r.troops = enforce_attack_floor(tribe, r.troops)
+                elif primary_u in r.orig_troops and len(r.orig_troops) == 1:
+                    # Same unit: keep current count (phase 2 / full-bag upsize may raise it).
+                    r.troops = {primary_u: max(int(r.orig_troops[primary_u]), fl)}
                 else:
                     r.troops = {primary_u: fl}
         elif self.mode == "same_unit":
+            # Keep the row's current troop count (never shrink to the floor); only raise to floor.
             for r in rows:
-                if r.is_oasis:
-                    r.troops = enforce_attack_floor(tribe, r.troops)
-                else:
-                    u = next(iter(r.orig_troops))
-                    r.troops = {u: attack_floor(tribe, u)}
+                r.troops = enforce_attack_floor(tribe, r.orig_troops or r.troops)
         else:
             # baseline: keep orig_troops with attack<60 floor
             for r in rows:
@@ -506,6 +516,53 @@ class ListOrganizer:
                 rem_steady[best_u] -= best_add * best_r.waves
                 self._refresh_row_metrics(tribe, best_r)
 
+        # Peter rule: before opening ANY closed oasis row, a worst-case clearing wave must have
+        # been verifiably sent (even when the cache shows no animals). Without it the row stays closed.
+        for r in bi_oases + oth_oases:
+            if r.xy in opened_oasis_xy and not r.source_was_active and not r.clearing_verified:
+                opened_oasis_xy.discard(r.xy)
+                r.active = False
+                r.needs_clearing = True
+                for u, n in _row_needs(r)[0].items():
+                    rem_steady[u] = rem_steady.get(u, 0) + n
+                for u, n in _row_needs(r)[1].items():
+                    rem_round[u] = rem_round.get(u, 0) + n
+
+        # Full-bag rows: scale UP (>= 3x current after >=2 consecutive full bags, else 2x),
+        # never below the current count, capped by affordable home troops of that unit.
+        for pl in planned_dead_lists:
+            if not pl.active:
+                continue
+            for r in pl.rows:
+                if not r.full_bag or len(r.troops) != 1:
+                    continue
+                u = next(iter(r.troops))
+                cur_live = max(int(r.orig_troops.get(u, 0) or 0), int(r.troops.get(u, 0) or 0))
+                mult = 3 if r.consecutive_full_bags >= 2 else 2
+                want = max(cur_live, cur_live * mult)
+                home_u = int(home.get(u, 0) or 0)
+                cur_plan = int(r.troops.get(u, 0) or 0)
+                affordable = cur_plan + max(0, rem_round.get(u, 0))
+                if home_u > 0:
+                    affordable = min(affordable, max(cur_plan, home_u))
+                new_n = max(cur_live, min(want, affordable))
+                if new_n > cur_plan:
+                    delta = new_n - cur_plan
+                    r.troops[u] = new_n
+                    rem_round[u] = rem_round.get(u, 0) - delta
+                    rem_steady[u] = rem_steady.get(u, 0) - delta * r.waves
+                    self._refresh_row_metrics(tribe, r)
+                elif cur_plan < cur_live:
+                    r.troops[u] = cur_live
+                    self._refresh_row_metrics(tribe, r)
+
+        # Final planner-side floor enforcement on every planned row (attack<60 => >=2).
+        for r in rows:
+            fixed = enforce_attack_floor(tribe, r.troops)
+            if fixed != r.troops:
+                r.troops = fixed
+                self._refresh_row_metrics(tribe, r)
+
         # Build oasis PlannedLists: Brick/Iron first, then Other; never mix open & closed in one list!
         planned_oasis_lists: list[PlannedList] = []
         for kind, o_rows, prefix in (
@@ -535,7 +592,7 @@ class ListOrganizer:
                         kind=kind,  # type: ignore[arg-type]
                         active=False,
                         rows=cl,
-                        close_reason="troop_shortage",
+                        close_reason="needs_clearing" if any(x.needs_clearing for x in cl) else "troop_shortage",
                     )
                 )
 
@@ -579,6 +636,18 @@ class ListOrganizer:
                             source_list_id=r.source_list_id,
                             source_slot_id=r.source_slot_id,
                             reason="open_by_efficiency",
+                        )
+                    )
+                elif r.needs_clearing:
+                    diffs.append(
+                        DiffOp(
+                            op="deactivate",
+                            village_id=village.village_id,
+                            xy=r.xy,
+                            target_list=pl.name,
+                            source_list_id=r.source_list_id,
+                            source_slot_id=r.source_slot_id,
+                            reason="needs_clearing_before_open",
                         )
                     )
                 elif not r.active and r.source_was_active:

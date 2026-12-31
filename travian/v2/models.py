@@ -68,6 +68,10 @@ class OasisMeta:
     xy: str
     oasis_type: str = ""
     animals: dict[str, int] = field(default_factory=dict)
+    # True only when a clearing wave was verifiably sent AFTER this oasis row was last closed
+    # and has landed. animals == {} is NOT evidence of a verified clearing.
+    clearing_verified: bool = False
+    clearing_note: str = ""
 
 
 @dataclass
@@ -77,6 +81,10 @@ class RaidStat:
     avg_haul: float = 0.0
     max_haul: float = 0.0
     avg_cap: float = 0.0
+    consecutive_full_bags: int = 0
+    last_sent_troops: dict[str, int] = field(default_factory=dict)
+    last_capacity: float = 0.0
+    last_haul: float = 0.0
 
 
 @dataclass
@@ -123,6 +131,10 @@ class PlannedRow:
     source_slot_id: Any = None
     source_was_active: bool = False
     band_name: str = ""
+    full_bag: bool = False
+    consecutive_full_bags: int = 0
+    clearing_verified: bool = False
+    needs_clearing: bool = False
 
 
 @dataclass
