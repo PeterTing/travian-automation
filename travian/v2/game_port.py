@@ -149,6 +149,11 @@ class GamePort:
             self.primitives = V1Primitives.load_default()
         return self.primitives
 
+    @staticmethod
+    def _v1_manager_role():
+        from travian.modules import farm_manager
+        return farm_manager.role("manager")
+
     def _guard_write(self, action: str, *, list_name: str = "", xy: str = "") -> None:
         if self.shadow_mode:
             self.action_logger.log(
@@ -511,7 +516,8 @@ class GamePort:
         p = self._p()
         assert p.open_slot_context_menu_and_click is not None
         entry = "activate" if active else "deactivate"
-        ok = bool(p.open_slot_context_menu_and_click(self.page, lid, slot_id, entry))
+        with self._v1_manager_role():
+            ok = bool(p.open_slot_context_menu_and_click(self.page, lid, slot_id, entry))
         if ok:
             self._needs_refresh = True
         return ok
@@ -521,7 +527,8 @@ class GamePort:
         lid = self._resolve_list_id(list_name)
         p = self._p()
         assert p.edit_slot_troops_ui is not None
-        ok, _why = p.edit_slot_troops_ui(self.page, lid, slot_id, target_map=dict(troops))
+        with self._v1_manager_role():
+            ok, _why = p.edit_slot_troops_ui(self.page, lid, slot_id, target_map=dict(troops))
         if ok:
             self._needs_refresh = True
         return bool(ok)
@@ -532,7 +539,8 @@ class GamePort:
         dst_id = self._resolve_list_id(dst_list)
         p = self._p()
         assert p.move_slot_via_edit is not None
-        ok, _why = p.move_slot_via_edit(self.page, src_id, slot_id, dst_id)
+        with self._v1_manager_role():
+            ok, _why = p.move_slot_via_edit(self.page, src_id, slot_id, dst_id)
         if ok:
             self._needs_refresh = True
         return bool(ok)
@@ -555,14 +563,15 @@ class GamePort:
         )
         p = self._p()
         try:
-            if p.add_slot_ui is not None:
-                raw_id = p.add_slot_ui(
-                    self.page, lid, x=x, y=y, troops=dict(cleaned), active=bool(active)
-                )
-            else:
-                raw_id = _add_slot_ui_explicit_zeros(
-                    self.page, lid, x=x, y=y, troops=dict(cleaned), active=bool(active)
-                )
+            with self._v1_manager_role():
+                if p.add_slot_ui is not None:
+                    raw_id = p.add_slot_ui(
+                        self.page, lid, x=x, y=y, troops=dict(cleaned), active=bool(active)
+                    )
+                else:
+                    raw_id = _add_slot_ui_explicit_zeros(
+                        self.page, lid, x=x, y=y, troops=dict(cleaned), active=bool(active)
+                    )
         except Exception as exc:
             dur_ms = (time.monotonic() - t0) * 1000.0
             self.action_logger.log(
@@ -625,7 +634,8 @@ class GamePort:
         lid = self._resolve_list_id(list_name)
         p = self._p()
         assert p.open_slot_context_menu_and_click is not None
-        ok = bool(p.open_slot_context_menu_and_click(self.page, lid, slot_id, "delete"))
+        with self._v1_manager_role():
+            ok = bool(p.open_slot_context_menu_and_click(self.page, lid, slot_id, "delete"))
         if ok:
             self._needs_refresh = True
         return ok
