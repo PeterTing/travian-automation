@@ -1227,6 +1227,7 @@ def _save_rules_now(state: dict) -> None:
                 if float(theirs.get("attempted_at") or 0) > float(mine.get("attempted_at") or 0):
                     merged_cq[k] = theirs
         out["clear_queue"] = merged_cq
+        out.pop("_round_started_at", None)
 
         cur_cw = current.get("clearing_waves") or {}
         my_cw = state.get("clearing_waves") or {}
@@ -1414,6 +1415,10 @@ def start_due_farm_lists(
     live_clock = now is None
     now = time.time() if live_clock else now
     state = normalize_rules(rules)
+    # Snapshot time of this round's state. The save merge re-adds another writer's clear_queue
+    # entries only when they were queued after this snapshot; without it every entry this round
+    # popped (cleared, pruned, returned to the manager) was written back on save.
+    state["_round_started_at"] = time.time()
     prune_rules(state, now)
     refused_handled.clear()
     alerts = Alerts(state, now)
