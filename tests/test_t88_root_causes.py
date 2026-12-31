@@ -295,5 +295,37 @@ class T88RootCauseTests(unittest.TestCase):
                 )
                 mock_add.assert_not_called()
 
+    def test_regression_active_park_deactivates_before_moving_to_holding(self):
+        # Regression: moving an active row from #2278 to auto-dead-waiting#2273 left it active
+        # in the holding list, causing Start all to skip (standby_active:list=2273).
+        from unittest.mock import patch
+        from travian.modules.farm_manager import _park_unready_rows
+
+        events = []
+        lists = [
+            {"id": "2278", "name": "auto-tier-low", "village_id": 7739},
+            {"id": "2273", "name": "auto-dead-waiting", "village_id": 7739},
+        ]
+        rows = [
+            {"list_id": "2278", "slot_id": 55, "x": -130, "y": -111, "active": True, "last_raid_icon": 2, "village_id": 7739},
+            {"list_id": "2278", "slot_id": 56, "x": 10, "y": 10, "active": False, "last_raid_icon": 2, "village_id": 7739},
+        ]
+        def fake_deact(page, lid, sid):
+            events.append(("deact", lid, sid))
+            return True
+        def fake_move(page, from_lid, sid, to_lid):
+            events.append(("move", from_lid, sid, to_lid))
+            return True, "ok"
+
+        summary = {"moved": [], "errors": []}
+        ok = _park_unready_rows(
+            None, "2278", rows, lists, summary, fake_move,
+            active_only=True, deactivate_fn=fake_deact,
+        )
+        self.assertTrue(ok)
+        # Only the active row (55) is touched in active_only mode, and deactivated BEFORE move
+        self.assertEqual(events, [("deact", 2278, 55), ("move", 2278, 55, 2273)])
+        self.assertFalse(rows[0]["active"])
+
 if __name__ == "__main__":
     unittest.main()

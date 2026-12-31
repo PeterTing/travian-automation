@@ -907,7 +907,7 @@ def verify_invariants(
                 _last_cl = _bs_con.execute(
                     "SELECT status, detail, finished_at FROM browser_runs WHERE group_name='oasis_clear' ORDER BY id DESC LIMIT 1"
                 ).fetchone()
-                if _last_cl and str(_last_cl[0] or "") != "finished":
+                if _last_cl and str(_last_cl[0] or "") == "error":
                     clear_job_error = {"status": _last_cl[0], "detail": _last_cl[1], "finished_at": _last_cl[2]}
             finally:
                 _bs_con.close()

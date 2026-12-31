@@ -1553,10 +1553,19 @@ def run_managers(page, lists: list[dict], slots: list[dict], kinds: dict[str, st
         close_toggles = [t for t in planned_list_toggles if t[5] == "close"]
         open_toggles = [t for t in planned_list_toggles if t[5] == "open"]
 
-        # 5a0. Immediately park any ALREADY-ACTIVE unsafe non-oasis rows (yellow/red sword, locked player, failed)
+        # 5a0. Immediately park any ALREADY-ACTIVE unsafe/unready NON-OASIS, NON-HOLDING rows (yellow/red sword, locked player, failed),
+        #      deactivating BEFORE moving so holding lists never receive an active row that blocks Start all.
+        _deact_pre = getattr(flmod.deactivate_slot, "__wrapped__", flmod.deactivate_slot)
+        _list_by_id = {str(l.get("id")): l for l in lists}
         for lid_a, rows_a in list(rows_by_list.items()):
+            _lobj = _list_by_id.get(str(lid_a)) or {}
+            if _is_oasis_l(_lobj) or is_holding_list_name(_lobj.get("name")):
+                continue
             if any(r.get("active") for r in rows_a):
-                _park_unready_rows(page, str(lid_a), rows_a, lists, summary, move_slot_via_edit, include_active=True)
+                _park_unready_rows(
+                    page, str(lid_a), rows_a, lists, summary, move_slot_via_edit,
+                    active_only=True, deactivate_fn=_deact_pre,
+                )
                 rows_by_list[lid_a] = [r for r in rows_a if str(r.get("list_id")) == str(lid_a)]
 
         # 5a. Execute ALL shortage closes (farm lists + oasis rows) WITHOUT yielding mid-batch
@@ -1769,7 +1778,7 @@ UNSAFE_TARGET_STATES = ("scout_failed_inactive", "excluded")
 UNSAFE_FAIL_TOKENS = ("raid_yellow_sword", "raid_red_sword", "defenders_present", "scout_losses", "player_troop_lockout")
 
 
-def _park_unready_rows(page, lid: str, rows: list[dict], lists: list[dict], summary: dict, move_fn, *, include_active: bool = False) -> bool:
+def _park_unready_rows(page, lid: str, rows: list[dict], lists: list[dict], summary: dict, move_fn, *, include_active: bool = False, active_only: bool = False, deactivate_fn=None) -> bool:
     """Before a whole-list open (or on active non-oasis lists), move rows that are unready
     (waiting for scout intel) OR unsafe (yellow/red sword, locked player, scout_failed_inactive,
     excluded) to the village's holding list so they are never raided and the list stays uniform.
@@ -1797,7 +1806,9 @@ def _park_unready_rows(page, lid: str, rows: list[dict], lists: list[dict], summ
             except Exception:
                 locked_pids = set()
         for sl in rows:
-            if not include_active and sl.get("active"):
+            if active_only and not sl.get("active"):
+                continue
+            if not include_active and not active_only and sl.get("active"):
                 continue
             sc = _pm_sword_color(sl.get("last_raid_icon"))
             if sc in ("red", "yellow"):
@@ -1872,6 +1883,12 @@ def _park_unready_rows(page, lid: str, rows: list[dict], lists: list[dict], summ
             ok_all = False
             continue
         for sl, why_tag in items:
+            if sl.get("active") and deactivate_fn is not None and sl.get("slot_id") is not None:
+                try:
+                    deactivate_fn(page, int(lid), sl.get("slot_id"))
+                    sl["active"] = False
+                except Exception:
+                    pass
             ok, why = move_fn(page, int(lid), sl.get("slot_id"), int(dest["id"]))
             if ok:
                 sl["list_id"] = str(dest["id"])
