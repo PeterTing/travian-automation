@@ -349,12 +349,24 @@ def run_ceasefire_and_cycles_simulation(
                     if oobj is not None:
                         om_r.animals = dict(oobj.animals)
                         om_r.observed_age_hours = 0.0
+                    still_clearing = any(
+                        mv.kind == "clearing" and mv.target_xy == rxy and not mv.returned
+                        for mv in world.movements
+                    )
                     if rep.get("kind") == "clearing" and rep.get("sword") in ("green", "yellow"):
                         om_r.clearing_verified = True
-                        om_r.clearing_note = ""
+                        if not still_clearing:
+                            om_r.clearing_note = ""
                         om_r.last_cleared_hours_ago = 0.0
                     elif rep.get("kind") == "raid":
                         update_oasis_ewma(om_r, float(rep.get("kill_reward") or 0.0))
+                        if rep.get("sword") in ("red", "yellow"):
+                            # Animals respawned after the previous clear. The old
+                            # verification is stale, so the row must be cleared again.
+                            # A raid report must not erase a clearing wave still in flight.
+                            om_r.clearing_verified = False
+                            if not still_clearing:
+                                om_r.clearing_note = ""
                 continue
             haul = float(rep.get("haul") or 0.0)
             cap = float(rep.get("carry") or 0.0)

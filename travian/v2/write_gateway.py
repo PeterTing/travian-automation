@@ -225,6 +225,15 @@ class WriteGateway:
                     f"Troop count {u}={cnt} exceeds village {village.village_id} owned total {avail}"
                 )
             cleaned[u] = cnt
+        if sum(cleaned.values()) == 1:
+            unit = next(iter(cleaned))
+            from travian.v2.rules import LONE_ATTACKER_OFFENSE, unit_stat
+            atk, _, _ = unit_stat(village.tribe, unit)
+            if atk < LONE_ATTACKER_OFFENSE:
+                self._record_refusal(role, action, f"lone_attacker_floor:{unit}=1")
+                raise RuleViolationError(
+                    f"Lone attacker below 84.5 offense: tribe={village.tribe} unit {unit}=1"
+                )
         if not cleaned:
             self._record_refusal(role, action, "zero_troops")
             raise RuleViolationError("All troop counts are zero")

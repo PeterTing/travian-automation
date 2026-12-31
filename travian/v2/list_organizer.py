@@ -374,14 +374,14 @@ class ListOrganizer:
                 if r.is_oasis:
                     r.troops = planned_oasis_troops(r.orig_troops, village.village_id, village.name)
                 else:
-                    r.troops = {primary_u: fl}
+                    r.troops = enforce_attack_floor(tribe, {primary_u: fl})
         elif self.mode == "same_unit":
             for r in rows:
                 if r.is_oasis:
                     r.troops = planned_oasis_troops(r.orig_troops, village.village_id, village.name)
                 else:
                     u = next(iter(r.orig_troops))
-                    r.troops = {u: attack_floor(tribe, u)}
+                    r.troops = enforce_attack_floor(tribe, {u: attack_floor(tribe, u)})
         else:
             # baseline: keep orig_troops with attack<60 floor
             for r in rows:
@@ -411,8 +411,24 @@ class ListOrganizer:
             # clearing wave is already in flight; otherwise close it and clear first.
             keep_open_while_clearing = sword and r.source_was_active and r.clearing_in_flight
             unverified_closed = not r.source_was_active and not r.clearing_verified
-            sword_needs_clear = sword and not r.clearing_verified and not keep_open_while_clearing
-            if unverified_closed or sword_needs_clear:
+            # A previous clearing_verified must not keep an OPEN oasis row raiding
+            # after animals respawn and the row turns red/yellow. Peter 16:48:
+            # close it and clear again unless a clearing wave is already in flight.
+            sword_on_open = sword and r.source_was_active and not keep_open_while_clearing
+            sword_needs_clear = (
+                sword_on_open
+                or (sword and not r.clearing_verified and not keep_open_while_clearing)
+            )
+            om_now = (oasis_meta or {}).get(r.xy)
+            animals_now = sum(int(n or 0) for n in ((om_now.animals if om_now else {}) or {}).values())
+            observed_animals_present = (
+                animals_now > 0
+                and om_now is not None
+                and om_now.observed_age_hours is not None
+                and float(om_now.observed_age_hours) <= 2.0
+                and not r.clearing_in_flight
+            )
+            if unverified_closed or sword_needs_clear or observed_animals_present:
                 r.active = False
                 r.needs_clearing = True
             else:
@@ -515,7 +531,7 @@ class ListOrganizer:
                         _, carry_u, _ = unit_stat(tribe, u)
                         if carry_u <= 0:
                             continue
-                        fl = attack_floor(tribe, u)
+                        fl = enforce_attack_floor(tribe, {u: attack_floor(tribe, u)}).get(u, attack_floor(tribe, u))
                         rt = _village_round_trip(village, r.distance, {u: fl})
                         w = waves_in_flight(rt, self.send_interval_seconds)
                         need_u = fl * w

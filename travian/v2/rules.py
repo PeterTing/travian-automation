@@ -109,6 +109,23 @@ def attack_floor(tribe: int | None, unit: str) -> int:
     return 2 if atk < 60 else 1
 
 
+# Kirilloid / oasis_combat: a lone attacker whose offense is below 84.5 dies even
+# against an empty target. Roman t3 attack is 70, so one t3 dies on an empty dead farm.
+LONE_ATTACKER_OFFENSE = 84.5
+
+
+def enforce_lone_attacker_floor(tribe: int | None, troops: dict[str, int]) -> dict[str, int]:
+    """If the whole wave is a single troop below 84.5 offense, send 2 instead."""
+    out = {u: int(n) for u, n in troops.items() if int(n or 0) > 0}
+    if sum(out.values()) != 1:
+        return out
+    unit = next(iter(out))
+    atk, _, _ = unit_stat(tribe, unit)
+    if atk < LONE_ATTACKER_OFFENSE:
+        out[unit] = 2
+    return out
+
+
 def enforce_attack_floor(tribe: int | None, troops: dict[str, int]) -> dict[str, int]:
     """Single-gateway invariant: never allow attack<60 unit count == 1."""
     out: dict[str, int] = {}
@@ -117,7 +134,7 @@ def enforce_attack_floor(tribe: int | None, troops: dict[str, int]) -> dict[str,
         if cnt <= 0:
             continue
         out[u] = max(cnt, attack_floor(tribe, u))
-    return out
+    return enforce_lone_attacker_floor(tribe, out)
 
 
 def is_asi(tgt: TargetRecord | None) -> bool:
