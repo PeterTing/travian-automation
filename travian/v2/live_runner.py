@@ -81,6 +81,10 @@ def v2_sender_loop(
                 port = GamePort(page=page, shadow_mode=False, action_logger=logger)
                 port.dismiss_consent_dialog()
                 gw = WriteGateway(page=port, action_logger=logger)
+                gw.enable_preflight(
+                    max_writes=max(0, int(os.environ.get("TRAVIAN_V2_PREFLIGHT_MAX_WRITES") or 40)),
+                    time_budget_s=max(0.0, float(os.environ.get("TRAVIAN_V2_PREFLIGHT_BUDGET_S") or 45.0)),
+                )
                 sender = Sender(gateway=gw, interval_seconds=interval)
                 notify(f"[v2-sender] logged in, dedicated Start all lane ready (interval={interval:.0f}s)")
 
@@ -126,7 +130,7 @@ def v2_sender_loop(
 
                     nxt = schedule_start_all(
                         started_wall,
-                        success=ev.ok,
+                        success=ev.ok or ev.reason == "preflight_deferred_next_cycle",
                         partial=total_refused > 0,
                         oasis_refused=False,
                     )
@@ -175,6 +179,7 @@ def run_v2_orchestrator_cycle(
             cycle_budget_s=budget_s,
             max_clearing_per_cycle=max_clear,
             shadow_mode=False,
+            clearing_history_path=str(Path(data_dir) / "v2_clearing_history.sqlite3"),
         )
         state["orchestrator"] = orch
     else:

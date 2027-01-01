@@ -226,7 +226,8 @@ def run_ceasefire_recovery(
                 )
                 landings = getattr(orchestrator, "_clearing_landings", None)
                 if landings is not None:
-                    landings[(v.village_id, sl.xy)] = now_wall + rt_s / 2.0
+                    from travian.v2.clearing_history import remember_clearing
+                    remember_clearing(landings, v.village_id, sl.xy, dict(plan.troops), now_wall, now_wall + rt_s / 2.0)
                 result.details.append({
                     "village_id": v.village_id,
                     "xy": sl.xy,

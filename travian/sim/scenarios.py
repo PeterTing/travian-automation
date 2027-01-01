@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import tempfile
+import weakref
 from pathlib import Path
 from typing import Any
 
@@ -206,14 +208,18 @@ def run_ceasefire_and_cycles_simulation(
 
     page = SimGamePage(world)
     gw = WriteGateway(page=page)
+    preflight = gw.enable_preflight(oasis_meta=oasis_meta)
     org = ListOrganizer(mode=mode)  # type: ignore[arg-type]
+    history_tmp = tempfile.TemporaryDirectory(prefix="travian-sim-clearing-")
     orch = V2Orchestrator(
         organizer=org,
         gateway=gw,
         cycle_budget_s=420.0,
         max_clearing_per_cycle=20,
         shadow_mode=False,
+        clearing_history_path=str(Path(history_tmp.name) / "v2_clearing_history.sqlite3"),
     )
+    weakref.finalize(orch, history_tmp.cleanup)
     sender = Sender(gateway=gw, interval_seconds=cycle_seconds)
 
     # Step 0: Ceasefire recovery BEFORE first Start all
@@ -450,5 +456,6 @@ def run_ceasefire_and_cycles_simulation(
             "max_active_non_canonical_oasis": max(c["active_non_canonical_oasis"] for c in per_cycle_checks),
             "cutover_completed": cutover_done,
         },
+        "preflight": dict(preflight.totals),
         "per_cycle": per_cycle_checks,
     }

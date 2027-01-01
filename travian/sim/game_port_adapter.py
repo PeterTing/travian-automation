@@ -6,6 +6,7 @@ against the high-fidelity offline simulator without modifying a single line of v
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any
 
 from travian.sim.mechanics import torus_distance
@@ -203,11 +204,22 @@ class SimGamePage:
         fl.only_losses = bool(only_losses)
         return True
 
+    @contextmanager
+    def exclude_start_all_lists(self, excluded):
+        previous = getattr(self, "_excluded_start_all", set())
+        self._excluded_start_all = {int(x) for x in excluded}
+        try:
+            yield
+        finally:
+            self._excluded_start_all = previous
+
     def press_start_all(self) -> tuple[bool, dict[str, dict[str, int]]]:
         per_list: dict[str, dict[str, int]] = {}
         for fl in self.world.farm_lists.values():
             v = self.world.villages.get(fl.village_id)
             if v is None or v.disabled:
+                continue
+            if int(fl.list_id) in getattr(self, "_excluded_start_all", set()):
                 continue
             active_slots = [sl for sl in fl.slots.values() if sl.active]
             if not active_slots:

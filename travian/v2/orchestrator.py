@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Callable
 
+from travian.v2.clearing_history import ClearingHistoryStore, PersistentClearingLandings, remember_clearing
 from travian.v2.list_organizer import ListOrganizer
 from travian.v2.models import OasisMeta, OrganizePlan, RaidStat, SlotRecord, TargetRecord, VillageState
 from travian.v2.observation import ObservationTracker
@@ -65,6 +66,7 @@ class V2Orchestrator:
         shadow_mode: bool = True,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], float] = time.time,
+        clearing_history_path: str | None = None,
     ) -> None:
         self.organizer = organizer
         self.gateway = gateway
@@ -80,6 +82,9 @@ class V2Orchestrator:
         self._clearing_landings: dict[tuple[int, str], float] = {}
         # Clearing waves dispatched by this orchestrator: (village, xy, troops, return_at)
         self._dispatched_clearing: list[tuple[int, str, dict[str, int], float]] = []
+        if clearing_history_path is not None:
+            store = ClearingHistoryStore(clearing_history_path)
+            self._clearing_landings = PersistentClearingLandings(store)
 
     def enqueue_clearing(self, task: ClearingTask) -> None:
         if any(t.village_id == task.village_id and t.xy == task.xy for t in self.clearing_queue):
@@ -455,7 +460,11 @@ class V2Orchestrator:
                     writes_ok += 1
                     clearing_dispatched += 1
                     om_w = oasis_meta.get(wave.xy)
-                    self._clearing_landings[(vid, wave.xy)] = self.wall_clock() + float(wave.one_way_hours) * 3600.0
+                    sent_wall = self.wall_clock()
+                    remember_clearing(
+                        self._clearing_landings, vid, wave.xy, dict(wave.troops),
+                        sent_wall, sent_wall + float(wave.one_way_hours) * 3600.0,
+                    )
                     if om_w is not None:
                         om_w.clearing_note = "clearing_in_flight"
                     self.clearing_queue = [
@@ -647,7 +656,11 @@ class V2Orchestrator:
                     self._dispatched_clearing.append(
                         (task.village_id, task.xy, dict(send_troops), self.wall_clock() + hold)
                     )
-                    self._clearing_landings[(task.village_id, task.xy)] = self.wall_clock() + hold / 2.0
+                    sent_wall = self.wall_clock()
+                    remember_clearing(
+                        self._clearing_landings, task.village_id, task.xy, dict(send_troops),
+                        sent_wall, sent_wall + hold / 2.0,
+                    )
                     if can_activate_now and sl is not None and is_canonical_oasis(sl.troops, vstate.village_id, vstate.name, vstate.tribe):
                         list_name = moved_to_list.get((task.village_id, task.xy)) or sl.list_name
                         orig_closed = list_name

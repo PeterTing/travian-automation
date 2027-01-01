@@ -441,6 +441,8 @@ def main() -> None:
 
     if v2_live:
         print("[v2] TRAVIAN_V2_LIVE=1 enabled: suppressing v1 farm/oasis/dead_farm writers")
+        from travian.v2.clearing_history import ClearingHistoryStore
+        ClearingHistoryStore("data/v2_clearing_history.sqlite3")
         for fn_name in V1_SUPPRESSED_AUTOMATIONS:
             FUNCTIONS[fn_name] = _V2SkipStub(fn_name)
         from travian.v2.ceasefire import is_ceasefire_recovery_enabled

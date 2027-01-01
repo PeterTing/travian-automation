@@ -887,13 +887,23 @@ class GamePort:
         )
         return val
 
+    def exclude_start_all_lists(self, excluded):
+        from travian.v2.preflight import exclude_live_send_lists
+
+        return exclude_live_send_lists(self.page, set(excluded))
+
+    def reuse_preflight_page(self) -> None:
+        self._reuse_preflight_page = True
+
     def press_start_all(self) -> dict[str, Any]:
         self._guard_write("press_start_all")
         p = self._p()
+        reuse = bool(getattr(self, "_reuse_preflight_page", False))
+        self._reuse_preflight_page = False
         if self._has_browser_ui():
             self.dismiss_consent_dialog()
             if p.open_farm_lists is not None:
-                p.open_farm_lists(self.page, fresh=True)
+                p.open_farm_lists(self.page, fresh=not reuse)
             self.dismiss_consent_dialog()
         assert p.click_start_all_farm_lists_ui is not None
         raw = p.click_start_all_farm_lists_ui(self.page) or {}

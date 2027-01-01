@@ -140,6 +140,13 @@ class WriteGateway:
     audit_log: list[WriteResult] = field(default_factory=list)
     _oasis_cutover_active: bool = field(default=False, init=False, repr=False)
     _oasis_cutover_sources: set[str] = field(default_factory=set, init=False, repr=False)
+    preflight: Any = field(default=None, init=False, repr=False)
+
+    def enable_preflight(self, **kwargs):
+        from travian.v2.preflight import StartAllPreflight
+
+        self.preflight = StartAllPreflight(gateway=self, **kwargs)
+        return self.preflight
 
     def _record_refusal(
         self,
@@ -261,11 +268,38 @@ class WriteGateway:
 
     def press_start_all(self, role: Role, *, reason: str = "11m_schedule") -> WriteResult:
         self._check_role(role, "press_start_all")
+        if self.preflight is None:
+            return self._press_start_all(role, reason=reason)
+
+        report = self.preflight.run()
+
+        guard = getattr(self.page, "exclude_start_all_lists", None)
+        excluded = set(report.excluded_lists)
+        if report.blocked or (excluded and not callable(guard)):
+            why = "preflight_deferred_next_cycle"
+            result = WriteResult(ok=False, action="press_start_all", role=role,
+                                 reason=why, result_kind="failed", per_list_counts={})
+            self.action_logger.log(
+                phase="decision", role=role, action="press_start_all", result="failed",
+                intent="press_start_all", reason=why,
+                readback={"excluded_lists": sorted(excluded)}, error=why,
+            )
+            self.audit_log.append(result)
+            return result
+        if excluded:
+            with guard(excluded):
+                return self._press_start_all(role, reason=reason)
+        return self._press_start_all(role, reason=reason)
+
+    def _press_start_all(self, role: Role, *, reason: str = "11m_schedule") -> WriteResult:
         t0 = time.monotonic()
         self.action_logger.log(
             phase="intent", role=role, action="press_start_all", result="pending",
             intent="press_start_all", reason=reason,
         )
+        reuse = getattr(self.page, "reuse_preflight_page", None)
+        if callable(reuse) and self.preflight is not None:
+            reuse()
         raw = self.page.press_start_all()
         dur_ms = (time.monotonic() - t0) * 1000.0
         if isinstance(raw, dict):
