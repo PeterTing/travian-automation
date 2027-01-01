@@ -177,7 +177,10 @@ class DiscoveryScouter:
     ) -> list[tuple[str, str, WriteResult]]:
         """Dispatch 1 resource + 1 defense scout per eligible target, throttled by scout capacity."""
         dispatched: list[tuple[str, str, WriteResult]] = []
-        avail_scouts = int(scout_village.home_troops.get("t4", 0) or scout_village.home_troops.get("t3", 0) or 0)
+        from travian.modules.dead_farm_combat import scout_unit_for_tribe
+
+        scout_unit = scout_unit_for_tribe(scout_village.tribe) or "t4"
+        avail_scouts = int(scout_village.home_troops.get(scout_unit, 0) or 0)
         budget = min(self.max_scouts_per_cycle, avail_scouts // 2)
 
         for tgt in targets:

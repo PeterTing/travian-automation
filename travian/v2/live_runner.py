@@ -150,6 +150,21 @@ def v2_sender_loop(
             stopped.wait(5.0)
 
 
+
+def _koala_patrol_findings(data_dir) -> list[str]:
+    """List KOALA targets held because they still have a wall or residence."""
+    try:
+        from pathlib import Path
+        from travian.v2.patrol import V2Patrol
+
+        rep = V2Patrol().check(
+            send_history=[], slots=[], villages={}, targets={},
+            discovery_state_path=str(Path(data_dir) / "v2_discovery.json"),
+        )
+        return [f.message for f in rep.findings if f.code == "koala_held_not_demolished"]
+    except Exception:
+        return []
+
 def run_v2_orchestrator_cycle(
     page: Any,
     *,
@@ -220,6 +235,7 @@ def run_v2_orchestrator_cycle(
                 pipeline = DiscoveryPipeline(
                     gateway=gw, observation=orch.observation, data_dir=data_dir,
                     server=str(os.environ.get("TRAVIAN_SERVER") or ""),
+                    report_page=getattr(port, "page", None),
                 )
                 state["discovery"] = pipeline
             else:
@@ -228,6 +244,7 @@ def run_v2_orchestrator_cycle(
                 pipeline.demolisher.gateway = gw
                 pipeline.quarantine.gateway = gw
                 pipeline.observation = orch.observation
+                pipeline.report_page = getattr(port, "page", None)
             discovery_summary = pipeline.run(
                 villages=villages, slots=slots, targets=targets, oasis_meta=oasis_meta, now=time.time(),
             ).as_dict()
@@ -351,6 +368,8 @@ def run_v2_orchestrator_cycle(
         "refusals": sum(1 for r in gw.action_logger.records if r.result == "refused"),
         "cutover": cutover_report.get("status") if cutover_report else None,
         "discovery": discovery_summary,
+        "koala_held": sorted((discovery_summary.get("koala_held") or {}).keys()),
+        "patrol_koala_held": _koala_patrol_findings(data_dir),
     }
     notify(f"[v2-orch] cycle={summary}")
     return summary

@@ -126,6 +126,7 @@ class PipelineReport:
     quarantine: dict[str, str] = field(default_factory=dict)
     requeued: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    koala_held: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -141,6 +142,7 @@ class PipelineReport:
             "quarantine": dict(self.quarantine),
             "requeued": list(self.requeued),
             "errors": list(self.errors),
+            "koala_held": dict(self.koala_held),
         }
 
 
@@ -159,6 +161,8 @@ class DiscoveryPipeline:
         scout_store_path: str | Path | None = None,
         params: DiscoveryParams | None = None,
         max_new_per_cycle: int = 20,
+        scout_config: tuple[str, str] | None = None,
+        report_page: Any = None,
     ) -> None:
         self.gateway = gateway
         self.observation = observation
@@ -168,6 +172,8 @@ class DiscoveryPipeline:
         self.server = server
         self.params = params or DiscoveryParams.load()
         self.max_new_per_cycle = max_new_per_cycle
+        self.scout_config = scout_config
+        self.report_page = report_page
         self.scouter = DiscoveryScouter(
             gateway,
             store_path=Path(scout_store_path) if scout_store_path else self.data_dir / "v2_scout.json",
@@ -354,6 +360,7 @@ class DiscoveryPipeline:
         self._safe(report, "scout", lambda: self._dispatch_scouts(villages, slots, latest, targets, now, report))
 
         if scout_reports is None:
+            self._safe(report, "read_reports", lambda: self._read_live_reports(latest, vid_xy, now, report))
             scout_reports = self._db_scout_reports(vid_xy)
         if raid_reports is None:
             raid_reports = self._db_raid_reports(vid_xy)
@@ -367,6 +374,7 @@ class DiscoveryPipeline:
         self._safe(report, "observation", lambda: self._observe(villages, slots, raid_reports, now, report))
         slots = self._refresh_slots(slots)
         self._safe(report, "quarantine", lambda: self._quarantine(villages, slots, latest, targets, oasis_meta, now, report))
+        report.koala_held = dict(self.state.get("koala_held") or {})
         self.save()
         return report
 
@@ -525,11 +533,63 @@ class DiscoveryPipeline:
             report.requeued.append(xy)
         self.scouter.save()
 
+    def _scout_source(self, raider: VillageState, tgt: TargetRecord, villages: dict[int, VillageState]):
+        """Follow the v1 scout-village rule (select_scout_village_for_raider).
+
+        Production config pairs every raiding village with 12 (12-S-2C, 19599) and sets
+        scout_villages=12, so scouts depart from that dedicated scout village.
+        """
+        from travian.modules.dead_farm_combat import scout_unit_for_tribe
+        from travian.modules.dead_farm_planner import VillageSupply, select_scout_village_for_raider
+
+        cfg = self._scout_config()
+        supplies = [
+            VillageSupply(
+                village_id=int(v.village_id), name=v.name, x=int(v.x), y=int(v.y), tribe=int(v.tribe),
+                available_troops={u: int(n or 0) for u, n in (v.home_troops or {}).items()},
+            )
+            for v in villages.values()
+            if int(v.village_id) not in DISABLED_VILLAGES
+        ]
+        by_id = {sv.village_id: sv for sv in supplies}
+        raider_supply = by_id.get(int(raider.village_id))
+        if raider_supply is None:
+            return None
+        chosen = select_scout_village_for_raider(
+            raider_supply, int(tgt.x), int(tgt.y), supplies,
+            raid_villages=cfg[0], scout_villages=cfg[1], map_radius=self.params.map_radius,
+        )
+        if chosen is None:
+            return None
+        sv, unit = chosen
+        source = villages.get(int(sv.village_id))
+        if source is None:
+            return None
+        unit = unit or scout_unit_for_tribe(source.tribe) or ""
+        if int(source.home_troops.get(unit, 0) or 0) < 2:
+            return None
+        return source
+
+    def _scout_config(self) -> tuple[str, str]:
+        if self.scout_config is not None:
+            return self.scout_config
+        try:
+            from travian.modules.runtime_config import get_param
+            from travian.store import load as load_config
+
+            cfg = load_config()
+            return (
+                str(get_param(cfg, "dead_farm.raid_villages") or ""),
+                str(get_param(cfg, "dead_farm.scout_villages") or ""),
+            )
+        except Exception:
+            return ("", "")
+
     # ---------------------------------------------------------------- scouting
     def _dispatch_scouts(self, villages, slots, latest, targets, now, report: PipelineReport) -> None:
         known = self._targets()
         for xy, info in known.items():
-            if info.get("bucket") not in (PENDING_LIST, "待拆除_rescout"):
+            if info.get("bucket") != PENDING_LIST:
                 continue
             vid = int(info.get("village_id") or 0)
             village = villages.get(vid)
@@ -541,13 +601,14 @@ class DiscoveryPipeline:
             tgt = self._target_record(xy, latest.get(xy), targets)
             if is_asi(tgt):
                 continue
-            scout_unit = SCOUT_UNITS.get(village.tribe, "t4")
-            if int(village.home_troops.get(scout_unit, 0) or 0) < 2 and int(village.total_troops.get(scout_unit, 0) or 0) < 2:
+            scout_village = self._scout_source(village, tgt, villages)
+            if scout_village is None:
+                report.errors.append(f"no_scout_village_available:{xy}")
                 continue
-            sent = self.scouter.dispatch_two_waves(scout_village=village, targets=[tgt], now=now)
+            sent = self.scouter.dispatch_two_waves(scout_village=scout_village, targets=[tgt], now=now)
             report.scouts_sent += sum(1 for _xy, _m, r in sent if r.ok)
-            if info.get("bucket") == "待拆除_rescout" and any(r.ok for _x, _m, r in sent):
-                info["bucket"] = DEMOLISH_LIST
+            if any(r.ok for _x, _m, r in sent):
+                info["scout_village_id"] = int(scout_village.village_id)
 
     def _db_scout_reports(self, vid_xy: dict[int, str]) -> list[dict[str, Any]]:
         if not self.db_path.exists():
@@ -621,6 +682,88 @@ class DiscoveryPipeline:
                     "at": float(r["updated_at"] or 0.0),
                 })
         return out
+
+    def _read_live_reports(self, latest, vid_xy, now, report: PipelineReport) -> None:
+        """Each cycle, read scout and demolition reports of tracked targets (read-only) into the DB."""
+        page = self.report_page
+        if page is None or not self.db_path.exists():
+            return
+        from travian.modules.dead_farm_map import DeadFarmStore
+        from travian.v2.report_reader import read_demolition_reports, read_scout_reports
+
+        store = DeadFarmStore(self.db_path)
+        with closing(_ro(self.db_path)) as conn:
+            server = self._server(conn)
+        known = self._targets()
+        xy_vid = {xy: vid for vid, xy in vid_xy.items()}
+        tracked = {
+            int(xy_vid[xy]) for xy, info in known.items()
+            if xy in xy_vid and info.get("bucket") in (PENDING_LIST, DEMOLISH_LIST)
+        }
+        coords = {}
+        for xy, info in latest.items():
+            x, y = map(int, xy.split("|"))
+            coords[(x, y)] = int(info["village_id"])
+        res = read_scout_reports(page, store, server, tracked_vids=tracked, coords_to_vid=coords, now=now)
+        report.errors.extend(res.get("errors") or [])
+        missions = [
+            m for m in store.list_catapult_missions(server, status="in_flight", limit=200)
+            if str(m.get("note") or "").startswith("v2")
+            and (m.get("eta_at") is None or now >= float(m["eta_at"]))
+        ]
+        if missions:
+            res = read_demolition_reports(page, store, server, missions, now=now)
+            report.errors.extend(res.get("errors") or [])
+
+    def _record_demolition_mission(self, xy, info, village, tgt, plan, now) -> None:
+        """Persist the demolition wave: target, source, units, send time and expected arrival."""
+        if not self.db_path.exists():
+            return
+        from travian.modules.dead_farm_map import DeadFarmStore
+
+        store = DeadFarmStore(self.db_path)
+        with closing(_ro(self.db_path)) as conn:
+            server = self._server(conn)
+        x, y = map(int, xy.split("|"))
+        dist = _torus(int(village.x), int(village.y), x, y, self.params.map_radius)
+        speed = 3.0 if int(plan.catas or 0) > 0 else 4.0  # catapults 3, rams 4 fields/hour
+        if dist > 20:
+            speed *= 1.0
+        eta = now + (dist / speed) * 3600.0 / max(0.1, float(getattr(village, "world_speed", 1.0) or 1.0))
+        building = str(plan.target_building or "wall")
+        gid = {"wall": 31, "residence": 25, "palace": 26}.get(building, 31)
+        level = {"wall": info.get("wall"), "residence": info.get("residence"), "palace": info.get("palace")}.get(building)
+        wave = int(info.get("demolish_waves") or 0) + 1
+        info["demolish_waves"] = wave
+        store.record_catapult_mission(
+            server,
+            target_village_id=int(info.get("target_village_id") or tgt.village_id or 0),
+            source_village_id=int(village.village_id),
+            target_x=x, target_y=y,
+            building_type=building,
+            building_gid=gid,
+            initial_level=int(level or 0),
+            catapults_sent=int(plan.catas or 0),
+            escort_unit="t7",
+            escort_count=int(plan.rams or 0),
+            sent_at=now,
+            eta_at=eta,
+            status="in_flight",
+            note=f"v2 wave={wave} rams={int(plan.rams or 0)} catapults={int(plan.catas or 0)}",
+        )
+        info["demolish_eta_at"] = eta
+
+    def _mission_results(self, xy, info) -> list[dict[str, Any]]:
+        if not self.db_path.exists():
+            return []
+        x, y = map(int, xy.split("|"))
+        with closing(_ro(self.db_path)) as conn:
+            server = self._server(conn)
+            rows = conn.execute(
+                "SELECT * FROM catapult_missions WHERE server=? AND target_x=? AND target_y=? AND note LIKE 'v2%' ORDER BY id",
+                (server, x, y),
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     # ---------------------------------------------------------------- routing
     def _apply_scout_reports(self, villages, slots, latest, targets, reports, now, report: PipelineReport) -> None:
@@ -712,6 +855,15 @@ class DiscoveryPipeline:
                     rec.bucket = "KOALA不拆"
                     rec.recheck_after = now + RECHECK_DAYS * 86400.0
                 info["bucket"] = "KOALA不拆"
+                held = self.state.setdefault("koala_held", {})
+                held[xy] = {
+                    "village_id": vid,
+                    "wall": wall,
+                    "residence": residence,
+                    "palace": palace,
+                    "recorded_at": now,
+                    "reason": "koala_wall_or_residence_not_demolished_not_listed",
+                }
                 report.routed[xy] = "KOALA不拆"
                 return
             self._ensure("DiscoveryScouter", village, DEMOLISH_LIST)
@@ -765,9 +917,14 @@ class DiscoveryPipeline:
 
     # ---------------------------------------------------------------- demolition
     def _demolish(self, villages, slots, latest, targets, reports, now, report: PipelineReport) -> None:
+        """Demolition confirmation uses v2's own persisted mission records and their reports.
+
+        No defense re-scout is used, so the 24h re-scout cooldown cannot block confirmation.
+        """
         known = self._targets()
         seen = set(self.state.setdefault("seen_demolish_reports", []))
         for rep in reports:
+            # Simulation supplies demolition results directly.
             rid = str(rep.get("id"))
             xy = str(rep.get("xy") or "")
             info = known.get(xy)
@@ -778,12 +935,10 @@ class DiscoveryPipeline:
                 continue
             lvl = int(rep.get("result_level") or 0)
             b = str(rep.get("building") or "")
-            if b == "wall":
-                info["wall"] = lvl
-            elif b == "residence":
-                info["residence"] = lvl
-            elif b == "palace":
-                info["palace"] = lvl
+            if b in ("wall", "residence", "palace"):
+                info[b] = lvl
+                info["demolish_result_seen"] = True
+                info.setdefault("sim_results", []).append({"building": b, "level": lvl})
         self.state["seen_demolish_reports"] = sorted(seen)[-2000:]
 
         for xy, info in known.items():
@@ -795,26 +950,49 @@ class DiscoveryPipeline:
             if village is None or row is None:
                 continue
             tgt = self._target_record(xy, latest.get(xy), targets)
+            missions = self._mission_results(xy, info)
+            sim_results = info.pop("sim_results", [])
+            if sim_results and self.db_path.exists() and missions:
+                from travian.modules.dead_farm_map import DeadFarmStore
+
+                store = DeadFarmStore(self.db_path)
+                with closing(_ro(self.db_path)) as conn:
+                    server = self._server(conn)
+                for sr in sim_results:
+                    store.complete_catapult_mission(
+                        server, target_village_id=int(missions[-1]["target_village_id"]),
+                        building_type=sr["building"], result_level=int(sr["level"]), status="completed", now=now,
+                    )
+                missions = self._mission_results(xy, info)
+            pending = False
+            for m in missions:
+                st = str(m.get("status") or "")
+                if st == "in_flight":
+                    pending = True
+                    continue
+                if int(m.get("id") or 0) in set(info.get("applied_missions") or []):
+                    continue
+                if st == "completed" and m.get("result_level") is not None:
+                    b = str(m.get("building_type") or "")
+                    if b in ("wall", "residence", "palace"):
+                        info[b] = int(m["result_level"])
+                    info["demolish_result_seen"] = True
+                elif st == "failed_defenders":
+                    info["demolish_failed_defenders"] = True
+                info.setdefault("applied_missions", []).append(int(m.get("id") or 0))
             wall = int(info.get("wall") or 0)
             residence = int(info.get("residence") or 0)
             palace = int(info.get("palace") or 0)
-            if info.get("post_demolish_scout") and info.get("defense"):
-                d = info["defense"]
-                wall, residence, palace = int(d.get("wall") or 0), int(d.get("residence") or 0), int(d.get("palace") or 0)
-                if d.get("has_defenders"):
-                    info["bucket"] = PENDING_LIST
-                    continue
             if wall == 0 and residence == 0 and palace == 0:
                 self._admit_observation(xy, info, village, row, tgt, now, report)
                 continue
-            sent_at = info.get("demolish_sent_at")
-            if sent_at is not None and not info.get("post_demolish_scout"):
-                # Wait for the demolition result; if none is recorded within 6h, rescout defenses.
-                if now - float(sent_at) >= 6 * 3600.0:
-                    info["bucket"] = "待拆除_rescout"
+            if pending:
                 continue
-            if sent_at is not None and info.get("post_demolish_scout"):
-                info["post_demolish_scout"] = False
+            if info.get("demolish_sent_at") is not None and not info.get("demolish_result_seen") and not info.get("demolish_failed_defenders"):
+                # Result not read yet. Keep waiting for the mission report; never re-scout for it.
+                continue
+            info["demolish_result_seen"] = False
+            info["demolish_failed_defenders"] = False
             tgt.wall, tgt.res, tgt.pal, tgt.has_def = wall, residence, palace, 0
             plan = self._safe(report, f"demolish {xy}", lambda: self.demolisher.plan_and_dispatch(
                 source_village=village, target=tgt, is_capital_palace=bool(info.get("capital")),
@@ -825,7 +1003,7 @@ class DiscoveryPipeline:
                 self._admit_observation(xy, info, village, row, tgt, now, report)
             elif plan.action == "send_demolish" and plan.write_result is not None and plan.write_result.ok:
                 info["demolish_sent_at"] = now
-                info["post_demolish_scout"] = False
+                self._safe(report, f"record demolish {xy}", lambda: self._record_demolition_mission(xy, info, village, tgt, plan, now))
                 report.demolished.append(xy)
             elif plan.action.startswith("skip"):
                 report.routed[xy] = plan.action

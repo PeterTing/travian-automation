@@ -72,6 +72,8 @@ class V2Patrol:
         unsent_active_oasis_xys: list[str] | None = None,
         refused_writes: list[dict] | None = None,
         demolished_xys: list[str] | None = None,
+        koala_held: dict[str, dict] | None = None,
+        discovery_state_path: str | None = None,
         duplicate_scout_xys: list[str] | None = None,
         clearing_queue_len: int = 0,
         oldest_clearing_age_s: float = 0.0,
@@ -178,6 +180,27 @@ class V2Patrol:
                     "clearing_queue_backlog",
                     "warn",
                     f"Clearing queue len={clearing_queue_len}, oldest={oldest_clearing_age_s/3600.0:.1f}h",
+                )
+            )
+
+        # KOALA targets with wall/residence are held: not demolished, not listed. Report them.
+        held_all = dict(koala_held or {})
+        if discovery_state_path:
+            try:
+                import json
+                from pathlib import Path
+
+                sp = Path(discovery_state_path)
+                if sp.exists():
+                    held_all.update(json.loads(sp.read_text(encoding="utf-8")).get("koala_held") or {})
+            except (OSError, ValueError):
+                pass
+        for xy, held in sorted(held_all.items()):
+            rep.findings.append(
+                PatrolFinding(
+                    "koala_held_not_demolished",
+                    "warn",
+                    f"KOALA {xy} wall={held.get('wall')} residence={held.get('residence')} palace={held.get('palace')} held: not demolished, not added to farm lists",
                 )
             )
 

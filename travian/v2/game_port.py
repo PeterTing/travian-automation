@@ -909,6 +909,23 @@ class GamePort:
         raw = p.click_start_all_farm_lists_ui(self.page) or {}
         return {"ok": bool(raw.get("ok", True)), "per_list": raw.get("per_list") or {}}
 
+    def _scout_unit_for(self, source_vid: int) -> str:
+        """Scout unit of the source village's tribe (manual API verified):
+        Roman t4, Teuton t4, Gaul t3, Egyptian t4, Hun t3, Spartan t2."""
+        from travian.modules.dead_farm_combat import scout_unit_for_tribe
+
+        tribes = getattr(self, "_tribe_by_vid", None)
+        if not tribes:
+            try:
+                tribes = {int(v.village_id): int(v.tribe) for v in self.fetch_live_villages().values()}
+            except Exception:
+                tribes = {}
+            self._tribe_by_vid = tribes
+        unit = scout_unit_for_tribe(int(tribes.get(int(source_vid)) or 1))
+        if not unit:
+            raise RuntimeError(f"No scout unit known for village {source_vid}")
+        return unit
+
     def send_scout(self, source_vid: int, xy: str, mode: Literal["defense", "resources"]) -> bool:
         self._guard_write("send_scout", xy=xy)
         tx, ty = _parse_xy(xy)
@@ -919,7 +936,7 @@ class GamePort:
             source_village_id=source_vid,
             target_x=tx,
             target_y=ty,
-            scout_unit="t4",
+            scout_unit=self._scout_unit_for(source_vid),
             scout_count=1,
             mode=mode,
             dry_run=False,
