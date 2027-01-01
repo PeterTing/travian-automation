@@ -1,6 +1,6 @@
 # v2 離線模擬環境覆蓋率與上線手冊
 
-最後更新：2026-12-31（台北時間 UTC+8）
+最後更新：2027-01-01（台北時間 UTC+8）
 
 ## 1. 遊戲數值驗證狀態（`rog.x1.asia.travian.com`，純讀取驗證）
 
@@ -52,7 +52,7 @@
 - **Phase 1（停火後前 12 週期 / 2.2 小時）**：`baseline` 死羊收益 **54,283.6 res/hr** vs `same_unit` **5,675.0 res/hr**（9.6 倍）。
 - **Phase 2（穩態第 13–36 週期 / 4.4 小時）**：`baseline` 死羊收益 **132,507.7 res/hr** vs `same_unit` **46,176.6 res/hr**（2.87 倍）。
 - **原因**：`same_unit` 依歷史小波次或缺失 `raid_stats` 將大量死羊列縮到 `1–5` 隻，導致單波負重過低、吃不下停火累積與穩態產量；`baseline` 保留原有效兵力、嚴守 `attack<84.5>=2` 與綠洲 `111/11`，並依效率把 `#2237` 的 5 列超遠低效列整張關閉於 `v2-dead-e0-5-tail`。
-- **結論**：**正式上線建議先採用 `baseline` 模式**，待 `report_collector` 滿包率回饋機制完善後再評估動態縮放模式。
+- **結論**：**正式上線建議先採用 `baseline` 模式**，待 `report_collector` 滿包率回饋機制完善後再評估動態縮放模式。（此為舊版建議；現行決定見第 6 節：開戰維持 `same_unit`。）
 
 
 ## 4. 綠洲真實重生機制（依「Oasis farming from a nerd」取代 1.6 隻/hr 假設）
@@ -76,3 +76,88 @@
 - **`baseline`**：保留既有 v1 各列兵種與數量（僅強制 `attack<84.5>=2` 與綠洲 `111/11`），依效率排序並整張關閉低效清單。缺點是會沿用 v1 過時的大波次（即 20:04 造成 73 列被拒的根因），**不建議作為上線預設**。
 - **`same_unit`（推薦上線）**：不換兵種，依 `raid_stats`（含連滿包 `consecutive_full_bags >= 2` 時自動依 `last_capacity * 1.6` 上調）與偵查資源動態計算每列兵數，受限於總兵力扣除清兵保留與來回波數，兵力不足時從效率最低的整張清單關閉。
 - **修正後 36 週期（6.6h）模擬結果**：`same_unit` 死羊收益自 5,675 提升至 **67,822.0 res/hr**，且全 36 週期所有核心不變量皆為 **0 違規**（`max_mixed_lists=0`、`max_active_non_canonical_oasis=0`、`final_non_canonical_oasis=0`、`cutover_completed=True`）。
+
+## 6. 現行預設（Peter 2027-01-01 決定）
+
+- **死羊觀察期**：預設觀察滿 6 小時且至少 6 次非滿包即畢業；未達條件者繼續觀察至滿 24 小時。綠洲不進入觀察期。
+- **兵種模式**：開戰時維持 `TRAVIAN_V2_MODE=same_unit`。未設定環境變數時同樣使用 `same_unit`。
+- **map.sql**：每天在預估更新時間後 5 分鐘檢查一次，初始預估為 08:00（台北時間 UTC+8），即 08:05 首次檢查。優先使用 HEAD；`Last-Modified` 或 ETag 未變就不下載。此伺服器在 2027-01-01 的實測回應沒有 `Last-Modified` 或 ETag，此時每天的檢查會下載一次並以 SHA-256 比對內容。尚未更新時每 30 分鐘重試一次，最多重試 3 次（每天最多 4 次檢查）；仍未更新則等到隔天。抓到更新後，將時間記錄在 `data/dead_farms.sqlite3.map_schedule.json`，用來校正隔天的預估。沒有伺服器時間時，記錄的是首次發現更新的時間。
+
+## 7. 開戰後單列換兵種實測
+
+此流程只在開戰後、經 Peter 同意且服務已正常運作時執行。工具預設為預覽；只有加上 `--execute` 才會經 `WriteGateway` 寫入。工具不會自行按 Start all。
+
+1. **挑一列**：維持 `TRAVIAN_V2_MODE=same_unit`。選一個已開啟搶劫模式的村莊（不可為 00-1C），挑一列已開啟的死羊：近期為綠劍、距離近、新兵種在家兵力充足，且下次 Start all 時可送出。不可選綠洲、待偵查或觀察清單、ASI、同聯盟，或已被其他玩家佔領的目標（Natars 例外）。新數量須符合 `attack<84.5` 至少 2 隻，且不超過扣除其他已開啟列及清兵保留後的實際在家兵力。該清單須為 `onlyLosses=True`。
+
+2. **避免與自動流程同時寫入**：等一次正常的 Start all 完成後停止服務，並盡快完成下列操作及重新啟動，不要錯過下一個每 11 分鐘的 Start all。
+   ```bash
+   sudo systemctl stop travian-automation.service
+   cd /home/box/travian-automation
+   ```
+   以下函式使用服務原本的環境設定檔，不會印出其中內容：
+   ```bash
+   uc() {
+     sudo systemd-run --wait --pipe --collect --uid=box --gid=box \
+       --property=WorkingDirectory=/home/box/travian-automation \
+       --property=EnvironmentFile=/home/box/travian-automation/.env \
+       /home/box/travian-automation/.venv/bin/python -m travian.v2.unit_conversion "$@"
+   }
+   ```
+
+3. **預覽單列**：將下列範例值換成實際村莊、清單、座標、兵種與數量。預覽不會修改遊戲。
+   ```bash
+   uc convert --record data/unit-conversion-test.json \
+     --village-id 17314 --list-name v2-dead --xy '10|20' --unit t6 --count 2
+   ```
+
+4. **執行換兵種並讀回**：使用與預覽完全相同的參數，加上 `--execute`。工具先把原始兵種、數量存入紀錄檔，再以 `ListOrganizer` 角色呼叫 `WriteGateway.edit_slot_troops`，最後重新讀取遊戲中的羊單。
+   ```bash
+   uc convert --record data/unit-conversion-test.json \
+     --village-id 17314 --list-name v2-dead --xy '10|20' --unit t6 --count 2 --execute
+   ```
+   確認 `status` 為 `converted`、`readback` 只有指定的新兵種與數量，原本所有舊兵種均為 0，且該列仍開啟。也可在遊戲中重新開啟該列的 Edit 視窗確認。任何拒絕、讀回不符或未完成，都不得切換全域模式，直接執行下方回退。
+
+5. **重新啟動並等待正常 Start all**：
+   ```bash
+   sudo systemctl start travian-automation.service
+   ```
+   等待下一個正常排程的 Start all（每 11 分鐘），不要額外手動連按。從 `data/v2_actions.jsonl` 的 Sender `press_start_all` 紀錄，確認該清單、該列確實送出。若兵力仍在途中，等待後續正常週期，不要把未送出當成通過。
+
+6. **驗證送出結果**：等該波抵達並收錄戰報，或確認 `data/troop_ledger.sqlite3` 已記錄該次派兵後，再次於一次 Start all 完成後短暫停止服務，執行：
+   ```bash
+   sudo systemctl stop travian-automation.service
+   uc verify --record data/unit-conversion-test.json
+   ```
+   必須同時滿足：重新讀回舊兵欄已清空、只剩新兵種、該列開啟、轉換後的正常 Start all 有送出該列，而且派兵紀錄或戰報顯示送出的兵種與轉換時一致。結束碼 0 且 `ok: true` 才算通過。若只差戰報或派兵證據，重新啟動服務並繼續維持 `same_unit`，稍後再驗證。
+
+7. **全部通過後才切換**：仍在服務停止狀態下，先保存全部死羊列的現況，供全面切換後回退。此快照會保留剛才單列測試之前的原始兵種。
+   ```bash
+   uc snapshot --record data/unit-conversion-before-all.json \
+     --single-record data/unit-conversion-test.json
+   ```
+   編輯 `/home/box/travian-automation/.env`，只將 `TRAVIAN_V2_MODE` 改為（或新增為） `unit_aware`；若 systemd drop-in 也設定了此變數，須一併確認。然後啟動：
+   ```bash
+   sudo systemctl start travian-automation.service
+   ```
+   觀察接下來至少兩個正常週期，確認沒有被拒次數異常增加、綠洲仍為固定編制，且清單沒有混合開關或混合綠洲與死羊。
+
+### 回退方式
+
+1. 停止服務：`sudo systemctl stop travian-automation.service`。
+2. 編輯 `/home/box/travian-automation/.env`，設為 `TRAVIAN_V2_MODE=same_unit`。移除或修正會覆蓋此值的 systemd 設定；若修改了 systemd drop-in，執行 `sudo systemctl daemon-reload`。只改回模式不會自動還原已換過兵種的列，因為 `same_unit` 會沿用該列目前的兵種。
+3. 單列測試失敗時，預覽並還原該列：
+   ```bash
+   uc rollback --record data/unit-conversion-test.json
+   uc rollback --record data/unit-conversion-test.json --execute
+   ```
+   若已全面切換成 `unit_aware`，改用全面切換前的快照，還原所有兵種已改變的死羊列：
+   ```bash
+   uc rollback --record data/unit-conversion-before-all.json
+   uc rollback --record data/unit-conversion-before-all.json --execute
+   ```
+4. 回退仍經 `WriteGateway` 並讀回驗證，且遵守相同的安全規則。若原兵種尚未回家、數量不足、目標已被佔領或其他原因導致失敗，保持服務停止並逐列檢查輸出；兵力返回後可重跑同一回退指令。已變為不可攻擊的目標不要恢復攻擊，維持關閉或不轉換。
+5. 確認讀回結果後啟動服務；若當時尚未準備恢復運作，保持 inactive：
+   ```bash
+   sudo systemctl start travian-automation.service
+   ```
+   已在途中的兵力無法用此工具撤回，待其自然返回。再次實測另一列時，使用新的 `--record` 檔名，保留舊紀錄。

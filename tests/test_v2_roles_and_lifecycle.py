@@ -132,7 +132,7 @@ class TestV2RolesAndLifecycle(unittest.TestCase):
         self.assertGreater(dp.rams, 0)
         self.assertGreater(dp.catas, 0)
 
-        # 3. After demolition (wall=0, res=0) -> ready_for_observation -> fixed 24h observation
+        # 3. After demolition (wall=0, res=0) -> ready_for_observation -> 6h/6 non-full or 24h observation
         tgt_clean = TargetRecord("50|50", 50, 50, player_id=777, is_natars=False, has_def=0, wall=0, res=0, lootable=5000)
         self.assertEqual(demolisher.plan_and_dispatch(source_village=self.v_scout, target=tgt_clean).action, "ready_for_observation")
         # Oases rejected from observation (Decision #1)
@@ -144,7 +144,10 @@ class TestV2RolesAndLifecycle(unittest.TestCase):
         self.assertGreater(nxt, 2)
         self.assertFalse(obs.is_ready_to_classify("50|50", t0 + 23.9 * 3600))
         self.assertTrue(obs.is_ready_to_classify("50|50", t0 + 24.0 * 3600))
-        self.assertEqual([e.xy for e in obs.pop_ready_targets(t0 + 24.0 * 3600)], ["50|50"])
+        for _ in range(6):
+            obs.record_raid(xy="50|50", haul=100, carry_cap=300, troop_count=2)
+        self.assertFalse(obs.is_ready_to_classify("50|50", t0 + 5.9 * 3600))
+        self.assertEqual([e.xy for e in obs.pop_ready_targets(t0 + 6.0 * 3600)], ["50|50"])
 
         # 4. Real player gets yellow sword -> QuarantineHandler moves BOTH 50|50 AND player 777's other village 60|60 to 死羊復活!
         self.page.seed_slot("v2-yellow-sword", "50|50", {"t5": 4}, active=False)

@@ -112,22 +112,25 @@ class TestArea2PipelineOptimization(unittest.TestCase):
         self.assertEqual(actions["5|0"], "send_demolish")
         self.assertNotIn("50|0", actions)
 
-    def test_observation_default_24h_and_optional_early_graduation(self):
-        # Default stays strict 24h
-        obs_default = ObservationTracker()
-        obs_default.admit_dead_farm(xy="1|1", village_id=1, now=0.0)
-        for _ in range(8):
-            obs_default.record_raid(xy="1|1", haul=100.0, carry_cap=300.0, troop_count=4)
-        self.assertFalse(obs_default.is_ready_to_classify("1|1", now=6 * 3600.0))
-        self.assertTrue(obs_default.is_ready_to_classify("1|1", now=24 * 3600.0))
+    def test_observation_default_early_graduation_and_24h_fallback(self):
+        obs = ObservationTracker()
+        obs.admit_dead_farm(xy="1|1", village_id=1, now=0.0)
+        for _ in range(5):
+            obs.record_raid(xy="1|1", haul=100.0, carry_cap=300.0, troop_count=4)
+        self.assertFalse(obs.is_ready_to_classify("1|1", now=6 * 3600.0))
+        obs.record_raid(xy="1|1", haul=100.0, carry_cap=300.0, troop_count=4)
+        self.assertFalse(obs.is_ready_to_classify("1|1", now=6 * 3600.0 - 1))
+        self.assertTrue(obs.is_ready_to_classify("1|1", now=6 * 3600.0))
 
-        # Optional early graduation (6h + 6 non-full raids)
-        obs_early = ObservationTracker(early_graduation_hours=6.0, early_graduation_min_nonfull=6)
-        obs_early.admit_dead_farm(xy="1|1", village_id=1, now=0.0)
-        for _ in range(6):
-            obs_early.record_raid(xy="1|1", haul=100.0, carry_cap=300.0, troop_count=4)
-        self.assertFalse(obs_early.is_ready_to_classify("1|1", now=5 * 3600.0))
-        self.assertTrue(obs_early.is_ready_to_classify("1|1", now=6 * 3600.0))
+        # Full bags and raids with unknown capacity do not qualify for early graduation.
+        obs.admit_dead_farm(xy="2|2", village_id=1, now=0.0)
+        for _ in range(5):
+            obs.record_raid(xy="2|2", haul=100.0, carry_cap=300.0, troop_count=4)
+        for _ in range(3):
+            obs.record_raid(xy="2|2", haul=300.0, carry_cap=300.0, troop_count=4)
+            obs.record_raid(xy="2|2", haul=0.0, carry_cap=0.0, troop_count=4)
+        self.assertFalse(obs.is_ready_to_classify("2|2", now=23.9 * 3600.0))
+        self.assertTrue(obs.is_ready_to_classify("2|2", now=24 * 3600.0))
 
 
 class TestArea3TroopOptimization(unittest.TestCase):

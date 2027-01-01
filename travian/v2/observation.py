@@ -1,8 +1,8 @@
-"""Step 6 ObservationTracker: fixed 24-hour efficiency observation for dead farms only.
+"""Step 6 ObservationTracker: efficiency observation with early graduation for dead farms only.
 
-Peter Decision #1:
-  - Dead farms only: fixed 24 hours in 觀察效率羊單, dynamically adjusting troops on full-bag /
-    low-haul reports, then ready for classification into efficiency-band lists.
+Peter Decision #1, updated 2027-01-01 12:34:
+  - Dead farms only: graduate by default after 6 hours in 觀察效率羊單 and at least
+    6 non-full raids. Otherwise remain in observation until 24 hours.
   - Oases NEVER enter observation (after clearing wave, added directly to matching oasis list,
     activated, and sent immediately).
 """
@@ -12,7 +12,7 @@ import json
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from travian.v2.rules import OBSERVATION_HOURS
+from travian.v2.rules import OBSERVATION_EARLY_HOURS, OBSERVATION_EARLY_MIN_NONFULL, OBSERVATION_HOURS
 
 
 @dataclass
@@ -29,14 +29,14 @@ class ObservationEntry:
 
 
 class ObservationTracker:
-    """Persists 24-hour dead-farm observation windows."""
+    """Persists dead-farm observation windows (up to 24 hours)."""
 
     def __init__(
         self,
         store_path: str | Path | None = None,
         duration_hours: float = OBSERVATION_HOURS,
-        early_graduation_hours: float | None = None,
-        early_graduation_min_nonfull: int = 6,
+        early_graduation_hours: float | None = OBSERVATION_EARLY_HOURS,
+        early_graduation_min_nonfull: int = OBSERVATION_EARLY_MIN_NONFULL,
     ) -> None:
         self.store_path = Path(store_path) if store_path else None
         self.duration_seconds = duration_hours * 3600.0
@@ -96,7 +96,8 @@ class ObservationTracker:
             entry.full_bag_count += 1
             suggested = max(troop_count + 2, int(round(troop_count * 1.4)))
         else:
-            entry.nonfull_raids += 1
+            if carry_cap > 0:
+                entry.nonfull_raids += 1
             if carry_cap > 0 and haul < carry_cap * 0.4 and troop_count > 2:
                 suggested = max(2, int(round(troop_count * 0.75)))
             else:

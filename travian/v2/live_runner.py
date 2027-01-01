@@ -21,6 +21,7 @@ from travian.v2.budget_loader import load_v1_budget_data_ro
 from travian.v2.ceasefire import is_ceasefire_recovery_enabled, run_ceasefire_recovery
 from travian.v2.game_port import GamePort
 from travian.v2.list_organizer import ListOrganizer
+from travian.v2.observation import ObservationTracker
 from travian.v2.orchestrator import V2Orchestrator
 from travian.v2.quarantine import QuarantineHandler
 from travian.v2.rules import (
@@ -179,6 +180,7 @@ def run_v2_orchestrator_cycle(
             cycle_budget_s=budget_s,
             max_clearing_per_cycle=max_clear,
             shadow_mode=False,
+            observation=ObservationTracker(store_path=Path(data_dir) / "v2_observation.json"),
             clearing_history_path=str(Path(data_dir) / "v2_clearing_history.sqlite3"),
         )
         state["orchestrator"] = orch
@@ -189,6 +191,21 @@ def run_v2_orchestrator_cycle(
 
     slots = port.fetch_live_farm_lists(refresh=True)
     villages = port.fetch_live_villages()
+    # v2 suppresses the v1 dead-farm scheduler; retain daily public map synchronization.
+    map_db = Path(data_dir) / "dead_farms.sqlite3"
+    if map_db.exists():
+        try:
+            from travian.config import SERVER
+            from travian.modules.dead_farm_map import DeadFarmStore, normalize_server
+            from travian.modules.map_schedule import MapSyncScheduler
+
+            server = normalize_server(str(os.environ.get("TRAVIAN_SERVER") or SERVER))
+            map_result = MapSyncScheduler(DeadFarmStore(map_db), server).sync(time.time())
+            if map_result["status"] != "skipped":
+                notify(f"[v2-orch] map.sql sync {map_result}")
+        except Exception as exc:
+            notify(f"[v2-orch] map.sql sync failed: {type(exc).__name__}: {exc}")
+
     targets, oasis_meta, raid_stats = _load_v1_intel_ro(data_dir)
     load_v1_budget_data_ro(v1_data_dir=str(data_dir), villages=villages, slots=slots)
 

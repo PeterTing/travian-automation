@@ -16,7 +16,7 @@ from travian.browser_scheduler import ui_operation as _scheduled_ui_operation
 from travian.config import SERVER
 from travian.browser_scheduler import checkpoint as _bs_checkpoint
 from travian.keyboard import button
-from travian.modules.dead_farm_map import DeadFarmStore, fetch_map_sql
+from travian.modules.dead_farm_map import DeadFarmStore
 from travian.modules.dead_farm_planner import (
     PerVillagePlan,
     VillageSupply,
@@ -2772,12 +2772,14 @@ def run_dead_farm_cycle(
         }
 
     db = store or DeadFarmStore(DEFAULT_DB_PATH)
-    today = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
     map_synced = False
-    if sync_map_sql and today not in db.snapshot_dates(server):
-        sql_text, _sha = fetch_map_sql(server)
-        db.ingest_map_sql(server, today, sql_text)
-        map_synced = True
+    if sync_map_sql:
+        from travian.modules.map_schedule import MapSyncScheduler
+
+        map_result = MapSyncScheduler(db, server).sync(ts)
+        map_synced = map_result["status"] == "updated"
+        if map_result["status"] != "skipped":
+            print(f"dead_farm: map.sql sync {map_result}", flush=True)
 
     map_radius = int(get_param(config, "dead_farm.map_radius"))
     inactive_days = int(get_param(config, "dead_farm.inactive_days"))

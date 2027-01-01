@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from travian.sim.competitors import analyze_oasis_cache, infer_competitors_from_map
+from travian.sim.discovery_pipeline import simulate_observation
 from travian.sim.game_port_adapter import SimGamePage
 from travian.sim.validation import OBSERVED_VILLAGE_SPEED
 from travian.sim.world import (
@@ -425,6 +426,12 @@ def run_ceasefire_and_cycles_simulation(
 
     return {
         "mode": mode,
+        "observation_simulation": simulate_observation(
+            world.reports,
+            start=world.now - cycles * cycle_seconds,
+            end=world.now,
+            tracker=orch.observation,
+        ),
         "with_competitors": with_competitors,
         "competitors_count": len(world.competitors),
         "raid_stats_loaded": len(raid_stats),

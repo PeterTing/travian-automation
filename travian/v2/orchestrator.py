@@ -412,7 +412,7 @@ class V2Orchestrator:
                     _apply_diff(vid, d)
             per_v_elapsed[vid] = max(0.0, self.clock() - vt0)
 
-        # 2. Step 6: Graduate dead farms that completed fixed 24h observation
+        # 2. Step 6: Graduate dead farms after 6h/6 non-full raids, or after 24h
         graduated = [e.xy for e in self.observation.pop_ready_targets(now_wall)]
 
         clearing_dispatched = 0

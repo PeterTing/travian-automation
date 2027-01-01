@@ -28,6 +28,9 @@ MAX_LIST_ROWS = 100    # Travian hard cap per farm list
 OASIS_CLUSTER_TARGET = 35  # Spatial proximity grouping target (<= 100 hard cap)
 
 OBSERVATION_HOURS = 24.0
+# Peter 2027-01-01 12:34: default early graduation after 6h and 6 non-full raids.
+OBSERVATION_EARLY_HOURS = 6.0
+OBSERVATION_EARLY_MIN_NONFULL = 6
 RECHECK_DAYS = 4.0
 
 HOLDING_LIST_MARKERS = (

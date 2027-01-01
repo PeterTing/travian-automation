@@ -1,7 +1,7 @@
 """Public map.sql snapshot fetcher, SQLite store, seeder, and 3-day dead-farm detector.
 
 Standalone module for travian-automation (referencing travian-tools's x_world SQL
-parsing rules). Only performs unauthenticated GET https://<world>/map.sql requests
+parsing rules). Only performs unauthenticated HEAD/GET https://<world>/map.sql requests
 with no cookies, no credentials, and no redirects.
 """
 
@@ -144,10 +144,10 @@ def decode_map_sql(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def fetch_map_sql(server_url: str, *, timeout: float = FETCH_TIMEOUT_SECONDS) -> tuple[str, str]:
+def fetch_map_sql_with_metadata(server_url: str, *, timeout: float = FETCH_TIMEOUT_SECONDS) -> tuple[str, str, dict[str, str]]:
     """Fetch public GET /map.sql without cookies, auth headers, or redirects.
 
-    Returns (sql_text, sha256_hex).
+    Returns (sql_text, sha256_hex, response metadata).
     """
     url = build_map_sql_url(server_url)
     req = urllib.request.Request(
@@ -166,6 +166,8 @@ def fetch_map_sql(server_url: str, *, timeout: float = FETCH_TIMEOUT_SECONDS) ->
     )
     try:
         with opener.open(req, timeout=timeout) as resp:
+            response_headers = getattr(resp, "headers", None) or {}
+            metadata = {str(k).lower(): str(v) for k, v in response_headers.items()}
             status = getattr(resp, "status", 200)
             if status != 200:
                 raise MapSqlFetchError(f"Unexpected HTTP {status} from {url}")
@@ -187,6 +189,11 @@ def fetch_map_sql(server_url: str, *, timeout: float = FETCH_TIMEOUT_SECONDS) ->
 
     text = decode_map_sql(raw)
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return text, digest, metadata
+
+
+def fetch_map_sql(server_url: str, *, timeout: float = FETCH_TIMEOUT_SECONDS) -> tuple[str, str]:
+    text, digest, _metadata = fetch_map_sql_with_metadata(server_url, timeout=timeout)
     return text, digest
 
 
