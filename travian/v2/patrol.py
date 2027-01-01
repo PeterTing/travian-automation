@@ -74,6 +74,7 @@ class V2Patrol:
         demolished_xys: list[str] | None = None,
         koala_held: dict[str, dict] | None = None,
         discovery_state_path: str | None = None,
+        koala_raid_reports: list[dict] | None = None,
         duplicate_scout_xys: list[str] | None = None,
         clearing_queue_len: int = 0,
         oldest_clearing_age_s: float = 0.0,
@@ -200,8 +201,70 @@ class V2Patrol:
                 PatrolFinding(
                     "koala_held_not_demolished",
                     "warn",
-                    f"KOALA {xy} wall={held.get('wall')} residence={held.get('residence')} palace={held.get('palace')} held: not demolished, not added to farm lists",
+                    f"KOALA {xy} wall={held.get('wall')} residence={held.get('residence')} palace={held.get('palace')} held: not demolished, not added to farm lists; reason={held.get('reason', '')}",
                 )
             )
+
+        # Any loss on a KOALA target is an error.
+        import json
+        from pathlib import Path
+
+        discovery_data: dict = {}
+        if discovery_state_path:
+            try:
+                sp2 = Path(discovery_state_path)
+                if sp2.exists():
+                    discovery_data = json.loads(sp2.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                discovery_data = {}
+        discovery_targets = discovery_data.get("targets") or {}
+
+        def koala_xy(xy: str) -> bool:
+            return bool(
+                is_koala(targets.get(xy))
+                or xy in held_all
+                or (discovery_targets.get(xy) or {}).get("koala")
+            )
+
+        losses_found: list[str] = []
+        for sl in slots:
+            if not sl.is_oasis and sl.icon in (2, 3) and koala_xy(sl.xy):
+                color = "yellow" if sl.icon == 2 else "red"
+                losses_found.append(f"KOALA {sl.xy} in village {sl.village_id}: {color} sword")
+
+        for ev in discovery_data.get("koala_losses") or []:
+            losses_found.append(
+                f"KOALA {ev.get('xy')} in village {ev.get('village_id')}: "
+                f"{ev.get('kind')} ({ev.get('id')}) losses={ev.get('losses') or {}}"
+            )
+
+        for rr in koala_raid_reports or []:
+            xy = str(rr.get("xy") or "")
+            if not koala_xy(xy):
+                continue
+            losses = rr.get("losses") or 0
+            lost = sum(int(n or 0) for n in losses.values()) if isinstance(losses, dict) else int(losses or 0)
+            sword = str(rr.get("sword") or "green").lower()
+            if lost > 0 or sword in ("red", "yellow"):
+                losses_found.append(f"KOALA {xy}: raid {rr.get('id')} sword={sword} losses={lost}")
+
+        for message in dict.fromkeys(losses_found):
+            rep.findings.append(PatrolFinding("koala_troop_loss", "error", message))
+
+        for sl in slots:
+            info2 = discovery_targets.get(sl.xy) or {}
+            k2 = info2.get("koala") or {}
+            if not k2 or not sl.active or sl.is_oasis or int(info2.get("village_id") or 0) != int(sl.village_id):
+                continue
+            minimum = k2.get("minimum") or {}
+            if info2.get("bucket") != "KOALA不死兵":
+                rep.findings.append(PatrolFinding(
+                    "koala_held_active", "error", f"Held KOALA target {sl.xy} is active"
+                ))
+            elif any(int((sl.troops or {}).get(u, 0) or 0) < int(n) for u, n in minimum.items()):
+                rep.findings.append(PatrolFinding(
+                    "koala_below_lossless_floor", "error",
+                    f"KOALA {sl.xy} troops {sl.troops} below lossless minimum {minimum}",
+                ))
 
         return rep

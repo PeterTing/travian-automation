@@ -144,6 +144,37 @@ class WriteGateway:
     _oasis_cutover_active: bool = field(default=False, init=False, repr=False)
     _oasis_cutover_sources: set[str] = field(default_factory=set, init=False, repr=False)
     preflight: Any = field(default=None, init=False, repr=False)
+    koala_plans: dict[str, dict[str, Any]] = field(default_factory=dict, init=False, repr=False)
+    _koala_admitting: str | None = field(default=None, init=False, repr=False)
+
+    def _check_koala_floor(
+        self,
+        role: Role,
+        action: WriteAction,
+        village: VillageState | None,
+        xy: str,
+        troops: dict[str, int],
+        *,
+        list_name: str,
+        activating: bool = False,
+    ) -> None:
+        if village is None:
+            return
+        key = f"{int(village.village_id)}:{xy}"
+        plan = self.koala_plans.get(key)
+        if not plan:
+            return
+        minimum = {u: int(n) for u, n in (plan.get("minimum") or {}).items() if int(n) > 0}
+        cleaned = clean_troops(troops)
+        why = ""
+        if minimum and any(cleaned.get(u, 0) < n for u, n in minimum.items()):
+            why = f"koala_lossless_floor:{cleaned}<{minimum}"
+        elif activating and not plan.get("admitted"):
+            if not minimum or self._koala_admitting != key:
+                why = "koala_held_cannot_activate"
+        if why:
+            self._record_refusal(role, action, why, list_name=list_name, xy=xy)
+            raise RuleViolationError(f"KOALA target {xy}: {why}")
 
     def enable_preflight(self, **kwargs):
         from travian.v2.preflight import StartAllPreflight
@@ -480,6 +511,10 @@ class WriteGateway:
             self._check_existing_attack_floor(
                 role, "set_slot_active", village, cur, list_name=list_name, xy=xy
             )
+            self._check_koala_floor(
+                role, "set_slot_active", village, xy, cur.get("troops") or {},
+                list_name=list_name, activating=True,
+            )
 
         with self._village_scope(village):
             self.page.set_slot_active(list_name, cur["slot_id"], active)
@@ -538,6 +573,9 @@ class WriteGateway:
                 )
         cleaned = self._validate_troops(
             role, "edit_slot_troops", village, troops, allow_sentinel_chief=allow_sentinel_chief
+        )
+        self._check_koala_floor(
+            role, "edit_slot_troops", village, xy, cleaned, list_name=list_name,
         )
         self.action_logger.log(
             phase="intent", role=role, action="edit_slot_troops", result="pending",
@@ -856,6 +894,10 @@ class WriteGateway:
             self._check_existing_attack_floor(
                 role, "atomic_move_slot", village, src, list_name=src_list, xy=xy
             )
+            self._check_koala_floor(
+                role, "atomic_move_slot", village, xy, src.get("troops") or {},
+                list_name=src_list, activating=True,
+            )
         self.action_logger.log(
             phase="intent", role=role, action="atomic_move_slot", result="pending",
             list_name=src_list, slot_id=src.get("slot_id") if src else None, xy=xy,
@@ -943,6 +985,10 @@ class WriteGateway:
         self._check_role(role, "add_slot", list_name)
         self._check_village_and_target(role, "add_slot", village, target)
         cleaned = self._validate_troops(role, "add_slot", village, troops)
+        if active:
+            self._check_koala_floor(
+                role, "add_slot", village, xy, cleaned, list_name=list_name, activating=True,
+            )
         if oasis_list_name(list_name) and not is_canonical_oasis(cleaned, village.village_id, village.name, village.tribe):
             self._record_refusal(role, "add_slot", f"oasis_troops_not_canonical:{cleaned}", list_name=list_name, xy=xy)
             raise RuleViolationError(f"Standing rule violation: new oasis row {list_name} {xy} must use the village canonical composition")

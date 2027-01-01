@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from travian.v2.demolisher import Demolisher
+from travian.v2.koala import KOALA_ADMITTED, KOALA_HELD
+from travian.v2.koala_pipeline import KoalaPipelineMixin
 from travian.v2.models import SlotRecord, TargetRecord, VillageState
 from travian.v2.observation import ObservationTracker
 from travian.v2.quarantine import QuarantineHandler
@@ -146,7 +148,7 @@ class PipelineReport:
         }
 
 
-class DiscoveryPipeline:
+class DiscoveryPipeline(KoalaPipelineMixin):
     """Coordinates discovery roles. Does not itself bypass WriteGateway."""
 
     def __init__(
@@ -350,6 +352,8 @@ class DiscoveryPipeline:
         report = PipelineReport()
         date, latest, vid_xy = self.latest_map()
         rows = self._rows_by_xy(slots)
+        self._koala_reserved: dict[int, dict[str, int]] = {}
+        self._koala_now = now
 
         self._safe(report, "conquered", lambda: self._remove_conquered(villages, slots, latest, report))
         if date and self.state.get("discovered_snapshot") != date:
@@ -369,12 +373,16 @@ class DiscoveryPipeline:
         slots = self._refresh_slots(slots)
         self._safe(report, "reports", lambda: self._apply_scout_reports(villages, slots, latest, targets, scout_reports, now, report))
         slots = self._refresh_slots(slots)
+        _raids_for_koala = list(raid_reports or [])
+        self._safe(report, "koala", lambda: self._koala_stage(villages, slots, latest, targets, oasis_meta, _raids_for_koala, now, report))
+        slots = self._refresh_slots(slots)
         self._safe(report, "demolish", lambda: self._demolish(villages, slots, latest, targets, demolish_reports, now, report))
         slots = self._refresh_slots(slots)
         self._safe(report, "observation", lambda: self._observe(villages, slots, raid_reports, now, report))
         slots = self._refresh_slots(slots)
         self._safe(report, "quarantine", lambda: self._quarantine(villages, slots, latest, targets, oasis_meta, now, report))
         report.koala_held = dict(self.state.get("koala_held") or {})
+        self.sync_koala_gateway()
         self.save()
         return report
 
@@ -533,7 +541,7 @@ class DiscoveryPipeline:
             report.requeued.append(xy)
         self.scouter.save()
 
-    def _scout_source(self, raider: VillageState, tgt: TargetRecord, villages: dict[int, VillageState]):
+    def _scout_source(self, raider: VillageState, tgt: TargetRecord, villages: dict[int, VillageState], min_scouts: int = 2):
         """Follow the v1 scout-village rule (select_scout_village_for_raider).
 
         Production config pairs every raiding village with 12 (12-S-2C, 19599) and sets
@@ -566,7 +574,7 @@ class DiscoveryPipeline:
         if source is None:
             return None
         unit = unit or scout_unit_for_tribe(source.tribe) or ""
-        if int(source.home_troops.get(unit, 0) or 0) < 2:
+        if int(source.home_troops.get(unit, 0) or 0) < min_scouts:
             return None
         return source
 
@@ -630,6 +638,10 @@ class DiscoveryPipeline:
                     "mode": mode,
                     "scout_died": stype == "failed" or int(r["scout_lost"] or 0) > 0,
                     "has_defenders": bool(r["has_defenders"]),
+                    "defenders": json.loads(r["defenders_json"] or "{}"),
+                    "command_center": int(r["command_center_level"] or 0),
+                    "both": stype == "both",
+                    "resource_total": int(r["total_resources"] or 0) if stype in ("resources", "both") else None,
                     "wall": int(r["wall_level"] or 0),
                     "residence": int(r["residence_level"] or 0),
                     "palace": int(r["palace_level"] or 0),
@@ -698,7 +710,7 @@ class DiscoveryPipeline:
         xy_vid = {xy: vid for vid, xy in vid_xy.items()}
         tracked = {
             int(xy_vid[xy]) for xy, info in known.items()
-            if xy in xy_vid and info.get("bucket") in (PENDING_LIST, DEMOLISH_LIST)
+            if xy in xy_vid and info.get("bucket") in (PENDING_LIST, DEMOLISH_LIST, KOALA_HELD, KOALA_ADMITTED)
         }
         coords = {}
         for xy, info in latest.items():
@@ -706,8 +718,12 @@ class DiscoveryPipeline:
             coords[(x, y)] = int(info["village_id"])
         res = read_scout_reports(page, store, server, tracked_vids=tracked, coords_to_vid=coords, now=now)
         report.errors.extend(res.get("errors") or [])
+        candidates = (
+            store.list_catapult_missions(server, status="in_flight", limit=200)
+            + store.list_catapult_missions(server, status="awaiting_rescout", limit=200)
+        )
         missions = [
-            m for m in store.list_catapult_missions(server, status="in_flight", limit=200)
+            m for m in candidates
             if str(m.get("note") or "").startswith("v2")
             and (m.get("eta_at") is None or now >= float(m["eta_at"]))
         ]
@@ -775,16 +791,34 @@ class DiscoveryPipeline:
                 continue
             xy = str(rep.get("xy") or "")
             info = known.get(xy)
+            if info is not None and info.get("koala") and info.get("bucket") in (KOALA_HELD, KOALA_ADMITTED):
+                if float(rep.get("at") or 0.0) < float(info.get("discovered_at") or 0.0) - 1.0:
+                    seen.add(rid)
+                    continue
+                seen.add(rid)
+                self._koala_scout_report(rep, info, villages, slots, latest, targets, now, report)
+                continue
             if info is None or info.get("bucket") not in (PENDING_LIST, DEMOLISH_LIST):
                 continue
             if float(rep.get("at") or 0.0) < float(info.get("discovered_at") or 0.0) - 1.0:
                 seen.add(rid)
                 continue
             seen.add(rid)
+            if rep.get("scout_died"):
+                scout_target = self._target_record(xy, latest.get(xy), targets)
+                if is_koala(scout_target):
+                    self._record_koala_loss(xy, info, f"scout:{rid}", float(rep.get("at") or now), "scout", {})
             if info.get("bucket") == DEMOLISH_LIST:
-                if rep.get("mode") == "defense" and not rep.get("scout_died"):
-                    info["defense"] = dict(rep)
-                    info["post_demolish_scout"] = True
+                timeout = info.get("demolish_timeout")
+                if timeout and rep.get("mode") == "defense":
+                    sent = timeout.get("scout_sent_at")
+                    if sent is not None and float(rep.get("at") or 0.0) >= float(sent):
+                        if rep.get("scout_died"):
+                            timeout["scout_sent_at"] = None
+                            timeout["retry_at"] = now + 3600.0
+                        else:
+                            info["defense"] = dict(rep)
+                            info["post_demolish_scout"] = True
                 continue
             if rep.get("scout_died"):
                 self._route_failed(xy, info, villages, slots, latest, targets, now, report)
@@ -831,6 +865,14 @@ class DiscoveryPipeline:
         capital = bool(latest.get(xy, {}).get("is_capital"))
         max_res = r.get("max_res")
         cranny = int(tgt.cranny or 0)
+        koala_structures = wall > 0 or residence > 0 or palace > 0 or int(d.get("command_center") or 0) > 0
+        if is_koala(tgt) and koala_structures:
+            resources = r.get("max_res")
+            if resources is None:
+                resources = r.get("resource_total")
+            self._koala_set_defense(xy, info, d, village, latest, resources=resources)
+            self._koala_evaluate(xy, info, villages, slots, latest, targets, now, report)
+            return
         if has_def:
             bucket = self.scouter.apply_report(
                 report=ScoutReport(xy=xy, mode="defense", has_defenders=True, wall=wall, residence=residence, palace=palace),
@@ -915,7 +957,115 @@ class DiscoveryPipeline:
         report.admitted_observation.append(xy)
         report.routed[xy] = OBSERVATION_LIST
 
+    def _koala_stage(self, villages, slots, latest, targets, oasis_meta, raids, now, report):
+        self._koala_adopt_existing(villages, slots, latest, targets, oasis_meta, now)
+        self._koala_cycle(villages, slots, latest, targets, raids, now, report)
+
     # ---------------------------------------------------------------- demolition
+    def _set_mission_status(self, mission_id: int, status: str, now: float, result_level: int | None = None) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute(
+                "UPDATE catapult_missions SET status=?, result_level=COALESCE(?, result_level), updated_at=? WHERE id=?",
+                (status, result_level, now, int(mission_id)),
+            )
+            conn.commit()
+
+    def _route_demolish_defenders(self, xy, info, village, row, tgt, now) -> None:
+        d = info.get("defense") or {}
+        self.scouter.apply_report(
+            report=ScoutReport(
+                xy=xy, mode="defense", has_defenders=True,
+                wall=int(d.get("wall") or 0), residence=int(d.get("residence") or 0),
+                palace=int(d.get("palace") or 0),
+            ),
+            target=tgt, village=village, src_list=row.list_name, now=now,
+        )
+        rec = self.scouter.records.get(xy)
+        if rec is not None:
+            info["bucket"] = rec.bucket
+            info.pop("demolish_scout_defenders", None)
+
+    def _demolish_timeout(self, xy, info, village, villages, tgt, missions, now, report) -> bool:
+        '''After ETA + 1 hour without a matching report, confirm with a new defense scout.
+
+        Returns True while confirmation is still outstanding.
+        '''
+        timeout = info.get("demolish_timeout")
+        outstanding = [m for m in missions if str(m.get("status") or "") in ("in_flight", "awaiting_rescout")]
+        mission = outstanding[-1] if outstanding else None
+
+        if timeout is None:
+            eta = None
+            if mission is not None:
+                eta = mission.get("eta_at")
+            elif not missions and info.get("demolish_sent_at") is not None and not info.get("demolish_result_seen"):
+                eta = info.get("demolish_eta_at") or float(info["demolish_sent_at"])
+            if eta is None or now <= float(eta) + 3600.0:
+                return False
+            timeout = {
+                "mission_id": int(mission["id"]) if mission is not None else None,
+                "eta_at": float(eta),
+                "started_at": now,
+                "scout_sent_at": None,
+                "retry_at": now,
+            }
+            info["demolish_timeout"] = timeout
+            info["post_demolish_scout"] = False
+            if mission is not None:
+                self._set_mission_status(int(mission["id"]), "awaiting_rescout", now)
+
+        mid = timeout.get("mission_id")
+        current = next((m for m in missions if mid is not None and int(m["id"]) == int(mid)), None)
+        if current is not None and str(current.get("status")) in ("completed", "failed_defenders"):
+            # A late demolition report resolved the mission before the scout returned.
+            info.pop("demolish_timeout", None)
+            info.pop("post_demolish_scout", None)
+            return False
+
+        if info.get("post_demolish_scout") and timeout.get("scout_sent_at") is not None:
+            d = info.get("defense") or {}
+            wall = int(d.get("wall") or 0)
+            residence = int(d.get("residence") or 0)
+            palace = int(d.get("palace") or 0)
+            if info.get("capital"):
+                palace_relevant = 0
+            else:
+                palace_relevant = palace
+            if mid is not None and current is not None:
+                levels = {"wall": wall, "residence": residence, "palace": palace}
+                b = str(current.get("building_type") or "")
+                has_def = bool(d.get("has_defenders"))
+                self._set_mission_status(
+                    int(mid), "failed_defenders" if has_def else "completed", now,
+                    result_level=levels.get(b),
+                )
+                applied = info.setdefault("applied_missions", [])
+                if int(mid) not in applied:
+                    applied.append(int(mid))
+            info["wall"] = wall
+            info["residence"] = residence
+            info["palace"] = palace_relevant
+            info["demolish_result_seen"] = True
+            info["demolish_failed_defenders"] = bool(d.get("has_defenders"))
+            if d.get("has_defenders"):
+                info["demolish_scout_defenders"] = True
+            info.pop("demolish_timeout", None)
+            info.pop("post_demolish_scout", None)
+            rec = self.scouter.records.get(xy)
+            if rec is not None:
+                rec.in_flight_def_until = None
+            return False
+
+        sent = timeout.get("scout_sent_at")
+        if sent is not None and now > float(sent) + 24 * 3600.0:
+            timeout["scout_sent_at"] = None
+            sent = None
+        if sent is None and now >= float(timeout.get("retry_at") or 0):
+            if self._send_defense_confirmation(xy, village, villages, tgt, now, report):
+                timeout["scout_sent_at"] = now
+        report.routed[xy] = "demolish_timeout_rescout"
+        return True
+
     def _demolish(self, villages, slots, latest, targets, reports, now, report: PipelineReport) -> None:
         """Demolition confirmation uses v2's own persisted mission records and their reports.
 
@@ -964,10 +1114,19 @@ class DiscoveryPipeline:
                         building_type=sr["building"], result_level=int(sr["level"]), status="completed", now=now,
                     )
                 missions = self._mission_results(xy, info)
+            timeout_wait = self._demolish_timeout(xy, info, village, villages, tgt, missions, now, report)
+            missions = self._mission_results(xy, info)
+            if timeout_wait:
+                continue
+            if info.get("demolish_scout_defenders"):
+                report.routed[xy] = "demolish_confirmation_found_defenders"
+                self._safe(report, f"demolish defenders {xy}", lambda: self._route_demolish_defenders(
+                    xy, info, village, row, tgt, now))
+                continue
             pending = False
             for m in missions:
                 st = str(m.get("status") or "")
-                if st == "in_flight":
+                if st in ("in_flight", "awaiting_rescout"):
                     pending = True
                     continue
                 if int(m.get("id") or 0) in set(info.get("applied_missions") or []):
@@ -1071,6 +1230,21 @@ class DiscoveryPipeline:
             info_map = latest.get(s.xy) or {}
             tgt = self._target_record(s.xy, info_map or None, targets)
             is_oasis = bool(s.is_oasis) or s.xy in oasis_meta
+            koala_info = known.get(s.xy) or {}
+            if not is_oasis and koala_info.get("koala"):
+                self._koala_now = now
+                if int(koala_info.get("village_id") or 0) == int(s.village_id):
+                    self._record_koala_loss(
+                        s.xy, koala_info, f"quarantine:{s.xy}:{now}", now,
+                        "red" if s.list_name == RED_LIST else "yellow", {},
+                    )
+                    self._koala_start_loss(s.xy, koala_info, now)
+                    self._koala_park(
+                        s.xy, koala_info, village, tgt, slots, report,
+                        "koala_loss_waiting_for_defense_scout",
+                    )
+                    report.quarantine[s.xy] = "koala_loss_waiting_for_defense_scout"
+                continue
             row = PlannedRow(
                 village_id=s.village_id, xy=s.xy, x=s.x, y=s.y, dx=0, dy=0, distance=s.distance,
                 is_oasis=is_oasis, oasis_kind=None, is_natars=bool(tgt.is_natars), player_id=tgt.player_id,

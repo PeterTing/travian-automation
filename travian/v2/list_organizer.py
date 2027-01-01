@@ -158,6 +158,7 @@ class ListOrganizer:
         self.max_list_rows = min(max_list_rows, MAX_LIST_ROWS)
         # Dead farms still inside 觀察效率羊單 (not yet graduated). Set by the discovery pipeline.
         self.observation_pins: set[str] = set()
+        self.koala_plans: dict[str, dict] = {}
 
     def organize(
         self,
@@ -267,6 +268,9 @@ class ListOrganizer:
                 continue
             if is_holding_list_name(sl.list_name) and not is_oasis:
                 continue
+            kp = getattr(self, "koala_plans", {}).get(f"{vid}:{sl.xy}")
+            if kp and not is_oasis and not kp.get("admitted"):
+                continue
 
             raw_troops = {u: int(n) for u, n in sl.troops.items() if int(n or 0) > 0}
             if is_oasis:
@@ -294,6 +298,8 @@ class ListOrganizer:
                 )
             else:
                 exp_res = estimate_dead_farm_cycle_loot(sl, tgt, rstat, tribe=vstate.tribe)
+                if kp and kp.get("admitted") and (rstat is None or rstat.n < 1):
+                    exp_res = float(kp.get("loot") or exp_res)
                 oasis_kind = None
 
             eff_res, eff = compute_row_efficiency(
@@ -338,7 +344,8 @@ class ListOrganizer:
             # Dead-farm red (3) / yellow (2) sword rows -> deactivated quarantine.
             # Oasis red/yellow is NOT quarantine: Peter requires the row back on its oasis
             # list, a clearing wave, then activation as soon as that clearing has landed.
-            if sl.icon in (2, 3) and not is_oasis:
+            acknowledged = bool(kp and kp.get("admitted") and int(kp.get("ack_icon") or 0) == int(sl.icon or 0))
+            if sl.icon in (2, 3) and not is_oasis and not acknowledged:
                 quarantine[vid].append(row)
                 if not is_oasis and not row.is_natars and row.player_id is not None:
                     revived_players.add(row.player_id)
@@ -395,6 +402,12 @@ class ListOrganizer:
             # baseline: keep orig_troops with attack<84.5 floor
             for r in rows:
                 r.troops = planned_oasis_troops(r.orig_troops, village.village_id, village.name) if r.is_oasis else enforce_attack_floor(tribe, r.orig_troops)
+
+        # Fortified KOALA rows start at their lossless floor and never lose previously added troops.
+        for r in rows:
+            kp = self._koala_plan(village.village_id, r)
+            if kp:
+                r.troops = self._koala_preserved_troops(r, kp)
 
         # Recompute rt_hours, waves, efficiency, and band
         for r in rows:
@@ -521,6 +534,25 @@ class ListOrganizer:
 
             # 2) Candidate dead-farm rows (open at floor OR upsize along concave loot curve)
             for r in dead_rows:
+                kp = self._koala_plan(village.village_id, r)
+                if kp and r.xy not in opened_dead:
+                    initial = self._koala_preserved_troops(r, kp)
+                    rt_k = _village_round_trip(village, r.distance, initial)
+                    waves_k = waves_in_flight(rt_k, self.send_interval_seconds)
+                    need_k = {u: n * waves_k for u, n in initial.items() if n > 0}
+                    if not need_k or any(rem_steady.get(u, 0) < n for u, n in need_k.items()):
+                        continue
+                    cap_k = sum(n * unit_stat(tribe, u)[1] for u, n in initial.items())
+                    gain_k = min(float(cap_k), r.expected_cycle_res)
+                    mg = gain_k / max(1e-6, sum(initial.values()) * rt_k)
+                    if mg > best_mg:
+                        best_mg = mg
+                        best_kind = "dead_koala"
+                        best_row = r
+                        best_unit = ""
+                        best_step = 0
+                        best_need = need_k
+                    continue
                 if self.mode == "baseline":
                     if r.xy in opened_dead:
                         continue
@@ -576,9 +608,14 @@ class ListOrganizer:
                         continue
                     cur_n = r.troops[u]
                     cur_cap = cur_n * carry_u
+                    if kp:
+                        cur_cap = sum(n * unit_stat(tribe, k)[1] for k, n in r.troops.items())
                     if cur_cap >= r.expected_cycle_res:
                         continue
                     max_add = rem_steady.get(u, 0) // max(1, r.waves)
+                    if kp:
+                        home_k = int(village.home_troops.get(u, 0) or 0)
+                        max_add = min(max_add, max(0, home_k - cur_n))
                     if max_add <= 0:
                         continue
                     rem_res = r.expected_cycle_res - cur_cap
@@ -610,6 +647,13 @@ class ListOrganizer:
             elif best_kind == "dead_baseline":
                 best_row.active = True
                 opened_dead.add(best_row.xy)
+            elif best_kind == "dead_koala":
+                best_row.active = True
+                best_row.troops = self._koala_preserved_troops(
+                    best_row, self._koala_plan(village.village_id, best_row) or {}
+                )
+                opened_dead.add(best_row.xy)
+                self._refresh_row_metrics(tribe, best_row, village)
             elif best_kind == "dead_open":
                 best_row.active = True
                 best_row.troops = {best_unit: best_step}
@@ -637,10 +681,16 @@ class ListOrganizer:
                     continue
                 target_cap = max(240.0, r.expected_cycle_res * 2.0)
                 cur_cap = r.troops[u] * carry_u
+                kp = self._koala_plan(village.village_id, r)
+                if kp:
+                    cur_cap = sum(n * unit_stat(tribe, k)[1] for k, n in r.troops.items())
                 if cur_cap >= target_cap:
                     continue
                 add_need = int(math.ceil((target_cap - cur_cap) / carry_u))
                 max_add = surplus_rem.get(u, 0) // max(1, r.waves)
+                if kp:
+                    home_k = int(village.home_troops.get(u, 0) or 0)
+                    max_add = min(max_add, max(0, home_k - r.troops[u]))
                 step = min(add_need, max_add)
                 if step > 0:
                     r.troops[u] += step
@@ -715,6 +765,20 @@ class ListOrganizer:
             if fixed != r.troops:
                 r.troops = fixed
                 self._refresh_row_metrics(tribe, r, village)
+
+        for r in rows:
+            kp = self._koala_plan(village.village_id, r)
+            if kp:
+                minimum = {u: int(n) for u, n in (kp.get("minimum") or {}).items() if int(n) > 0}
+                preserved = self._koala_preserved_troops(r, kp)
+                for u, n in minimum.items():
+                    preserved[u] = max(int(preserved.get(u, 0)), n)
+                for u, n in r.troops.items():
+                    preserved[u] = max(int(preserved.get(u, 0)), int(n))
+                if preserved != r.troops:
+                    r.troops = preserved
+                    self._refresh_row_metrics(tribe, r, village)
+
 
         # Build oasis PlannedLists: Brick/Iron first, then Other; never mix open & closed in one list!
         planned_oasis_lists: list[PlannedList] = []
@@ -1014,6 +1078,20 @@ class ListOrganizer:
             else:
                 wave.reason = "clearing_troops_exceed_total"
         return waves
+
+    def _koala_plan(self, vid: int, r: PlannedRow) -> dict | None:
+        if r.is_oasis:
+            return None
+        kp = getattr(self, "koala_plans", {}).get(f"{vid}:{r.xy}")
+        return kp if kp and kp.get("admitted") and kp.get("minimum") else None
+
+    @staticmethod
+    def _koala_preserved_troops(r: PlannedRow, kp: dict) -> dict[str, int]:
+        minimum = {u: int(n) for u, n in (kp.get("minimum") or {}).items() if int(n) > 0}
+        original = {u: int(n) for u, n in (r.orig_troops or {}).items() if int(n) > 0}
+        if set(original) == set(minimum):
+            return {u: max(n, original.get(u, 0)) for u, n in minimum.items()}
+        return minimum
 
     def _refresh_row_metrics(self, tribe: int, r: PlannedRow, village: VillageState | None = None) -> None:
         if village is not None:

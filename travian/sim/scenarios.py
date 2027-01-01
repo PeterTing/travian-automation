@@ -98,6 +98,7 @@ def _sim_reports(world: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]
                 "mode": "resources" if kind == "scout_res" else "defense",
                 "scout_died": not bool(rep.get("ok", True)),
                 "has_defenders": bool(rep.get("has_defenders")),
+                "defenders": dict(rep.get("defenders") or {}),
                 "wall": int(rep.get("wall_level") or 0),
                 "residence": int(rep.get("residence_level") or 0),
                 "palace": 0,
@@ -111,6 +112,8 @@ def _sim_reports(world: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]
                 "haul": float(rep.get("haul") or 0.0),
                 "carry": float(rep.get("carry") or 0.0),
                 "troops": 2,
+                "losses": dict(rep.get("losses") or {}),
+                "source_vid": int(rep.get("source_vid") or 0),
                 "sword": str(rep.get("sword") or "green"),
                 "at": float(rep.get("at") or 0.0),
             })
@@ -379,6 +382,7 @@ def run_ceasefire_and_cycles_simulation(
             )
             discovery_runs.append(dsum.as_dict())
             orch.organizer.observation_pins = discovery.observation_pins()
+            discovery.bind_koala_organizer(orch.organizer)
             slots = page.fetch_live_farm_lists(refresh=True)
 
         # 1. Run V2Orchestrator cycle (reorganize, clearing queue, quarantine)

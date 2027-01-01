@@ -108,7 +108,7 @@ class DemolitionRecordTest(unittest.TestCase):
             before = len(world.movements)
             pipe.run(
                 villages=villages, slots=page.fetch_live_farm_lists(), targets={}, oasis_meta={},
-                now=world.now + 7 * 3600, scout_reports=[], raid_reports=[], demolish_reports=[],
+                now=float(m["eta_at"]) + 1800, scout_reports=[], raid_reports=[], demolish_reports=[],
             )
             self.assertEqual(len(world.movements), before)
             self.assertEqual(pipe.state["targets"]["5|5"]["bucket"], DEMOLISH_LIST)

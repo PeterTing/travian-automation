@@ -560,6 +560,7 @@ class TravianSimWorld:
                 self.reports.append({
                     "at": self.now, "kind": mv.kind, "source_vid": mv.source_vid,
                     "xy": mv.target_xy, "ok": sc.ok, "has_defenders": sc.has_defenders,
+                    "defenders": dict(sc.defenders) if mv.kind == "scout_def" else {},
                     "wall_level": sc.wall_level, "residence_level": sc.residence_level,
                     "resources": sc.resources,
                 })

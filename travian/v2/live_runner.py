@@ -151,19 +151,37 @@ def v2_sender_loop(
 
 
 
-def _koala_patrol_findings(data_dir) -> list[str]:
-    """List KOALA targets held because they still have a wall or residence."""
-    try:
-        from pathlib import Path
-        from travian.v2.patrol import V2Patrol
+def _koala_patrol_report(data_dir, slots=None, villages=None, targets=None):
+    from pathlib import Path
+    from travian.v2.patrol import V2Patrol
 
-        rep = V2Patrol().check(
-            send_history=[], slots=[], villages={}, targets={},
+    try:
+        return V2Patrol().check(
+            send_history=[], slots=list(slots or []), villages=dict(villages or {}),
+            targets=dict(targets or {}),
             discovery_state_path=str(Path(data_dir) / "v2_discovery.json"),
         )
-        return [f.message for f in rep.findings if f.code == "koala_held_not_demolished"]
     except Exception:
+        return None
+
+
+def _koala_patrol_findings(data_dir) -> list[str]:
+    """List KOALA targets held because they still have a wall or residence."""
+    rep = _koala_patrol_report(data_dir)
+    if rep is None:
         return []
+    return [f.message for f in rep.findings if f.code == "koala_held_not_demolished"]
+
+
+def _koala_loss_findings(data_dir, slots, villages, targets) -> list[str]:
+    rep = _koala_patrol_report(data_dir, slots=slots, villages=villages, targets=targets)
+    if rep is None:
+        return ["KOALA patrol failed"]
+    return [
+        f.message for f in rep.errors
+        if f.code in ("koala_troop_loss", "koala_held_active", "koala_below_lossless_floor")
+    ]
+
 
 def run_v2_orchestrator_cycle(
     page: Any,
@@ -249,6 +267,7 @@ def run_v2_orchestrator_cycle(
                 villages=villages, slots=slots, targets=targets, oasis_meta=oasis_meta, now=time.time(),
             ).as_dict()
             orch.organizer.observation_pins = pipeline.observation_pins()
+            pipeline.bind_koala_organizer(orch.organizer)
             slots = port.fetch_live_farm_lists(refresh=True)
             targets, oasis_meta, raid_stats = _load_v1_intel_ro(data_dir)
             notify(f"[v2-orch] discovery {discovery_summary}")
@@ -370,6 +389,7 @@ def run_v2_orchestrator_cycle(
         "discovery": discovery_summary,
         "koala_held": sorted((discovery_summary.get("koala_held") or {}).keys()),
         "patrol_koala_held": _koala_patrol_findings(data_dir),
+        "patrol_koala_errors": _koala_loss_findings(data_dir, slots, villages, targets),
     }
     notify(f"[v2-orch] cycle={summary}")
     return summary
