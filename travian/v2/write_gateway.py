@@ -66,7 +66,10 @@ ROLE_ALLOWED_ACTIONS: dict[Role, frozenset[WriteAction]] = {
     }),
     "Sender": frozenset({"press_start_all"}),
     "QuarantineHandler": frozenset({"set_slot_active", "atomic_move_slot", "delete_slot", "create_list"}),
-    "DiscoveryScouter": frozenset({"edit_slot_troops", "set_slot_active", "atomic_move_slot", "add_slot", "send_scout"}),
+    "DiscoveryScouter": frozenset({
+        "edit_slot_troops", "set_slot_active", "atomic_move_slot", "add_slot", "send_scout",
+        "create_list", "delete_slot",
+    }),
     "Demolisher": frozenset({"atomic_move_slot", "send_demolish"}),
 }
 
@@ -124,7 +127,7 @@ def _role_owns_list(role: Role, list_name: str, action: WriteAction) -> bool:
     if role == "DiscoveryScouter":
         if action == "atomic_move_slot":
             return True
-        return any(k in ln for k in ("待偵測", "待偵查", "偵查失敗", "城內有兵力"))
+        return any(k in ln for k in ("待偵測", "待偵查", "偵查失敗", "城內有兵力", "待拆除", "死羊復活"))
     if role == "Demolisher":
         return action in ("send_demolish", "atomic_move_slot")
     return False

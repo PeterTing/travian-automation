@@ -209,6 +209,35 @@ def run_v2_orchestrator_cycle(
     targets, oasis_meta, raid_stats = _load_v1_intel_ro(data_dir)
     load_v1_budget_data_ro(v1_data_dir=str(data_dir), villages=villages, slots=slots)
 
+    # Dead-farm discovery -> scouting -> demolition -> observation, on the production path.
+    discovery_summary: dict[str, Any] = {}
+    if map_db.exists() and not orch.shadow_mode:
+        try:
+            from travian.v2.discovery_pipeline import DiscoveryPipeline
+
+            pipeline = state.get("discovery")
+            if pipeline is None:
+                pipeline = DiscoveryPipeline(
+                    gateway=gw, observation=orch.observation, data_dir=data_dir,
+                    server=str(os.environ.get("TRAVIAN_SERVER") or ""),
+                )
+                state["discovery"] = pipeline
+            else:
+                pipeline.gateway = gw
+                pipeline.scouter.gateway = gw
+                pipeline.demolisher.gateway = gw
+                pipeline.quarantine.gateway = gw
+                pipeline.observation = orch.observation
+            discovery_summary = pipeline.run(
+                villages=villages, slots=slots, targets=targets, oasis_meta=oasis_meta, now=time.time(),
+            ).as_dict()
+            orch.organizer.observation_pins = pipeline.observation_pins()
+            slots = port.fetch_live_farm_lists(refresh=True)
+            targets, oasis_meta, raid_stats = _load_v1_intel_ro(data_dir)
+            notify(f"[v2-orch] discovery {discovery_summary}")
+        except Exception as exc:
+            notify(f"[v2-orch] discovery failed: {type(exc).__name__}: {exc}")
+
     # 1. Post-ceasefire recovery (when TRAVIAN_V2_CEASEFIRE_RECOVERY=1, before first Start all)
     if is_ceasefire_recovery_enabled() and not state.get("ceasefire_recovery_done"):
         max_rec_clear = int(os.environ.get("TRAVIAN_V2_CEASEFIRE_MAX_CLEARING") or 40)
@@ -321,6 +350,7 @@ def run_v2_orchestrator_cycle(
         "holding_cleaned": holding_cleaned,
         "refusals": sum(1 for r in gw.action_logger.records if r.result == "refused"),
         "cutover": cutover_report.get("status") if cutover_report else None,
+        "discovery": discovery_summary,
     }
     notify(f"[v2-orch] cycle={summary}")
     return summary

@@ -156,6 +156,8 @@ class ListOrganizer:
         self.bands = bands
         self.oasis_cluster_target = min(oasis_cluster_target, max_list_rows)
         self.max_list_rows = min(max_list_rows, MAX_LIST_ROWS)
+        # Dead farms still inside 觀察效率羊單 (not yet graduated). Set by the discovery pipeline.
+        self.observation_pins: set[str] = set()
 
     def organize(
         self,
@@ -362,6 +364,13 @@ class ListOrganizer:
         capacity_by_type: dict | None = None,
     ) -> VillagePlan:
         tribe = village.tribe
+        observation_rows = [
+            r for r in rows
+            if not r.is_oasis and r.xy in self.observation_pins and "觀察效率" in (r.source_list_name or "")
+        ]
+        if observation_rows:
+            pinned = {id(r) for r in observation_rows}
+            rows = [r for r in rows if id(r) not in pinned]
         total = {u: int(n) for u, n in village.total_troops.items() if int(n or 0) > 0}
         raid_units = {u: n for u, n in total.items() if unit_stat(tribe, u)[1] > 0}
         ranked_units = rank_village_raid_units(village)
@@ -739,6 +748,27 @@ class ListOrganizer:
                         close_reason="needs_clearing" if any(x.needs_clearing for x in cl) else "troop_shortage",
                     )
                 )
+
+        # Observation rows stay together in 觀察效率羊單 until graduation. The whole list is
+        # open or closed together, and it never mixes with oasis rows.
+        if observation_rows:
+            affordable = True
+            need_total: dict[str, int] = {}
+            for r in observation_rows:
+                for u, n in _row_needs(r)[0].items():
+                    need_total[u] = need_total.get(u, 0) + int(n)
+            affordable = all(need_total.get(u, 0) <= rem_steady.get(u, 0) for u in need_total)
+            for r in observation_rows:
+                r.active = affordable
+            planned_dead_lists.append(
+                PlannedList(
+                    name="觀察效率羊單",
+                    kind="observation",
+                    active=affordable,
+                    rows=observation_rows,
+                    close_reason="" if affordable else "troop_shortage",
+                )
+            )
 
         # IMPORTANT: Oases BEFORE dead farms in display/Start-all order!
         all_lists = planned_oasis_lists + planned_dead_lists

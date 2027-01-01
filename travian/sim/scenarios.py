@@ -37,6 +37,94 @@ from travian.v2.sender import Sender
 from travian.v2.write_gateway import WriteGateway
 
 
+
+SIM_MAP_SERVER = "https://rog.x1.asia.travian.com"
+
+
+def _seed_sim_map(db_path: Path, world: Any, *, day_index: int) -> None:
+    """Write the simulated map into a real DeadFarmStore schema.
+
+    Three identical earlier daily snapshots establish inactivity; each simulated day
+    appends the current owners so conquests show up in the production map diff.
+    """
+    import sqlite3
+    from datetime import date, timedelta
+
+    from travian.modules.dead_farm_map import DeadFarmStore
+
+    DeadFarmStore(db_path)
+    base = date(2026, 12, 28)
+    dates = [base + timedelta(days=i) for i in range(3)] if day_index <= 0 else [base + timedelta(days=3 + day_index)]
+    if day_index <= 0:
+        dates = [base - timedelta(days=2), base - timedelta(days=1), base]
+    conn = sqlite3.connect(db_path)
+    try:
+        for d in dates:
+            ds = d.isoformat()
+            rows = []
+            for df in world.dead_farms.values():
+                rows.append((
+                    SIM_MAP_SERVER, ds, int(df.village_id), 0, int(df.x), int(df.y), int(df.tribe),
+                    str(df.name), int(df.player_id), str(df.player_name), int(df.alliance_id or 0) or None,
+                    str(df.alliance_name or ""), int(df.population), 0,
+                ))
+            conn.execute(
+                "INSERT OR IGNORE INTO map_snapshots(server, snapshot_date, sha256, village_count, fetched_at) VALUES (?,?,?,?,?)",
+                (SIM_MAP_SERVER, ds, f"sim-{ds}-{len(rows)}-{sum(r[8] for r in rows)}", len(rows), world.now),
+            )
+            conn.executemany(
+                """INSERT OR REPLACE INTO village_snapshots(server, snapshot_date, village_id, field_id, x, y,
+                   tribe_id, village_name, player_id, player_name, alliance_id, alliance_name, population, is_capital)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                rows,
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _sim_reports(world: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    scouts: list[dict[str, Any]] = []
+    raids: list[dict[str, Any]] = []
+    demol: list[dict[str, Any]] = []
+    for i, rep in enumerate(world.reports):
+        kind = str(rep.get("kind") or "")
+        xy = str(rep.get("xy") or "")
+        if kind in ("scout_res", "scout_def"):
+            resources = rep.get("resources") or {}
+            scouts.append({
+                "id": f"sim-scout-{i}",
+                "xy": xy,
+                "mode": "resources" if kind == "scout_res" else "defense",
+                "scout_died": not bool(rep.get("ok", True)),
+                "has_defenders": bool(rep.get("has_defenders")),
+                "wall": int(rep.get("wall_level") or 0),
+                "residence": int(rep.get("residence_level") or 0),
+                "palace": 0,
+                "max_res": int(sum(float(v or 0) for v in resources.values())) if isinstance(resources, dict) else None,
+                "at": float(rep.get("at") or 0.0),
+            })
+        elif kind == "raid" and not rep.get("is_oasis"):
+            raids.append({
+                "id": f"sim-raid-{i}",
+                "xy": xy,
+                "haul": float(rep.get("haul") or 0.0),
+                "carry": float(rep.get("carry") or 0.0),
+                "troops": 2,
+                "sword": str(rep.get("sword") or "green"),
+                "at": float(rep.get("at") or 0.0),
+            })
+        elif kind == "demolish":
+            for b, key in (("wall", "wall_after"), ("residence", "residence_after")):
+                demol.append({
+                    "id": f"sim-demolish-{i}-{b}",
+                    "xy": xy,
+                    "building": b,
+                    "result_level": int(rep.get(key) or 0) if rep.get("ok", True) else None,
+                    "at": float(rep.get("at") or 0.0),
+                })
+    return scouts, raids, demol
+
 def build_world_from_real_snapshot(
     baseline_json: str | Path,
     vm_samples_json: str | Path,
@@ -186,6 +274,7 @@ def run_ceasefire_and_cycles_simulation(
     cutover_batch_rows: int = 25,
     seed: int = 20261231,
     respawn_profile: str = "slow",
+    discovery_pipeline: bool = True,
 ) -> dict[str, Any]:
     """Run full Ceasefire Recovery + N cycles (11 min each) and verify every invariant per cycle."""
     world, targets, oasis_meta, raid_stats = build_world_from_real_snapshot(
@@ -220,6 +309,7 @@ def run_ceasefire_and_cycles_simulation(
         max_clearing_per_cycle=20,
         shadow_mode=False,
         clearing_history_path=str(Path(history_tmp.name) / "v2_clearing_history.sqlite3"),
+        wall_clock=lambda: world.now,
     )
     weakref.finalize(orch, history_tmp.cleanup)
     sender = Sender(gateway=gw, interval_seconds=cycle_seconds)
@@ -239,6 +329,24 @@ def run_ceasefire_and_cycles_simulation(
     )
 
     per_cycle_checks: list[dict[str, Any]] = []
+    discovery_runs: list[dict[str, Any]] = []
+    sim_start = world.now
+    discovery = None
+    discovery_db = None
+    discovery_tmp = None
+    if discovery_pipeline:
+        from travian.v2.discovery_pipeline import DiscoveryParams, DiscoveryPipeline
+
+        discovery_tmp = tempfile.TemporaryDirectory(prefix="travian-sim-discovery-")
+        discovery_db = Path(discovery_tmp.name) / "dead_farms.sqlite3"
+        discovery = DiscoveryPipeline(
+            gateway=gw,
+            observation=orch.observation,
+            data_dir=discovery_tmp.name,
+            db_path=discovery_db,
+            params=DiscoveryParams(),
+        )
+        orch.observation.store_path = Path(discovery_tmp.name) / "v2_observation.json"
     _cycle_now = [0]
     processed_reports = 0
     cutover_done = False
@@ -258,9 +366,22 @@ def run_ceasefire_and_cycles_simulation(
             if any_df:
                 world.inject_event_sudden_defenders(any_df, {"t1": 200, "t2": 200})
 
-        # 1. Run V2Orchestrator cycle (reorganize, clearing queue, quarantine)
+        # 0. Dead-farm discovery pipeline: the SAME production path as live_runner.
         villages = page.fetch_live_villages()
         slots = page.fetch_live_farm_lists(refresh=True)
+        if discovery is not None:
+            _seed_sim_map(discovery_db, world, day_index=int((world.now - sim_start) // 86400))
+            srep, rrep, drep = _sim_reports(world)
+            discovery.observation = orch.observation
+            dsum = discovery.run(
+                villages=villages, slots=slots, targets=targets, oasis_meta=oasis_meta,
+                now=world.now, scout_reports=srep, raid_reports=rrep, demolish_reports=drep,
+            )
+            discovery_runs.append(dsum.as_dict())
+            orch.organizer.observation_pins = discovery.observation_pins()
+            slots = page.fetch_live_farm_lists(refresh=True)
+
+        # 1. Run V2Orchestrator cycle (reorganize, clearing queue, quarantine)
         orch_rep = orch.run_cycle(
             villages=villages,
             slots=slots,
@@ -426,12 +547,18 @@ def run_ceasefire_and_cycles_simulation(
 
     return {
         "mode": mode,
-        "observation_simulation": simulate_observation(
-            world.reports,
-            start=world.now - cycles * cycle_seconds,
-            end=world.now,
-            tracker=orch.observation,
-        ),
+        "observation_simulation": {
+            "source": "production_discovery_pipeline",
+            "early_graduation_hours": (
+                orch.observation.early_graduation_seconds / 3600.0
+                if orch.observation.early_graduation_seconds is not None else None
+            ),
+            "early_graduation_min_nonfull": orch.observation.early_graduation_min_nonfull,
+            "fallback_hours": orch.observation.duration_seconds / 3600.0,
+            "observed": len(orch.observation.entries),
+            "graduated": sum(1 for e in orch.observation.entries.values() if e.classified),
+        },
+        "discovery_runs": discovery_runs,
         "with_competitors": with_competitors,
         "competitors_count": len(world.competitors),
         "raid_stats_loaded": len(raid_stats),

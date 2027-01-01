@@ -164,7 +164,14 @@ def is_koala(tgt: TargetRecord | None) -> bool:
     return tgt.alliance_name.strip().upper() == KOALA_ALLIANCE_NAME
 
 
+def is_observation_list_name(name: str) -> bool:
+    """觀察效率羊單 is an active dead-farm observation list, not a parked holding list."""
+    return "觀察效率" in (name or "")
+
+
 def is_holding_list_name(name: str) -> bool:
+    if is_observation_list_name(name):
+        return False
     ln = (name or "").lower()
     return any(m in ln for m in HOLDING_LIST_MARKERS)
 
