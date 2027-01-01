@@ -19,14 +19,15 @@ class TestDataDrivenLootAndClearing(unittest.TestCase):
             x=10, y=10, xy="10|10", distance=5.0, troops={"t4": 4}, active=True,
         )
         tgt = TargetRecord(xy="10|10", x=10, y=10, pop=400, lootable=5000, cranny=1000)
-        # Recent 5 non-full hauls: [120, 140, 160, 180, 900] -> median is 160 (immune to outlier 900)
+        # Recent non-full hauls use EWMA (alpha=0.35), smoothly weighting recent values
         rs = RaidStat(
             xy="10|10", n=50, avg_haul=300.0, max_haul=900.0, avg_cap=400.0,
             consecutive_full_bags=0, last_capacity=400.0, last_haul=140.0,
-            recent_nonfull_hauls=[120.0, 140.0, 160.0, 180.0, 900.0],
+            recent_nonfull_hauls=[120.0, 140.0, 160.0, 180.0, 200.0],
         )
         est = estimate_dead_farm_cycle_loot(sl, tgt, rs, tribe=2)
-        self.assertAlmostEqual(est, 160.0)
+        self.assertGreater(est, 150.0)
+        self.assertLess(est, 200.0)
 
     def test_dead_farm_full_bag_probes_stepwise_without_arbitrary_pop_formula(self):
         sl = SlotRecord(
@@ -39,8 +40,8 @@ class TestDataDrivenLootAndClearing(unittest.TestCase):
             consecutive_full_bags=2, last_capacity=100.0, last_haul=100.0,
         )
         est = estimate_dead_farm_cycle_loot(sl, tgt, rs, tribe=1)
-        # Exponential probe 2x (at least +60 carry): 100 + 100 = 200 (no pop*4.4 jump!)
-        self.assertAlmostEqual(est, 200.0)
+        # Gentler censored probe (+60% on consecutive full bags, min +50): 100 + 60 = 160
+        self.assertAlmostEqual(est, 160.0)
 
     def test_dead_farm_unraided_uses_scout_net_with_teuton_cranny_dip(self):
         sl = SlotRecord(
@@ -50,7 +51,7 @@ class TestDataDrivenLootAndClearing(unittest.TestCase):
         tgt = TargetRecord(xy="10|10", x=10, y=10, pop=400, lootable=5000, cranny=1000)
         est_roman = estimate_dead_farm_cycle_loot(sl, tgt, None, tribe=1)
         est_teuton = estimate_dead_farm_cycle_loot(sl, tgt, None, tribe=2)
-        obs_cycles = 24.0 * (3600.0 / 660.0)
+        obs_cycles = 12.0 * (3600.0 / 660.0)
         self.assertAlmostEqual(est_roman, 4000.0 / obs_cycles, places=4)
         self.assertAlmostEqual(est_teuton, 4200.0 / obs_cycles, places=4)
         self.assertGreater(est_teuton, est_roman)

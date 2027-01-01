@@ -44,7 +44,7 @@ from travian.v2.rules import (
 )
 from travian.v2.rules import planned_oasis_troops
 
-SizingMode = Literal["unit_aware", "same_unit", "baseline"]
+SizingMode = Literal["unit_aware", "overflow", "same_unit", "baseline"]
 
 
 def cluster_oases_by_proximity(
@@ -473,6 +473,9 @@ class ListOrganizer:
         for r in dead_rows:
             if self.mode == "unit_aware":
                 opts = list(ranked_units) if ranked_units else [next(iter(r.troops))]
+            elif self.mode == "overflow":
+                u0 = next(iter(r.orig_troops), "") or (ranked_units[0] if ranked_units else "t1")
+                opts = [u0] + [u for u in ranked_units if u != u0]
             elif self.mode == "same_unit":
                 u0 = next(iter(r.orig_troops), "") or (ranked_units[0] if ranked_units else "t1")
                 opts = [u0]
@@ -529,7 +532,14 @@ class ListOrganizer:
                     continue
 
                 if r.xy not in opened_dead:
-                    for u in dead_unit_options.get(r.xy, ()):
+                    opts = dead_unit_options.get(r.xy, ())
+                    if self.mode == "overflow" and opts:
+                        u0 = opts[0]
+                        fl0 = attack_floor(tribe, u0)
+                        rt0 = _village_round_trip(village, r.distance, {u0: fl0})
+                        w0 = waves_in_flight(rt0, self.send_interval_seconds)
+                        opts = [u0] if rem_steady.get(u0, 0) >= fl0 * w0 else opts[1:]
+                    for u in opts:
                         _, carry_u, _ = unit_stat(tribe, u)
                         if carry_u <= 0:
                             continue
@@ -599,6 +609,35 @@ class ListOrganizer:
             elif best_kind == "dead_upsize":
                 best_row.troops[best_unit] = best_row.troops.get(best_unit, 0) + best_step
                 self._refresh_row_metrics(tribe, best_row, village)
+
+        # Pass 2 (Surplus Headroom): allocate remaining idle steady-state troops as carry buffer
+        # (up to 2.0x expected_cycle_res, min 240 carry) on open dead farms ranked by efficiency,
+        # reserving 15% of each unit pool for clearing waves.
+        if self.mode != "baseline":
+            surplus_rem = {
+                u: max(0, rem_steady.get(u, 0) - int(0.15 * budget.get(u, 0)))
+                for u in rem_steady
+            }
+            for r in sorted(
+                [row for row in dead_rows if row.active and row.troops],
+                key=lambda x: -x.efficiency,
+            ):
+                u = next(iter(r.troops))
+                _, carry_u, _ = unit_stat(tribe, u)
+                if carry_u <= 0 or r.waves <= 0:
+                    continue
+                target_cap = max(240.0, r.expected_cycle_res * 2.0)
+                cur_cap = r.troops[u] * carry_u
+                if cur_cap >= target_cap:
+                    continue
+                add_need = int(math.ceil((target_cap - cur_cap) / carry_u))
+                max_add = surplus_rem.get(u, 0) // max(1, r.waves)
+                step = min(add_need, max_add)
+                if step > 0:
+                    r.troops[u] += step
+                    surplus_rem[u] -= step * r.waves
+                    rem_steady[u] -= step * r.waves
+                    self._refresh_row_metrics(tribe, r, village)
 
         # Reserve planned clearing waves strictly from remaining steady-state surplus,
         # ranked by oasis efficiency descending (never starving active farm lists).

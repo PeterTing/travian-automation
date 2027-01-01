@@ -88,6 +88,25 @@ UNIT_STATS: dict[int, dict[str, tuple[int, int, float]]] = {
 
 RAID_UNIT_KEYS = ("t1", "t2", "t3", "t4", "t5", "t6")
 
+# Total training resource cost (wood+clay+iron+crop) per unit.
+# Verified read-only against rog.x1.asia.travian.com/api/v1/manual/troop/{id} (2026-12-31 21:32 CST).
+UNIT_TRAINING_COST: dict[int, dict[str, int]] = {
+    1: {"t1": 400, "t2": 460, "t3": 600, "t4": 360, "t5": 1410, "t6": 2170, "t7": 1830, "t8": 2990},
+    2: {"t1": 250, "t2": 340, "t3": 490, "t4": 360, "t5": 1005, "t6": 1525, "t7": 1720, "t8": 2760},
+    3: {"t1": 315, "t2": 535, "t3": 380, "t4": 1090, "t5": 1090, "t6": 1965, "t7": 1910, "t8": 3130},
+    6: {"t1": 150, "t2": 420, "t3": 650, "t4": 380, "t5": 1090, "t6": 1800, "t7": 1990, "t8": 3250},
+    7: {"t1": 290, "t2": 370, "t3": 380, "t4": 895, "t5": 1050, "t6": 1760, "t7": 1820, "t8": 2910},
+    8: {"t1": 440, "t2": 445, "t3": 530, "t4": 795, "t5": 1440, "t6": 2315, "t7": 1705, "t8": 2750},
+}
+
+
+def troop_replacement_cost(tribe: int | None, troops: dict[str, int] | None) -> int:
+    """Return total warehouse resources required to replace lost troops."""
+    if not troops:
+        return 0
+    tbl = UNIT_TRAINING_COST.get(int(tribe or 1), UNIT_TRAINING_COST[1])
+    return sum(max(0, int(cnt or 0)) * tbl.get(str(u), 500) for u, cnt in troops.items())
+
 # Default dead-farm efficiency bands (Resources / Troop / Round-Trip Hour).
 # Ordered highest -> lowest so list names directly carry the band.
 DEFAULT_EFFICIENCY_BANDS: tuple[BandSpec, ...] = (

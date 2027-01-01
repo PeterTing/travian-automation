@@ -23,6 +23,7 @@ class ObservationEntry:
     raids_seen: int = 0
     total_haul: float = 0.0
     full_bag_count: int = 0
+    nonfull_raids: int = 0
     last_troop_count: int = 2
     classified: bool = False
 
@@ -30,9 +31,19 @@ class ObservationEntry:
 class ObservationTracker:
     """Persists 24-hour dead-farm observation windows."""
 
-    def __init__(self, store_path: str | Path | None = None, duration_hours: float = OBSERVATION_HOURS) -> None:
+    def __init__(
+        self,
+        store_path: str | Path | None = None,
+        duration_hours: float = OBSERVATION_HOURS,
+        early_graduation_hours: float | None = None,
+        early_graduation_min_nonfull: int = 6,
+    ) -> None:
         self.store_path = Path(store_path) if store_path else None
         self.duration_seconds = duration_hours * 3600.0
+        self.early_graduation_seconds = (
+            float(early_graduation_hours) * 3600.0 if early_graduation_hours is not None else None
+        )
+        self.early_graduation_min_nonfull = int(early_graduation_min_nonfull)
         self.entries: dict[str, ObservationEntry] = {}
         if self.store_path and self.store_path.exists():
             self._load()
@@ -83,11 +94,13 @@ class ObservationTracker:
         full = carry_cap > 0 and haul >= carry_cap * 0.95
         if full:
             entry.full_bag_count += 1
-            suggested = max(troop_count + 2, int(round(troop_count * 1.5)))
-        elif carry_cap > 0 and haul < carry_cap * 0.4 and troop_count > 2:
-            suggested = max(2, int(round(troop_count * 0.75)))
+            suggested = max(troop_count + 2, int(round(troop_count * 1.4)))
         else:
-            suggested = troop_count
+            entry.nonfull_raids += 1
+            if carry_cap > 0 and haul < carry_cap * 0.4 and troop_count > 2:
+                suggested = max(2, int(round(troop_count * 0.75)))
+            else:
+                suggested = troop_count
         entry.last_troop_count = suggested
         self.save()
         return suggested
@@ -96,12 +109,21 @@ class ObservationTracker:
         entry = self.entries.get(xy)
         if entry is None or entry.classified:
             return False
-        return (float(now) - entry.entered_at) >= self.duration_seconds
+        elapsed = float(now) - entry.entered_at
+        if elapsed >= self.duration_seconds:
+            return True
+        if (
+            self.early_graduation_seconds is not None
+            and elapsed >= self.early_graduation_seconds
+            and entry.nonfull_raids >= self.early_graduation_min_nonfull
+        ):
+            return True
+        return False
 
     def pop_ready_targets(self, now: float) -> list[ObservationEntry]:
         ready: list[ObservationEntry] = []
         for entry in self.entries.values():
-            if not entry.classified and (float(now) - entry.entered_at) >= self.duration_seconds:
+            if self.is_ready_to_classify(entry.xy, now):
                 entry.classified = True
                 ready.append(entry)
         if ready:

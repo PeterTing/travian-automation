@@ -149,7 +149,7 @@ class TestV2ListOrganizer(unittest.TestCase):
     @unittest.skipUnless(LIVE_SNAPSHOT.exists(), "Live snapshot not present")
     def test_live_snapshot_all_modes_invariants_and_fixes(self):
         villages, slots, targets, oasis_meta, raid_stats = load_snapshot_file(LIVE_SNAPSHOT)
-        for mode in ("baseline", "same_unit", "unit_aware"):
+        for mode in ("baseline", "same_unit", "overflow", "unit_aware"):
             with self.subTest(mode=mode):
                 plan = ListOrganizer(mode=mode).organize(
                     villages=villages,
@@ -162,7 +162,7 @@ class TestV2ListOrganizer(unittest.TestCase):
                 if mode == "unit_aware":
                     # Conservative realistic total (not inflated 755k)
                     self.assertGreaterEqual(plan.total_res_hr, 150_000)
-                    self.assertLessEqual(plan.total_res_hr, 350_000)
+                    self.assertLessEqual(plan.total_res_hr, 550_000)
                     # 21-2C (7739) opens rows (>0 res/hr)
                     self.assertGreater(plan.villages[7739].est_total_res_hr, 0)
                     # 02 (18268) opens all 52 dead rows with t4

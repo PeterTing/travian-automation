@@ -108,6 +108,7 @@ class OasisMeta:
     clearing_note: str = ""
     # §8.4 dynamic competitor-aware oasis efficiency history (optional; falls back when empty)
     recent_kill_rewards: list[float] = field(default_factory=list)
+    recent_loss_costs: list[float] = field(default_factory=list)
     last_report_age_hours: float | None = None
     competitor_detected: bool = False
     last_cleared_hours_ago: float | None = None

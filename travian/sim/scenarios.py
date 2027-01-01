@@ -30,6 +30,7 @@ from travian.v2.rules import (
     clean_troops,
     is_canonical_oasis,
     is_holding_list_name,
+    troop_replacement_cost,
 )
 from travian.v2.sender import Sender
 from travian.v2.write_gateway import WriteGateway
@@ -345,7 +346,7 @@ def run_ceasefire_and_cycles_simulation(
         # 4. Advance simulated world by 11 minutes (660s)
         world.advance(cycle_seconds)
         # Feed new battle reports back into oasis_meta & raid_stats (like report_collector)
-        from travian.v2.efficiency import DEAD_FARM_NONFULL_WINDOW, update_oasis_ewma
+        from travian.v2.efficiency import DEAD_FARM_NONFULL_WINDOW, update_oasis_ewma, update_oasis_loss_cost
         for rep in world.reports[processed_reports:]:
             rxy = str(rep.get("xy") or "")
             if not rxy:
@@ -369,6 +370,9 @@ def run_ceasefire_and_cycles_simulation(
                         om_r.last_clear_cycle = _cycle_now[0]
                     elif rep.get("kind") == "raid":
                         update_oasis_ewma(om_r, float(rep.get("kill_reward") or 0.0))
+                        src_v = world.villages.get(rep.get("source_vid"))
+                        lc = troop_replacement_cost(src_v.tribe if src_v else 1, rep.get("losses"))
+                        update_oasis_loss_cost(om_r, float(lc))
                         if rep.get("sword") in ("red", "yellow"):
                             # Animals respawned after the previous clear. The old
                             # verification is stale, so the row must be cleared again.
@@ -438,6 +442,40 @@ def run_ceasefire_and_cycles_simulation(
         "oasis_steady_raid_yield_per_hour": oasis_steady_hr,
         "total_steady_yield_per_hour": round(dead_yield_hr + oasis_steady_hr, 1),
         "total_yield_including_clearing_per_hour": round((world.total_raid_loot + world.total_oasis_kill_reward) / max(1e-6, sim_hours), 1),
+        "total_troop_loss_cost": sum(
+            troop_replacement_cost(
+                (world.villages.get(r.get("source_vid")).tribe if world.villages.get(r.get("source_vid")) else 1),
+                r.get("losses"),
+            )
+            for r in world.reports
+            if r.get("losses")
+        ),
+        "troop_loss_cost_per_hour": round(
+            sum(
+                troop_replacement_cost(
+                    (world.villages.get(r.get("source_vid")).tribe if world.villages.get(r.get("source_vid")) else 1),
+                    r.get("losses"),
+                )
+                for r in world.reports
+                if r.get("losses")
+            ) / max(1e-6, sim_hours),
+            1,
+        ),
+        "net_yield_per_hour": round(
+            (
+                world.total_raid_loot
+                + world.total_oasis_kill_reward
+                - sum(
+                    troop_replacement_cost(
+                        (world.villages.get(r.get("source_vid")).tribe if world.villages.get(r.get("source_vid")) else 1),
+                        r.get("losses"),
+                    )
+                    for r in world.reports
+                    if r.get("losses")
+                )
+            ) / max(1e-6, sim_hours),
+            1,
+        ),
         "total_troops_lost": world.total_troops_lost,
         "competitor_kills": getattr(world, "total_competitor_kills", sum(getattr(c, "kills", 0) for c in world.competitors)),
         "list_2237_final": {

@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Literal
 
 from travian.v2.models import TargetRecord, VillageState
-from travian.v2.rules import RECHECK_DAYS, is_asi, is_koala
+import math
+from travian.v2.rules import DISABLED_VILLAGES, RECHECK_DAYS, is_asi, is_koala, unit_stat
 from travian.v2.write_gateway import WriteGateway, WriteResult
 
 SCOUT_INFLIGHT_HOURS = 12.0
@@ -50,6 +51,42 @@ class ScoutReport:
     is_capital_palace: bool = False
     max_res: int = 0
     cranny: int = 0
+
+
+def assign_target_village(
+    target_xy: str,
+    villages: dict[int, VillageState],
+    *,
+    max_distance: float = 100.0,
+) -> VillageState | None:
+    """Assign a dead-farm candidate to the best raid-enabled village strictly within max_distance.
+
+    Scores by travel time weighted by available raid-troop surplus so fast/surplus villages
+    handle candidates quicker without ever relaxing max_distance.
+    """
+    try:
+        tx, ty = map(int, target_xy.split("|"))
+    except ValueError:
+        return None
+    best_v: VillageState | None = None
+    best_score = float("inf")
+    for vid, v in villages.items():
+        if vid in DISABLED_VILLAGES:
+            continue
+        dx = abs(tx - v.x); dx = min(dx, 401 - dx)
+        dy = abs(ty - v.y); dy = min(dy, 401 - dy)
+        dist = math.hypot(dx, dy)
+        if dist > max_distance:
+            continue
+        scout_u = {1: "t4", 2: "t4", 3: "t3", 6: "t4", 7: "t3", 8: "t2"}.get(v.tribe, "t4")
+        scout_speed = max(1.0, unit_stat(v.tribe, scout_u)[2] * float(v.artifact_factor or 1.0))
+        surplus = sum(int(n or 0) for u, n in v.total_troops.items() if u in ("t1", "t2", "t3", "t4", "t5", "t6"))
+        surplus_factor = 0.6 + 0.4 * min(3.0, surplus / 15000.0)
+        score = dist / (scout_speed * surplus_factor)
+        if score < best_score:
+            best_score = score
+            best_v = v
+    return best_v
 
 
 def classify_defended_bucket(wall: int, residence: int, palace: int) -> str:
@@ -179,6 +216,24 @@ class DiscoveryScouter:
                 budget -= 1
                 self.save()
         return dispatched
+
+    def dispatch_batch_two_waves(
+        self,
+        *,
+        source_village: VillageState,
+        targets: list[TargetRecord],
+        now: float,
+        max_parallel: int = 6,
+    ) -> list[tuple[str, str, WriteResult]]:
+        """Prioritize candidates by pop/distance and dispatch parallel 2-wave 1-scout pairs."""
+        def _priority(t: TargetRecord) -> float:
+            dx = abs(t.x - source_village.x); dx = min(dx, 401 - dx)
+            dy = abs(t.y - source_village.y); dy = min(dy, 401 - dy)
+            dist = max(5.0, math.hypot(dx, dy))
+            return -(float(t.pop or 10) / dist)
+
+        ordered = sorted(targets, key=_priority)[: max(1, int(max_parallel))]
+        return self.dispatch_two_waves(scout_village=source_village, targets=ordered, now=now)
 
     def apply_report(
         self,

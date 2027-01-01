@@ -8,6 +8,7 @@ Rules:
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from travian.v2.models import TargetRecord, VillageState
@@ -77,3 +78,36 @@ class Demolisher:
             target_building=bldg,
             write_result=wr,
         )
+
+    def plan_batch(
+        self,
+        *,
+        source_village: VillageState,
+        targets: list[TargetRecord],
+        capital_palace_xys: set[str] | None = None,
+        max_parallel: int = 3,
+    ) -> list[DemolishPlan]:
+        """Prioritize demolition candidates by expected value / distance and dispatch up to max_parallel."""
+        caps = capital_palace_xys or set()
+
+        def _priority(t: TargetRecord) -> float:
+            dx = abs(t.x - source_village.x); dx = min(dx, 401 - dx)
+            dy = abs(t.y - source_village.y); dy = min(dy, 401 - dy)
+            dist = max(5.0, math.hypot(dx, dy))
+            val = float(t.lootable or 0) if (t.lootable or 0) > 0 else float(t.pop or 10) * 25.0
+            return -(val / dist)
+
+        plans: list[DemolishPlan] = []
+        dispatched = 0
+        for tgt in sorted(targets, key=_priority):
+            if dispatched >= max(1, int(max_parallel)):
+                break
+            p = self.plan_and_dispatch(
+                source_village=source_village,
+                target=tgt,
+                is_capital_palace=(tgt.xy in caps),
+            )
+            plans.append(p)
+            if p.action == "send_demolish":
+                dispatched += 1
+        return plans
